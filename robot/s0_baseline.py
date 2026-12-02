@@ -30,14 +30,17 @@ def _detect_can_mask(rgb: np.ndarray, can_id: int) -> np.ndarray:
     r = rgb[0].astype(np.int16)
     g = rgb[1].astype(np.int16)
     b = rgb[2].astype(np.int16)
+    mx = np.maximum(np.maximum(r, g), b).astype(np.float32)
+    mn = np.minimum(np.minimum(r, g), b).astype(np.float32)
+    hsv_sat_ok = ((mx - mn) / np.maximum(mx, 1.0)) >= 0.45
     if can_id == 0:  # red
-        return (r >= 115) & ((r - g) >= 45) & ((r - b) >= 45)
+        return hsv_sat_ok & (r >= 115) & ((r - g) >= 45) & ((r - b) >= 45)
     if can_id == 1:  # green
-        return (g >= 105) & ((g - r) >= 35) & ((g - b) >= 35)
+        return hsv_sat_ok & (g >= 105) & ((g - r) >= 35) & ((g - b) >= 35)
     if can_id == 2:  # blue
-        return (b >= 110) & ((b - r) >= 45) & ((b - g) >= 30)
+        return hsv_sat_ok & (b >= 110) & ((b - r) >= 45) & ((b - g) >= 30)
     if can_id == 3:  # yellow
-        return (r >= 130) & (g >= 120) & ((r - b) >= 55) & ((g - b) >= 50) & (np.abs(r - g) <= 60)
+        return hsv_sat_ok & (r >= 130) & (g >= 120) & ((r - b) >= 55) & ((g - b) >= 50) & (np.abs(r - g) <= 60)
     raise ValueError(f"Unsupported can_id={can_id}")
 
 

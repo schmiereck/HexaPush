@@ -71,6 +71,7 @@ class SafetyDetectorConfig:
     wall_band_fill_min: float = 0.78
     # can_in_pusher: bunte Dose fuellt unteren Fovea-Zangenbereich (rows 32:48, cols 12:36)
     can_sat_min: float = 55.0
+    can_hsv_sat_min: float = 0.45
     can_in_pusher_frac: float = 0.22
     # servo_or_tilt_limit: nahe mechanischem Kopf-Anschlag
     pan_limit_deg: float = 58.0
@@ -101,9 +102,12 @@ def compute_safety_bits_v1(
     is_stale = (float(frame_age_sec) > c.camera_stale_sec) or (frame_mean < c.dark_frame_mean)
 
     # 2) can_in_pusher: stark gesaettigte Pixel im Zangen-Nahbereich der Fovea (unten Mitte)
+    # Kombiniere Differenz- und normierte HSV-Saettigung gegen Warmlicht-Fehlalarme
     pocket = fov[:, 32:48, 12:36]  # (3, 16, 24)
-    p_sat = pocket.max(axis=0) - pocket.min(axis=0)
-    can_frac = float(np.mean(p_sat >= c.can_sat_min))
+    p_max = pocket.max(axis=0)
+    p_sat = p_max - pocket.min(axis=0)
+    p_hsv_s = p_sat / np.maximum(p_max, 1.0)
+    can_frac = float(np.mean((p_sat >= c.can_sat_min) & (p_hsv_s >= c.can_hsv_sat_min)))
     has_can_in_pusher = can_frac >= c.can_in_pusher_frac
 
     # 3) wall_near: nahe helle/neutrale Bande direkt im frontalen Sichtfeld (untere/mittlere Peripherie
@@ -133,6 +137,7 @@ def compute_safety_bits_v1(
     diag: dict[str, float] = {
         "frame_mean": frame_mean,
         "can_pocket_frac": can_frac,
+        "can_pocket_hsv_med": float(np.median(p_hsv_s)),
         "wall_fill": wall_fill,
         "wall_top_grad": top_grad,
         "pan_deg": pan,

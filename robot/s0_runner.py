@@ -296,6 +296,14 @@ class RaspClawsHardwareBridge:
         self.robot.camera_resume(wait_timeout=2.0)
         self._last_frame: np.ndarray | None = None
         self._last_frame_t: float = 0.0
+        # Warte bis zu 2.0 s auf das erste gueltige Kamerabild nach camera_resume()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            bgr = self.robot.capture_bgr(timeout_ms=250)
+            if bgr is not None:
+                self._last_frame = bgr_to_rgb(bgr)
+                self._last_frame_t = time.monotonic()
+                break
 
     def head_angles_deg(self) -> tuple[float, float]:
         # Im RaspClaws-Protokoll entsprechen +-13 Schritte ~+-60 Grad Pan bzw. +-45 Grad Tilt
@@ -403,19 +411,21 @@ def main() -> None:
     parser.add_argument("--mode", choices=("mock_baseline", "live_baseline", "live_teleop"), default="mock_baseline")
     parser.add_argument("--can", type=int, default=0, help="Target can ID: 0=red, 1=green, 2=blue, 3=yellow")
     parser.add_argument("--goal", type=int, default=0, help="Target goal ID: 0=Goal A, 1=Goal B")
-    parser.add_argument("--steps", type=int, default=40)
+    parser.add_argument("--steps", type=int, default=None, help="Max steps (0=unbegrenzt; Default: teleop=0, baseline=40)")
     parser.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "data" / "episodes" / "s0")
     parser.add_argument("--host", type=str, default="192.168.2.126")
     parser.add_argument("--provenet-root", type=Path, default=Path(r"C:\Users\thomas\Projekte\ProveNet"))
     parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args()
 
+    steps_limit = (0 if args.mode == "live_teleop" else 40) if args.steps is None else int(args.steps)
+
     if args.mode == "mock_baseline":
         ep_id = f"s0_mock_can{args.can}_goal{args.goal}_{int(time.time())}"
         npz_path = run_mock_episode(
             target_can_id=args.can,
             target_goal_id=args.goal,
-            max_steps=args.steps,
+            max_steps=steps_limit if steps_limit > 0 else 40,
             out_dir=args.out_dir,
             episode_id=ep_id,
         )
@@ -426,9 +436,11 @@ def main() -> None:
     ctrl = S0BaselineController(target_can_id=args.can, target_goal_id=args.goal)
     rec = EpisodeRecorder(task_id=args.can * 2 + args.goal, source="real_s0" if args.mode == "live_baseline" else "real_teleop")
     t0 = time.monotonic()
+    last_teleop_act = ACTION_STOP
 
     try:
-        for step_idx in range(args.steps):
+        step_idx = 0
+        while steps_limit <= 0 or step_idx < steps_limit:
             rgb, frame_age = bridge.capture_rgb()
             fovea, periph = extract_retina_v1(rgb)
             pan_deg, tilt_deg = bridge.head_angles_deg()
@@ -437,18 +449,26 @@ def main() -> None:
             if args.mode == "live_baseline":
                 act, info = ctrl.step(fovea, periph, pan_deg, tilt_deg, sb)
             else:
-                # Teleop via kurzem Terminalkommando oder STOP (OpenCV GUI falls aktiviert)
                 act = apply_safety_shield_v1(ACTION_STOP, sb)
                 info = {"phase": "teleop"}
 
+            quit_requested = False
             if not args.no_gui:
                 try:
                     import cv2  # optional nur fuer Live-Vorschau
 
                     fov_vis = cv2.resize(fovea.transpose(1, 2, 0)[:, :, ::-1], (288, 288), interpolation=cv2.INTER_NEAREST)
                     per_vis = cv2.resize(periph.transpose(1, 2, 0)[:, :, ::-1], (288, 288), interpolation=cv2.INTER_NEAREST)
-                    cv2.imshow("HexaPush S0 (Fovea 48x48 | Periph 16x16)", np.hstack([fov_vis, per_vis]))
-                    key = cv2.waitKey(1) & 0xFF
+                    canvas = np.zeros((336, 576, 3), dtype=np.uint8)
+                    canvas[:288, :288] = fov_vis
+                    canvas[:288, 288:] = per_vis
+                    wait_ms = 180 if args.mode == "live_teleop" else 1
+                    hud1 = f"step={step_idx:03d} mode={args.mode} safety=0b{sb:04b} (wall={sb&1} stale={(sb>>1)&1} push={(sb>>2)&1} lim={(sb>>3)&1})"
+                    hud2 = "Keys: WASD Lauf | Q/E Arc | Z/C Strafe | J/L/K/H Kopf | SPACE Stop | X/ESC Ende"
+                    cv2.putText(canvas, hud1, (8, 306), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (230, 230, 230), 1, cv2.LINE_AA)
+                    cv2.putText(canvas, hud2, (8, 326), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (170, 210, 255), 1, cv2.LINE_AA)
+                    cv2.imshow("HexaPush S0 (Fovea 48x48 | Periph 16x16)", canvas)
+                    key = cv2.waitKey(wait_ms) & 0xFF
                     if args.mode == "live_teleop":
                         keymap = {
                             ord("w"): ACTION_FORWARD,
@@ -457,23 +477,42 @@ def main() -> None:
                             ord("d"): ACTION_TURN_RIGHT,
                             ord("q"): ACTION_ARC_LEFT,
                             ord("e"): ACTION_ARC_RIGHT,
+                            ord("z"): ACTION_STRAFE_LEFT,
+                            ord("c"): ACTION_STRAFE_RIGHT,
                             ord("j"): ACTION_LOOK_LEFT,
                             ord("l"): ACTION_LOOK_RIGHT,
                             ord("k"): ACTION_LOOK_DOWN,
                             ord("h"): ACTION_LOOK_HOME,
+                            ord(" "): ACTION_STOP,
                         }
-                        act = apply_safety_shield_v1(keymap.get(key, ACTION_STOP), sb)
-                    if key == 27:  # ESC
-                        rec.record_step(fovea, periph, pan_deg, tilt_deg, ACTION_STOP, sb, time.monotonic() - t0, done=True)
-                        break
+                        if key in keymap:
+                            act = apply_safety_shield_v1(keymap[key], sb)
+                            last_teleop_act = act
+                        elif key == 255:
+                            act = apply_safety_shield_v1(ACTION_STOP, sb)
+                    if key in (27, ord("x")):  # ESC oder x
+                        act = ACTION_STOP
+                        quit_requested = True
                 except Exception:
                     pass
 
-            is_last = step_idx + 1 == args.steps
+            is_last = quit_requested or (steps_limit > 0 and step_idx + 1 == steps_limit)
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=is_last)
-            print(f"[step {step_idx:03d}] act={ACTION_NAMES[act]} safety=0b{sb:04b} info={info.get('phase')}")
-            bridge.execute_action(act, dt_step=0.20)
+            if act != ACTION_STOP or step_idx % 5 == 0 or is_last:
+                print(f"[step {step_idx:03d}] act={ACTION_NAMES[act]} safety=0b{sb:04b} info={info.get('phase')}")
+            if quit_requested:
+                break
+            if act != ACTION_STOP or args.mode != "live_teleop":
+                bridge.execute_action(act, dt_step=0.20)
+            step_idx += 1
     finally:
+        if not args.no_gui:
+            try:
+                import cv2
+
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
         bridge.close()
 
     ep_id = f"s0_live_can{args.can}_goal{args.goal}_{int(time.time())}"

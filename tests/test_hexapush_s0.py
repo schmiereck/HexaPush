@@ -12,6 +12,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH_ROOT))
 
 from robot.episode_io import load_episode_npz
+from robot.s0_baseline import detect_can_observation
 from robot.s0_runner import MockTabletopEnv, run_mock_episode
 from sim.retina import bgr_to_rgb, extract_retina_v1
 from sim.safety_detector import (
@@ -94,7 +95,25 @@ def test_safety_detector_and_exhaustive_65536_shield_invariants() -> None:
     sb_push, _ = compute_safety_bits_v1(fov_p, per_p, 0.0, -10.0)
     assert (sb_push >> BIT_CAN_IN_PUSHER) & 1 == 1
 
-    # 5) Servo-Limit -> servo_or_tilt_limit
+    # 5) Warmes Innenraumlicht im Zangenbereich ([234, 223, 174]) darf weder can_in_pusher noch Gelb ausloesen,
+    #    echtes Gelb ([235, 210, 35]) hingegen schon
+    warm_img = normal.copy()
+    warm_img[340:475, 230:410] = [234, 223, 174]
+    fov_warm, per_warm = extract_retina_v1(warm_img)
+    sb_warm, _ = compute_safety_bits_v1(fov_warm, per_warm, 0.0, -10.0)
+    assert (sb_warm >> BIT_CAN_IN_PUSHER) & 1 == 0
+    found_y_warm, _, _ = detect_can_observation(fov_warm, per_warm, can_id=3)
+    assert found_y_warm is False
+
+    yellow_img = normal.copy()
+    yellow_img[340:475, 230:410] = [235, 210, 35]
+    fov_yel, per_yel = extract_retina_v1(yellow_img)
+    sb_yel, _ = compute_safety_bits_v1(fov_yel, per_yel, 0.0, -10.0)
+    assert (sb_yel >> BIT_CAN_IN_PUSHER) & 1 == 1
+    found_y_real, _, _ = detect_can_observation(fov_yel, per_yel, can_id=3)
+    assert found_y_real is True
+
+    # 6) Servo-Limit -> servo_or_tilt_limit
     sb_srv, _ = compute_safety_bits_v1(fov, per, head_pan_deg=59.0, head_tilt_deg=-10.0)
     assert (sb_srv >> BIT_SERVO_LIMIT) & 1 == 1
 
