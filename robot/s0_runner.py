@@ -279,8 +279,38 @@ class MockTabletopEnv:
 class RaspClawsHardwareBridge:
     """Duenner Adapter auf `src.raspclaws_client.RaspClaws` aus ProveNet (lazy Import)."""
 
-    def __init__(self, host: str, provenet_root: Path) -> None:
-        p_root = str(provenet_root.resolve())
+    _WALK_ACTIONS = frozenset(
+        {
+            ACTION_FORWARD,
+            ACTION_BACKWARD,
+            ACTION_ARC_LEFT,
+            ACTION_ARC_RIGHT,
+            ACTION_STRAFE_LEFT,
+            ACTION_STRAFE_RIGHT,
+        }
+    )
+    _SMOOTH_FWD_ARCS = frozenset({ACTION_FORWARD, ACTION_ARC_LEFT, ACTION_ARC_RIGHT})
+    _TURN_ACTIONS = frozenset({ACTION_TURN_LEFT, ACTION_TURN_RIGHT})
+    _HEAD_ACTIONS = frozenset({ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN, ACTION_LOOK_HOME})
+
+    def __init__(
+        self,
+        host: str = "192.168.2.126",
+        provenet_root: Path | None = None,
+        robot: Any | None = None,
+    ) -> None:
+        self._cmd_strafe_left = "strafeLeft"
+        self._cmd_strafe_right = "strafeRight"
+        self._active_motion: int = ACTION_STOP
+        self._last_frame: np.ndarray | None = None
+        self._last_frame_t: float = 0.0
+
+        if robot is not None:
+            self.robot = robot
+            return
+
+        root = Path(r"C:\Users\thomas\Projekte\ProveNet") if provenet_root is None else provenet_root
+        p_root = str(root.resolve())
         if p_root not in sys.path:
             sys.path.insert(0, p_root)
         from src.raspclaws_client import (  # type: ignore[import-not-found]
@@ -294,8 +324,6 @@ class RaspClawsHardwareBridge:
         self.robot = RaspClaws(host=host, auto_connect=True, standby_on_close=True)
         self.robot.wakeup(wait_timeout=2.0)
         self.robot.camera_resume(wait_timeout=2.0)
-        self._last_frame: np.ndarray | None = None
-        self._last_frame_t: float = 0.0
         # Warte bis zu 2.0 s auf das erste gueltige Kamerabild nach camera_resume()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
@@ -304,6 +332,10 @@ class RaspClawsHardwareBridge:
                 self._last_frame = bgr_to_rgb(bgr)
                 self._last_frame_t = time.monotonic()
                 break
+
+    @property
+    def active_motion(self) -> int:
+        return self._active_motion
 
     def head_angles_deg(self) -> tuple[float, float]:
         # Im RaspClaws-Protokoll entsprechen +-13 Schritte ~+-60 Grad Pan bzw. +-45 Grad Tilt
@@ -322,26 +354,43 @@ class RaspClawsHardwareBridge:
             return self._last_frame, max(0.0, now - self._last_frame_t)
         return np.zeros((CANONICAL_H, CANONICAL_W, 3), dtype=np.uint8), 999.0
 
-    def execute_action(self, action_id: int, dt_step: float = 0.20) -> None:
+    def apply_action(self, action_id: int) -> None:
+        """Setzt kontinuierliche Gangart ohne unnötiges `DS`/`TS` zwischen gleichen Schritten."""
         act = int(action_id)
         if act == ACTION_STOP:
-            self.robot.stop_all()
+            if self._active_motion != ACTION_STOP:
+                self.robot.stop_all()
+                self._active_motion = ACTION_STOP
             return
-        if act == ACTION_LOOK_LEFT:
-            self.robot.look_left()
-            self.robot.look_left()
+
+        if act in self._HEAD_ACTIONS:
+            if act == ACTION_LOOK_LEFT:
+                self.robot.look_left()
+                self.robot.look_left()
+            elif act == ACTION_LOOK_RIGHT:
+                self.robot.look_right()
+                self.robot.look_right()
+            elif act == ACTION_LOOK_DOWN:
+                self.robot.look_down()
+                self.robot.look_down()
+            elif act == ACTION_LOOK_HOME:
+                self.robot.look_home()
             return
-        if act == ACTION_LOOK_RIGHT:
-            self.robot.look_right()
-            self.robot.look_right()
+
+        if act == self._active_motion:
+            # Gleicher Gang laeuft bereits: nicht abbrechen oder doppelt senden!
             return
-        if act == ACTION_LOOK_DOWN:
-            self.robot.look_down()
-            self.robot.look_down()
-            return
-        if act == ACTION_LOOK_HOME:
-            self.robot.look_home()
-            return
+
+        prev = self._active_motion
+        if prev in self._TURN_ACTIONS and act in self._WALK_ACTIONS:
+            self.robot.stop_turn()
+        elif prev in self._WALK_ACTIONS and act in self._TURN_ACTIONS:
+            self.robot.stop_move()
+        elif prev in self._WALK_ACTIONS and act in self._WALK_ACTIONS:
+            if not (prev in self._SMOOTH_FWD_ARCS and act in self._SMOOTH_FWD_ARCS):
+                self.robot.stop_move()
+        elif prev in self._TURN_ACTIONS and act in self._TURN_ACTIONS:
+            self.robot.stop_turn()
 
         if act == ACTION_FORWARD:
             self.robot.forward()
@@ -359,11 +408,55 @@ class RaspClawsHardwareBridge:
             self.robot.send_command(self._cmd_strafe_left)
         elif act == ACTION_STRAFE_RIGHT:
             self.robot.send_command(self._cmd_strafe_right)
-        time.sleep(max(0.05, float(dt_step)))
-        self.robot.stop_all()
+        else:
+            self.robot.stop_all()
+            self._active_motion = ACTION_STOP
+            return
+
+        self._active_motion = act
 
     def close(self) -> None:
-        self.robot.close()
+        try:
+            if self._active_motion != ACTION_STOP:
+                self.robot.stop_all()
+                self._active_motion = ACTION_STOP
+        finally:
+            self.robot.close()
+
+
+_TELEOP_WINDOW_TITLE = "HexaPush S0 (Fovea 48x48 | Periph 16x16)"
+
+
+def _poll_held_teleop_action(window_title: str = _TELEOP_WINDOW_TITLE) -> int | None:
+    """Liest echte gehaltene Tasten unter Windows (nur wenn OpenCV-Fenster Fokus hat)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, window_title)
+        if not hwnd or user32.GetForegroundWindow() != hwnd:
+            return None
+
+        # Reihenfolge priorisiert SPACE (Stop), dann WASD/QE/ZC
+        checks = (
+            (0x20, ACTION_STOP),         # SPACE
+            (ord("W"), ACTION_FORWARD),
+            (ord("S"), ACTION_BACKWARD),
+            (ord("A"), ACTION_TURN_LEFT),
+            (ord("D"), ACTION_TURN_RIGHT),
+            (ord("Q"), ACTION_ARC_LEFT),
+            (ord("E"), ACTION_ARC_RIGHT),
+            (ord("Z"), ACTION_STRAFE_LEFT),
+            (ord("C"), ACTION_STRAFE_RIGHT),
+        )
+        for vk, act in checks:
+            if user32.GetAsyncKeyState(vk) & 0x8000:
+                return act
+    except Exception:
+        return None
+    return None
 
 
 def run_mock_episode(
@@ -436,11 +529,12 @@ def main() -> None:
     ctrl = S0BaselineController(target_can_id=args.can, target_goal_id=args.goal)
     rec = EpisodeRecorder(task_id=args.can * 2 + args.goal, source="real_s0" if args.mode == "live_baseline" else "real_teleop")
     t0 = time.monotonic()
-    last_teleop_act = ACTION_STOP
 
     try:
         step_idx = 0
+        dt_step = 0.20
         while steps_limit <= 0 or step_idx < steps_limit:
+            step_t0 = time.monotonic()
             rgb, frame_age = bridge.capture_rgb()
             fovea, periph = extract_retina_v1(rgb)
             pan_deg, tilt_deg = bridge.head_angles_deg()
@@ -462,48 +556,70 @@ def main() -> None:
                     canvas = np.zeros((336, 576, 3), dtype=np.uint8)
                     canvas[:288, :288] = fov_vis
                     canvas[:288, 288:] = per_vis
-                    wait_ms = 180 if args.mode == "live_teleop" else 1
-                    hud1 = f"step={step_idx:03d} mode={args.mode} safety=0b{sb:04b} (wall={sb&1} stale={(sb>>1)&1} push={(sb>>2)&1} lim={(sb>>3)&1})"
-                    hud2 = "Keys: WASD Lauf | Q/E Arc | Z/C Strafe | J/L/K/H Kopf | SPACE Stop | X/ESC Ende"
-                    cv2.putText(canvas, hud1, (8, 306), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (230, 230, 230), 1, cv2.LINE_AA)
+                    hud1 = (
+                        f"step={step_idx:03d} gait={ACTION_NAMES[bridge.active_motion]} "
+                        f"safety=0b{sb:04b} (wall={sb&1} stale={(sb>>1)&1} push={(sb>>2)&1} lim={(sb>>3)&1})"
+                    )
+                    hud2 = "HOLD WASD/QE/ZC Lauf | TAP J/L/K/H Kopf | SPACE Stop | X/ESC Ende"
+                    cv2.putText(canvas, hud1, (8, 306), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (230, 230, 230), 1, cv2.LINE_AA)
                     cv2.putText(canvas, hud2, (8, 326), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (170, 210, 255), 1, cv2.LINE_AA)
-                    cv2.imshow("HexaPush S0 (Fovea 48x48 | Periph 16x16)", canvas)
-                    key = cv2.waitKey(wait_ms) & 0xFF
+                    cv2.imshow(_TELEOP_WINDOW_TITLE, canvas)
+
                     if args.mode == "live_teleop":
-                        keymap = {
-                            ord("w"): ACTION_FORWARD,
-                            ord("s"): ACTION_BACKWARD,
-                            ord("a"): ACTION_TURN_LEFT,
-                            ord("d"): ACTION_TURN_RIGHT,
-                            ord("q"): ACTION_ARC_LEFT,
-                            ord("e"): ACTION_ARC_RIGHT,
-                            ord("z"): ACTION_STRAFE_LEFT,
-                            ord("c"): ACTION_STRAFE_RIGHT,
+                        head_tap_map = {
                             ord("j"): ACTION_LOOK_LEFT,
                             ord("l"): ACTION_LOOK_RIGHT,
                             ord("k"): ACTION_LOOK_DOWN,
                             ord("h"): ACTION_LOOK_HOME,
-                            ord(" "): ACTION_STOP,
                         }
-                        if key in keymap:
-                            act = apply_safety_shield_v1(keymap[key], sb)
-                            last_teleop_act = act
-                        elif key == 255:
-                            act = apply_safety_shield_v1(ACTION_STOP, sb)
-                    if key in (27, ord("x")):  # ESC oder x
-                        act = ACTION_STOP
-                        quit_requested = True
+                        # Kurz-Intervall-Polling (20ms): sofortiges Ansprechen beim Druecken/Loslassen,
+                        # gleichzeitig fluessiges Weiterlaufen waehrend Taste gehalten bleibt
+                        poll_end = step_t0 + dt_step
+                        chosen: int | None = None
+                        while True:
+                            key = cv2.waitKey(20) & 0xFF
+                            if key in (27, ord("x")):
+                                chosen = ACTION_STOP
+                                quit_requested = True
+                                break
+                            if key in head_tap_map:
+                                chosen = head_tap_map[key]
+                                break
+                            held = _poll_held_teleop_action(_TELEOP_WINDOW_TITLE)
+                            if held is not None:
+                                chosen = held
+                                if held != bridge.active_motion:
+                                    break
+                            elif bridge.active_motion != ACTION_STOP:
+                                chosen = ACTION_STOP
+                                break
+                            if time.monotonic() >= poll_end:
+                                break
+                        act = apply_safety_shield_v1(ACTION_STOP if chosen is None else chosen, sb)
+                    else:
+                        key = cv2.waitKey(1) & 0xFF
+                        if key in (27, ord("x")):
+                            act = ACTION_STOP
+                            quit_requested = True
                 except Exception:
                     pass
 
+            act = apply_safety_shield_v1(act, sb)
             is_last = quit_requested or (steps_limit > 0 and step_idx + 1 == steps_limit)
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=is_last)
-            if act != ACTION_STOP or step_idx % 5 == 0 or is_last:
-                print(f"[step {step_idx:03d}] act={ACTION_NAMES[act]} safety=0b{sb:04b} info={info.get('phase')}")
+            if act != ACTION_STOP or bridge.active_motion != ACTION_STOP or step_idx % 5 == 0 or is_last:
+                print(
+                    f"[step {step_idx:03d}] act={ACTION_NAMES[act]} "
+                    f"active={ACTION_NAMES[bridge.active_motion]} safety=0b{sb:04b} info={info.get('phase')}"
+                )
             if quit_requested:
+                bridge.apply_action(ACTION_STOP)
                 break
-            if act != ACTION_STOP or args.mode != "live_teleop":
-                bridge.execute_action(act, dt_step=0.20)
+            bridge.apply_action(act)
+            if args.mode == "live_baseline":
+                rem = (step_t0 + dt_step) - time.monotonic()
+                if rem > 0.0:
+                    time.sleep(rem)
             step_idx += 1
     finally:
         if not args.no_gui:

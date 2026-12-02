@@ -13,7 +13,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 
 from robot.episode_io import load_episode_npz
 from robot.s0_baseline import detect_can_observation
-from robot.s0_runner import MockTabletopEnv, run_mock_episode
+from robot.s0_runner import MockTabletopEnv, RaspClawsHardwareBridge, run_mock_episode
 from sim.retina import bgr_to_rgb, extract_retina_v1
 from sim.safety_detector import (
     ACTION_ARC_LEFT,
@@ -24,6 +24,7 @@ from sim.safety_detector import (
     ACTION_LOOK_LEFT,
     ACTION_LOOK_RIGHT,
     ACTION_STOP,
+    ACTION_TURN_LEFT,
     BIT_CAMERA_STALE,
     BIT_CAN_IN_PUSHER,
     BIT_SERVO_LIMIT,
@@ -164,3 +165,84 @@ def test_s0_mock_episode_baseline_and_npz_roundtrip(tmp_path: Path) -> None:
     assert ep["done"][-1] == True  # noqa: E712
     assert ep["source"] == "sim_mock"
     assert ep["gt_cans_xy"].shape == (t, 4, 2)
+
+
+def test_hardware_bridge_continuous_gait_no_stutter() -> None:
+    """Prueft, dass identische Laufbefehle nicht pro Tick gestoppt/neugestartet werden."""
+
+    class _FakeRaspClaws:
+        def __init__(self) -> None:
+            self.cmds: list[str] = []
+            self.head_pan_steps = 0
+            self.head_tilt_steps = 0
+
+        def forward(self) -> None:
+            self.cmds.append("forward")
+
+        def backward(self) -> None:
+            self.cmds.append("backward")
+
+        def left(self) -> None:
+            self.cmds.append("left")
+
+        def right(self) -> None:
+            self.cmds.append("right")
+
+        def forward_left_arc(self) -> None:
+            self.cmds.append("forwardLeftArc")
+
+        def forward_right_arc(self) -> None:
+            self.cmds.append("forwardRightArc")
+
+        def send_command(self, c: str) -> None:
+            self.cmds.append(c)
+
+        def look_left(self) -> None:
+            self.cmds.append("lookLeft")
+
+        def look_right(self) -> None:
+            self.cmds.append("lookRight")
+
+        def look_down(self) -> None:
+            self.cmds.append("lookDown")
+
+        def look_home(self) -> None:
+            self.cmds.append("lookHome")
+
+        def stop_move(self) -> None:
+            self.cmds.append("DS")
+
+        def stop_turn(self) -> None:
+            self.cmds.append("TS")
+
+        def stop_all(self) -> None:
+            self.cmds.extend(["DS", "TS"])
+
+        def close(self) -> None:
+            self.cmds.append("close")
+
+    fake = _FakeRaspClaws()
+    bridge = RaspClawsHardwareBridge(robot=fake)
+
+    # 1) 5x Vorwaerts hintereinander darf nur EINMAL "forward" senden (kein DS/TS!)
+    for _ in range(5):
+        bridge.apply_action(ACTION_FORWARD)
+    assert fake.cmds == ["forward"]
+
+    # 2) Weicher Bogenwechsel ohne DS
+    bridge.apply_action(ACTION_ARC_LEFT)
+    assert fake.cmds == ["forward", "forwardLeftArc"]
+
+    # 3) Wechsel Laufen -> Drehen: erst DS, dann left
+    bridge.apply_action(ACTION_TURN_LEFT)
+    assert fake.cmds == ["forward", "forwardLeftArc", "DS", "left"]
+
+    # 4) Wiederholtes Drehen oder Stop-Spam verhindert
+    bridge.apply_action(ACTION_TURN_LEFT)
+    bridge.apply_action(ACTION_STOP)
+    bridge.apply_action(ACTION_STOP)
+    assert fake.cmds == ["forward", "forwardLeftArc", "DS", "left", "DS", "TS"]
+
+    # 5) Kopfschwenk unabhängig davon
+    bridge.apply_action(ACTION_LOOK_LEFT)
+    assert fake.cmds[-2:] == ["lookLeft", "lookLeft"]
