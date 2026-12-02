@@ -52,9 +52,16 @@ _CAN_COLORS_RGB = np.asarray(
 class MockTabletopEnv:
     """Leichtgewichtiger Offline-Tischsimulator (`640x480` RGB) fuer S0-Tests ohne Hardware."""
 
-    def __init__(self, target_can_id: int = 0, target_goal_id: int = 0, seed: int = 7) -> None:
+    def __init__(
+        self,
+        target_can_id: int = 0,
+        target_goal_id: int = 0,
+        target_dest_can_id: int | None = None,
+        seed: int = 7,
+    ) -> None:
         self.target_can_id = int(target_can_id)
         self.target_goal_id = int(target_goal_id)
+        self.target_dest_can_id = None if target_dest_can_id is None else int(target_dest_can_id)
         self.rng = np.random.default_rng(seed)
 
         # Arena: X in [-0.75, +0.75], Y in [-0.40, +0.40]
@@ -267,9 +274,14 @@ class MockTabletopEnv:
                     self.cans_xy[cid, 0] = float(np.clip(self.robot_x + 0.09 * cy, -0.71, 0.71))
                     self.cans_xy[cid, 1] = float(np.clip(self.robot_y + 0.09 * sy, -0.36, 0.36))
 
-        # Pruefe Zieltor-Erfolg (Abstand Dose zu Zieltor < 0.14 m)
-        gx, gy = float(self.goals_xy[self.target_goal_id, 0]), float(self.goals_xy[self.target_goal_id, 1])
+        # Pruefe Zieltor- bzw. Zieldosen-Erfolg (Abstand < 0.14 m)
         tx, ty = float(self.cans_xy[self.target_can_id, 0]), float(self.cans_xy[self.target_can_id, 1])
+        if self.target_dest_can_id is not None:
+            gx = float(self.cans_xy[self.target_dest_can_id, 0])
+            gy = float(self.cans_xy[self.target_dest_can_id, 1])
+        else:
+            gx = float(self.goals_xy[self.target_goal_id, 0])
+            gy = float(self.goals_xy[self.target_goal_id, 1])
         if math.hypot(tx - gx, ty - gy) <= 0.14:
             self.done = True
             self.success = True
@@ -465,11 +477,21 @@ def run_mock_episode(
     max_steps: int,
     out_dir: Path,
     episode_id: str,
+    target_dest_can_id: int | None = None,
     seed: int = 7,
 ) -> Path:
     """Fuehrt eine komplette S0-Episode im Offline-Mock-Simulator aus und speichert `.npz`."""
-    env = MockTabletopEnv(target_can_id=target_can_id, target_goal_id=target_goal_id, seed=seed)
-    ctrl = S0BaselineController(target_can_id=target_can_id, target_goal_id=target_goal_id)
+    env = MockTabletopEnv(
+        target_can_id=target_can_id,
+        target_goal_id=target_goal_id,
+        target_dest_can_id=target_dest_can_id,
+        seed=seed,
+    )
+    ctrl = S0BaselineController(
+        target_can_id=target_can_id,
+        target_goal_id=target_goal_id,
+        target_dest_can_id=target_dest_can_id,
+    )
     task_id = target_can_id * 2 + target_goal_id
     rec = EpisodeRecorder(task_id=task_id, source="sim_mock")
 
@@ -504,6 +526,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("mock_baseline", "live_baseline", "live_teleop"), default="mock_baseline")
     parser.add_argument("--can", type=int, default=0, help="Target can ID: 0=red, 1=green, 2=blue, 3=yellow")
     parser.add_argument("--goal", type=int, default=0, help="Target goal ID: 0=Goal A, 1=Goal B")
+    parser.add_argument("--dest-can", type=int, default=None, help="Optional Ziel-Dosen-ID (0..3) statt Tor, z. B. --can 0 --dest-can 1")
     parser.add_argument("--steps", type=int, default=None, help="Max steps (0=unbegrenzt; Default: teleop=0, baseline=40)")
     parser.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "data" / "episodes" / "s0")
     parser.add_argument("--host", type=str, default="192.168.2.126")
@@ -514,19 +537,26 @@ def main() -> None:
     steps_limit = (0 if args.mode == "live_teleop" else 40) if args.steps is None else int(args.steps)
 
     if args.mode == "mock_baseline":
-        ep_id = f"s0_mock_can{args.can}_goal{args.goal}_{int(time.time())}"
+        dest_tag = f"_to_can{args.dest_can}" if args.dest_can is not None else f"_goal{args.goal}"
+        ep_id = f"s0_mock_can{args.can}{dest_tag}_{int(time.time())}"
         npz_path = run_mock_episode(
             target_can_id=args.can,
             target_goal_id=args.goal,
             max_steps=steps_limit if steps_limit > 0 else 40,
             out_dir=args.out_dir,
             episode_id=ep_id,
+            target_dest_can_id=args.dest_can,
         )
         print(f"[S0 mock_baseline] Saved episode -> {npz_path}")
         return
 
     bridge = RaspClawsHardwareBridge(host=args.host, provenet_root=args.provenet_root)
-    ctrl = S0BaselineController(target_can_id=args.can, target_goal_id=args.goal)
+    ctrl = S0BaselineController(
+        target_can_id=args.can,
+        target_goal_id=args.goal,
+        target_dest_can_id=args.dest_can,
+    )
+    dest_label = f"dest=can{args.dest_can}" if args.dest_can is not None else f"goal={args.goal}"
     rec = EpisodeRecorder(task_id=args.can * 2 + args.goal, source="real_s0" if args.mode == "live_baseline" else "real_teleop")
     t0 = time.monotonic()
 
@@ -557,7 +587,7 @@ def main() -> None:
                     canvas[:288, :288] = fov_vis
                     canvas[:288, 288:] = per_vis
                     hud1 = (
-                        f"step={step_idx:03d} gait={ACTION_NAMES[bridge.active_motion]} "
+                        f"step={step_idx:03d} {dest_label} gait={ACTION_NAMES[bridge.active_motion]} "
                         f"safety=0b{sb:04b} (wall={sb&1} stale={(sb>>1)&1} push={(sb>>2)&1} lim={(sb>>3)&1})"
                     )
                     hud2 = "HOLD WASD/QE/ZC Lauf | TAP J/L/K/H Kopf | SPACE Stop | X/ESC Ende"

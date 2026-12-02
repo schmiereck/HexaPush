@@ -12,7 +12,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH_ROOT))
 
 from robot.episode_io import load_episode_npz
-from robot.s0_baseline import detect_can_observation
+from robot.s0_baseline import S0BaselineController, detect_can_observation
 from robot.s0_runner import MockTabletopEnv, RaspClawsHardwareBridge, run_mock_episode
 from sim.retina import bgr_to_rgb, extract_retina_v1
 from sim.safety_detector import (
@@ -246,3 +246,40 @@ def test_hardware_bridge_continuous_gait_no_stutter() -> None:
     # 5) Kopfschwenk unabhängig davon
     bridge.apply_action(ACTION_LOOK_LEFT)
     assert fake.cmds[-2:] == ["lookLeft", "lookLeft"]
+
+
+def test_s0_can_to_can_push_mode(tmp_path: Path) -> None:
+    """Prueft Uebergangsmodus Dose-zu-Dose (z. B. rote Dose zur gruenen Dose)."""
+    ctrl = S0BaselineController(target_can_id=0, target_goal_id=0, target_dest_can_id=1)
+
+    fov = np.full((3, 48, 48), 140, dtype=np.uint8)
+    per = np.full((3, 16, 16), 140, dtype=np.uint8)
+    # Rote Zieldose im unteren Schieber-Rand + gruene Zieldose mittig voraus
+    fov[:, 34:47, 14:34] = np.asarray([220, 35, 35], dtype=np.uint8)[:, None, None]
+    fov[:, 10:22, 20:28] = np.asarray([35, 190, 55], dtype=np.uint8)[:, None, None]
+    per[:, 4:9, 6:10] = np.asarray([35, 190, 55], dtype=np.uint8)[:, None, None]
+
+    sb = 1 << BIT_CAN_IN_PUSHER
+    act, info = ctrl.step(fov, per, head_pan_deg=0.0, head_tilt_deg=-10.0, safety_bits=sb)
+    assert act == ACTION_FORWARD
+    assert info["phase"] == "push_to_dest_can"
+
+    # Wenn die gruene Zieldose sehr gross vor uns liegt (>=14% Fuellgrad), sauber anhalten
+    fov_near = fov.copy()
+    fov_near[:, 6:34, 12:36] = np.asarray([35, 190, 55], dtype=np.uint8)[:, None, None]
+    act_done, info_done = ctrl.step(fov_near, per, head_pan_deg=0.0, head_tilt_deg=-10.0, safety_bits=sb)
+    assert act_done == ACTION_STOP
+    assert info_done["phase"] == "arrived_at_dest_can"
+
+    # Offline Mock-Episode fuer Rot -> Gruen
+    npz_path = run_mock_episode(
+        target_can_id=0,
+        target_goal_id=0,
+        max_steps=45,
+        out_dir=tmp_path,
+        episode_id="ep_can0_to_can1",
+        target_dest_can_id=1,
+    )
+    assert npz_path.exists()
+    ep = load_episode_npz(npz_path)
+    assert ep["fovea_rgb"].shape[0] >= 5
