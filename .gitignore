@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+netresearch/.venv/
+provenet/.venv/
+
+# Build / Binary Artifacts
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Workspace / Local State
+acc.workspace.json
+.DS_Store
+Thumbs.db
+
+# Large raw captures (processed episodes live in data/episodes/)
+data/raw/
