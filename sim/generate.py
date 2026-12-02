@@ -1,0 +1,112 @@
+"""S1-Batch-Generator: Episoden ohne Echtzeitbremse nach SPEC 5 (NPZ + episodes_index.csv, source = sim_mujoco).
+
+Beispiel:
+  python -m sim.generate --policy babble --episodes 100 --workers 4 --out data/episodes/s1 --seed 0
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import time
+from multiprocessing import Pool
+from pathlib import Path
+
+import numpy as np
+
+from .hexapush_sim import SIM_SPEC_VERSION, HexaPushSim, SimConfig
+from .policies import Babble, GtExpert
+
+INDEX_COLUMNS = ["episode_id", "npz_file", "source", "task_id", "num_steps", "success", "termination_reason", "has_gt"]
+
+
+def run_episode(sim: HexaPushSim, policy, task_id=None) -> tuple[dict, str]:
+    """Kausal: action_id[t] wird nach Bild t gewaehlt und fuehrt zu Bild t+1; das letzte Bild hat action 0."""
+    obs = sim.reset(task_id)
+    keys = ("fovea_rgb", "periph_rgb", "head_pan_deg", "head_tilt_deg", "safety_bits", "timestamp_sec")
+    rec = {k: [] for k in keys + ("action_id",)}
+    gts = {k: [] for k in ("gt_robot_xy_yaw", "gt_cans_xy", "gt_head_pan_tilt_deg", "gt_can_in_pusher")}
+    done, reason = False, ""
+    while True:
+        for k in keys:
+            rec[k].append(obs[k])
+        g = sim.gt()
+        for k in gts:
+            gts[k].append(g[k])
+        if done:
+            rec["action_id"].append(0)
+            break
+        a = int(policy(sim, obs))
+        rec["action_id"].append(a)
+        obs, done, reason = sim.step(a)
+    T = len(rec["action_id"])
+    out = {
+        "fovea_rgb": np.stack(rec["fovea_rgb"]).astype(np.uint8),
+        "periph_rgb": np.stack(rec["periph_rgb"]).astype(np.uint8),
+        "head_pan_deg": np.asarray(rec["head_pan_deg"], np.float32),
+        "head_tilt_deg": np.asarray(rec["head_tilt_deg"], np.float32),
+        "task_id": np.full(T, sim.task_id, np.uint8),
+        "action_id": np.asarray(rec["action_id"], np.uint8),
+        "safety_bits": np.asarray(rec["safety_bits"], np.uint8),
+        "timestamp_sec": np.asarray(rec["timestamp_sec"], np.float64),
+        "done": np.arange(T) == T - 1,
+        "success": np.asarray(reason == "success"),
+        "termination_reason": np.asarray(reason),
+        "source": np.asarray("sim_mujoco"),
+        "gt_goals_xy": sim.gt()["gt_goals_xy"],
+        "sim_version": np.asarray(SIM_SPEC_VERSION),
+    }
+    for k, v in gts.items():
+        out[k] = np.stack(v)
+    return out, reason
+
+
+def _worker(args):
+    seed, n, policy, out_dir, max_steps = args
+    sim = HexaPushSim(SimConfig(max_steps=max_steps), seed=seed)
+    rng = np.random.default_rng(seed + 10_000)
+    rows = []
+    for e in range(n):
+        pol = Babble(rng) if policy == "babble" else GtExpert()
+        ep, reason = run_episode(sim, pol)
+        eid = f"s1_{policy}_seed{seed}_ep{e:04d}_task{sim.task_id}"
+        np.savez_compressed(Path(out_dir) / f"{eid}.npz", **ep)
+        rows.append([eid, f"{eid}.npz", "sim_mujoco", sim.task_id, len(ep["action_id"]), int(reason == "success"), reason, 1])
+    sim.close()
+    return rows
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--policy", choices=["babble", "gt_expert"], default="babble")
+    ap.add_argument("--episodes", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--max-steps", type=int, default=300)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", default="data/episodes/s1")
+    a = ap.parse_args()
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    per = [a.episodes // a.workers + (i < a.episodes % a.workers) for i in range(a.workers)]
+    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps) for i, n in enumerate(per) if n > 0]
+    t0 = time.time()
+    if a.workers > 1:
+        with Pool(a.workers) as p:
+            parts = p.map(_worker, jobs)
+    else:
+        parts = [_worker(j) for j in jobs]
+    idx = out / "episodes_index.csv"
+    new = not idx.exists()
+    with idx.open("a", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(INDEX_COLUMNS)
+        for rows in parts:
+            w.writerows(rows)
+    rows = [r for p in parts for r in p]
+    steps = sum(r[4] for r in rows)
+    print(f"{len(rows)} Episoden, {steps} Schritte, {sum(r[5] for r in rows)} Erfolge, {time.time() - t0:.1f} s -> {out}")
+
+
+if __name__ == "__main__":
+    main()

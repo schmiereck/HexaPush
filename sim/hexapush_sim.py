@@ -1,0 +1,412 @@
+"""S1: neutrale MuJoCo-Simulation des HexaPush-Dosenspiels (SPEC v0.1.1).
+
+Aufbau (Owner: NetResearch, gemeinsam ausgefuehrt mit ProveNet):
+- Tisch 1.50 x 0.80 m mit Banden, 4 Dosen (rot/gruen/blau/gelb, freie Koerper), 2 S/W-Tore an den
+  schmalen Seiten (Tor A: 2x3-Schachbrett bei x = -0.75, Tor B: Zielscheibe bei x = +0.75), 0..5 Stoerobjekte.
+- Roboter: Rumpf kinematisch gefuehrt (Gleitgelenke x, y und Gier-Gelenk mit Positionsreglern, so dass Banden
+  und Dosen ihn physikalisch aufhalten), Beine nur sichtbar, Schieber aus zwei Federdraht-Kapseln (Trichter
+  nach SPEC 1). Je Aktion (dt_step = 0.20 s) faehrt der Sollwert die Schrittweite aus SPEC 3 ab, multipliziert
+  mit einem Schlupffaktor je Episode und Rauschen je Schritt.
+- Kopf: Kamera am Rumpf; Pan/Tilt setzen die Kameralage direkt (SPEC 3: +-10 Grad je LOOK-Aktion, geklemmt).
+- Beobachtung: 640x480-RGB-Render -> sim.retina.extract_retina_v1 -> (fovea, periph);
+  safety_bits ausschliesslich ueber sim.safety_detector.compute_safety_bits_v1.
+- gt_* (Roboterpose, Dosenpositionen, Tore, Kopfwinkel, Dose im Schieber) nur fuer Auswertung / Labels.
+
+VORLAEUFIG (bis zur Kalibrierung mit gemessenen Werten vom echten RaspClaws, siehe GEOMETRY):
+Kamerahoehe/-lage, vertikales Sichtfeld, Rumpf- und Schiebermasse, Torzone (Erfolgsdefinition).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field, replace
+
+import mujoco
+import numpy as np
+
+from .retina import extract_retina_v1
+from .safety_detector import (
+    ACTION_LOOK_DOWN, ACTION_LOOK_HOME, ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, NUM_ACTIONS, compute_safety_bits_v1,
+)
+
+SIM_SPEC_VERSION = "sim_s1_v0"
+DT_STEP = 0.20
+TABLE_X, TABLE_Y = 0.75, 0.40          # halbe Innenmasse
+CAN_R, CAN_H = 0.0375, 0.11
+CAN_RGB = ((0.80, 0.12, 0.10), (0.15, 0.62, 0.20), (0.12, 0.25, 0.80), (0.92, 0.80, 0.12))
+GOAL_W, GOAL_H = 0.21, 0.15
+GOALS_XY = np.array([[-TABLE_X, 0.0], [TABLE_X, 0.0]], dtype=np.float32)
+
+# Schrittweiten je Aktion (SPEC 3): (vor m, links m, Gier Grad) im Roboterrahmen
+MOTION = {
+    0: (0.0, 0.0, 0.0), 1: (0.04, 0.0, 0.0), 2: (-0.04, 0.0, 0.0), 3: (0.0, 0.0, 12.0), 4: (0.0, 0.0, -12.0),
+    5: (0.035, 0.0, 8.0), 6: (0.035, 0.0, -8.0), 7: (0.0, 0.025, 0.0), 8: (0.0, -0.025, 0.0),
+}
+PAN_LIM, TILT_MIN, TILT_MAX = 60.0, -45.0, 30.0
+HOME_PAN, HOME_TILT = 0.0, -10.0
+
+
+@dataclass(frozen=True)
+class Geometry:
+    """Vorlaeufige Robotermasse (aus den Live-Frames geschaetzt; Kalibrierung offen)."""
+    body_len: float = 0.20               # Rumpf-Kollisionsquader inkl. Beinen (x)
+    body_wid: float = 0.22               # (y)
+    body_z: tuple[float, float] = (0.012, 0.09)
+    pusher_x: tuple[float, float] = (0.10, 0.17)       # Draht von Rumpffront bis Spitze
+    pusher_half_w: tuple[float, float] = (0.041, 0.053)  # halbe Weite hinten / vorne
+    pusher_z: float = 0.032
+    cam_pos: tuple[float, float, float] = (0.075, 0.0, 0.14)
+    cam_fovy: float = 41.0               # Grad (RPi-Kamera v1: ~41 vertikal, ~54 horizontal)
+
+
+@dataclass(frozen=True)
+class Randomization:
+    light_diffuse: tuple[float, float] = (0.35, 0.75)
+    light_temp: tuple[float, float] = (-0.15, 0.15)    # >0 warm, <0 kalt
+    ambient: tuple[float, float] = (0.30, 0.55)
+    shadows_p: float = 0.7
+    color_jitter: float = 0.06
+    table_rgb: tuple[float, float, float] = (0.78, 0.66, 0.48)
+    wall_rgb: tuple[float, float, float] = (0.90, 0.90, 0.88)
+    friction: tuple[float, float] = (0.25, 0.7)
+    can_mass: tuple[float, float] = (0.04, 0.20)
+    slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
+    step_noise: float = 0.10                           # relatives Rauschen je Schritt
+    distractors: tuple[int, int] = (0, 5)
+    pixel_noise: float = 3.0                           # Std. in Grauwerten
+    stale_p: float = 0.0                               # Wahrscheinlichkeit eines schwarzen Frames
+
+
+@dataclass(frozen=True)
+class SimConfig:
+    geometry: Geometry = field(default_factory=Geometry)
+    rand: Randomization = field(default_factory=Randomization)
+    max_steps: int = 600
+    goal_depth: float = 0.07             # Torzone: Dosenmitte <= so weit vor der Torbande ...
+    width: int = 640
+    height: int = 480
+
+
+def goal_geoms() -> str:
+    """Tor A (x = -0.75): weisse A5-Tafel mit 2x3-Schachbrett (Felder 7 x 7.5 cm); Tor B (x = +0.75):
+    weisse Tafel mit konzentrischer Zielscheibe. Nur sichtbar (die Bande dahinter haelt die Dosen auf)."""
+    out = []
+    for k, sx in ((0, -1), (1, 1)):
+        x = sx * (TABLE_X - 0.002)
+        out.append(f'  <geom name="goal_{k}_board" type="box" size="0.002 {GOAL_W / 2} {GOAL_H / 2}" pos="{x} 0 {GOAL_H / 2}"'
+                   f' rgba="0.93 0.93 0.93 1" contype="0" conaffinity="0"/>')
+    xa = -TABLE_X + 0.0045
+    for r in range(2):
+        for c in range(3):
+            if (r + c) % 2 == 0:
+                y = (c - 1) * GOAL_W / 3
+                z = GOAL_H / 4 + r * GOAL_H / 2
+                out.append(f'  <geom type="box" size="0.0005 {GOAL_W / 6} {GOAL_H / 4}" pos="{xa} {y:.4f} {z:.4f}"'
+                           f' rgba="0.06 0.06 0.06 1" contype="0" conaffinity="0"/>')
+    for i, (rad, col) in enumerate(((0.07, 0.06), (0.05, 0.93), (0.03, 0.06), (0.012, 0.93))):
+        xb = TABLE_X - 0.0045 - 0.0006 * i
+        out.append(f'  <geom type="cylinder" size="{rad} 0.0003" pos="{xb:.4f} 0 {GOAL_H / 2}" euler="0 1.5708 0"'
+                   f' rgba="{col} {col} {col} 1" contype="0" conaffinity="0"/>')
+    return "\n".join(out)
+
+
+def _quat_mul(a, b):
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return np.array([w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                     w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2])
+
+
+def _axis_quat(axis, deg):
+    t = math.radians(deg) / 2
+    return np.array([math.cos(t), *(math.sin(t) * np.asarray(axis, float))])
+
+
+_Q_CAM0 = np.empty(4)
+mujoco.mju_mat2Quat(_Q_CAM0, np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]], float).ravel())  # Kamera blickt nach +x
+
+
+def head_quat(pan_deg: float, tilt_deg: float) -> np.ndarray:
+    """Pan um +z (positiv = links), Tilt um -y (negativ = nach unten), dann Kamera-Grundlage."""
+    return _quat_mul(_quat_mul(_axis_quat((0, 0, 1), pan_deg), _axis_quat((0, -1, 0), tilt_deg)), _Q_CAM0)
+
+
+def _rgb(c, rng, jit):
+    c = np.clip(np.asarray(c) + rng.normal(0, jit, 3), 0, 1)
+    return f"{c[0]:.3f} {c[1]:.3f} {c[2]:.3f}"
+
+
+def _free(rng, placed, r, margin=0.03, tries=400, avoid_goals=True):
+    for _ in range(tries):
+        x = rng.uniform(-TABLE_X + r + margin, TABLE_X - r - margin)
+        y = rng.uniform(-TABLE_Y + r + margin, TABLE_Y - r - margin)
+        if avoid_goals and abs(x) > TABLE_X - 0.18 and abs(y) < GOAL_W / 2 + 0.06:
+            continue
+        if all(math.hypot(x - px, y - py) > r + pr + 0.03 for px, py, pr in placed):
+            placed.append((x, y, r))
+            return x, y
+    raise RuntimeError("Keine freie Startposition gefunden")
+
+
+def build_scene(rng: np.random.Generator, cfg: SimConfig):
+    """Erzeugt ein zufaelliges MJCF (Domain Randomization) -> (xml, assets, Startzustand)."""
+    g, R = cfg.geometry, cfg.rand
+    jit = R.color_jitter
+    temp = rng.uniform(*R.light_temp)
+    dif = rng.uniform(*R.light_diffuse)
+    light = np.clip(dif * np.array([1 + temp, 1.0, 1 - temp]), 0, 1.2)
+    amb = rng.uniform(*R.ambient)
+    fr = rng.uniform(*R.friction)
+    placed = []
+    rx, ry = _free(rng, placed, 0.16, avoid_goals=False)
+    ryaw = rng.uniform(-math.pi, math.pi)
+    cans = [(*_free(rng, placed, CAN_R + 0.01), rng.uniform(*R.can_mass)) for _ in range(4)]
+    nd = int(rng.integers(R.distractors[0], R.distractors[1] + 1))
+    dis = []
+    for k in range(nd):
+        kind = rng.choice(["box", "cylinder"])
+        s = rng.uniform(0.02, 0.05)
+        hgt = rng.uniform(0.03, 0.10)
+        x, y = _free(rng, placed, s * 1.42)
+        grey = rng.uniform(0.1, 0.9)
+        base = np.array([grey, grey * rng.uniform(0.85, 1.0), grey * rng.uniform(0.7, 1.0)])  # neutral/braeunlich
+        dis.append((kind, s, hgt, x, y, rng.uniform(0, math.pi), base))
+
+    shadows = "true" if rng.random() < R.shadows_p else "false"
+    hw = 0.035  # halbe Bandenhoehe (0.07 m)
+    lines = [f"""<mujoco model="hexapush_s1">
+ <option timestep="0.002" integrator="implicitfast"/>
+ <visual><global offwidth="{cfg.width}" offheight="{cfg.height}"/><quality shadowsize="2048"/>
+  <headlight ambient="{amb:.3f} {amb:.3f} {amb:.3f}" diffuse="0.25 0.25 0.25" specular="0 0 0"/></visual>
+ <worldbody>
+  <light name="top" pos="{rng.uniform(-0.5, 0.5):.2f} {rng.uniform(-0.4, 0.4):.2f} 1.8" dir="0 0 -1" diffuse="{light[0]:.3f} {light[1]:.3f} {light[2]:.3f}" specular="0.1 0.1 0.1" castshadow="{shadows}" cutoff="80"/>
+  <light name="fill" pos="0 0 2.5" dir="0 0 -1" directional="true" diffuse="{0.5 * light[0]:.3f} {0.5 * light[1]:.3f} {0.5 * light[2]:.3f}" specular="0 0 0" castshadow="false"/>
+  <geom name="floor" type="plane" size="4 4 0.1" pos="0 0 -0.75" rgba="{_rgb((0.25, 0.22, 0.2), rng, 0.05)} 1" contype="0" conaffinity="0"/>
+  <geom name="room_back" type="box" size="0.02 3 1.2" pos="2.2 0 0.4" rgba="{_rgb(rng.uniform(0.3, 0.75, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>
+  <geom name="room_front" type="box" size="0.02 3 1.2" pos="-2.2 0 0.4" rgba="{_rgb(rng.uniform(0.3, 0.75, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>
+  <geom name="room_l" type="box" size="3 0.02 1.2" pos="0 1.8 0.4" rgba="{_rgb(rng.uniform(0.3, 0.75, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>
+  <geom name="room_r" type="box" size="3 0.02 1.2" pos="0 -1.8 0.4" rgba="{_rgb(rng.uniform(0.3, 0.75, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>
+  <geom name="table" type="box" size="{TABLE_X + 0.05} {TABLE_Y + 0.05} 0.02" pos="0 0 -0.02" rgba="{_rgb(R.table_rgb, rng, jit)} 1" friction="{fr:.3f} 0.005 0.0001"/>
+  <geom name="wall_n" type="box" size="{TABLE_X + 0.02} 0.01 {hw}" pos="0 {TABLE_Y + 0.01} {hw}" rgba="{_rgb(R.wall_rgb, rng, jit)} 1"/>
+  <geom name="wall_s" type="box" size="{TABLE_X + 0.02} 0.01 {hw}" pos="0 {-TABLE_Y - 0.01} {hw}" rgba="{_rgb(R.wall_rgb, rng, jit)} 1"/>
+  <geom name="wall_w" type="box" size="0.01 {TABLE_Y} {hw}" pos="{-TABLE_X - 0.01} 0 {hw}" rgba="{_rgb(R.wall_rgb, rng, jit)} 1"/>
+  <geom name="wall_e" type="box" size="0.01 {TABLE_Y} {hw}" pos="{TABLE_X + 0.01} 0 {hw}" rgba="{_rgb(R.wall_rgb, rng, jit)} 1"/>"""]
+    lines.append(goal_geoms())
+    for k in range(int(rng.integers(3, 9))):
+        ang = rng.uniform(-math.pi, math.pi)
+        rad = rng.uniform(1.2, 1.9)
+        sz = rng.uniform(0.1, 0.4, 3)
+        lines.append(f'  <geom name="room_obj_{k}" type="box" size="{sz[0]:.2f} {sz[1]:.2f} {sz[2]:.2f}"'
+                     f' pos="{rad * math.cos(ang):.2f} {rad * math.sin(ang):.2f} {sz[2] - 0.2:.2f}"'
+                     f' rgba="{_rgb(rng.uniform(0.1, 0.9, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>')
+    for i, (x, y, m) in enumerate(cans):
+        lines.append(f'  <body name="can_{i}" pos="{x:.4f} {y:.4f} {CAN_H / 2}"><freejoint/>'
+                     f'<geom type="cylinder" size="{CAN_R} {CAN_H / 2}" mass="{m:.3f}" rgba="{_rgb(CAN_RGB[i], rng, jit)} 1"'
+                     f' friction="{fr:.3f} 0.005 0.0001"/></body>')
+    for k, (kind, s, hgt, x, y, yaw, base) in enumerate(dis):
+        size = f"{s:.3f} {hgt / 2:.3f}" if kind == "cylinder" else f"{s:.3f} {s * rng.uniform(0.5, 1.0):.3f} {hgt / 2:.3f}"
+        lines.append(f'  <body name="dis_{k}" pos="{x:.4f} {y:.4f} {hgt / 2:.3f}" euler="0 0 {yaw:.3f}"><freejoint/>'
+                     f'<geom type="{kind}" size="{size}" mass="{rng.uniform(0.05, 0.3):.3f}" rgba="{_rgb(base, rng, 0.02)} 1"'
+                     f' friction="{fr:.3f} 0.005 0.0001"/></body>')
+    bl, bw = g.body_len / 2, g.body_wid / 2
+    z0, z1 = g.body_z
+    (px0, px1), (hw0, hw1) = g.pusher_x, g.pusher_half_w
+    legs = []
+    for sx in (-1, 0, 1):
+        for sy in (-1, 1):
+            x = sx * 0.065
+            legs.append(f'<geom type="capsule" fromto="{x} {sy * 0.05} 0.06 {x + sx * 0.02} {sy * (bw - 0.005)} 0.005"'
+                        f' size="0.008" rgba="0.12 0.12 0.14 1" contype="0" conaffinity="0"/>')
+    lines.append(f"""  <body name="base" pos="0 0 0">
+   <joint name="rx" type="slide" axis="1 0 0" armature="0.05"/>
+   <joint name="ry" type="slide" axis="0 1 0" armature="0.05"/>
+   <joint name="ryaw" type="hinge" axis="0 0 1" armature="0.005"/>
+   <geom name="body" type="box" size="{bl} {bw - 0.04} {(z1 - z0) / 2}" pos="0 0 {(z0 + z1) / 2}" mass="1.2" rgba="0.10 0.11 0.14 1"/>
+   <geom name="body_legs" type="box" size="{bl - 0.02} {bw} 0.02" pos="0 0 {z0 + 0.02}" mass="0.1" rgba="0 0 0 0"/>
+   <geom name="board" type="box" size="0.05 0.04 0.004" pos="0 0 {z1 + 0.004}" rgba="0.1 0.3 0.6 1" contype="0" conaffinity="0"/>
+   <geom name="head" type="box" size="0.02 0.035 0.02" pos="{g.cam_pos[0] - 0.02} 0 {g.cam_pos[2]}" rgba="0.15 0.15 0.17 1" contype="0" conaffinity="0"/>
+   {" ".join(legs)}
+   <geom name="wire_l" type="capsule" fromto="{px0} {hw0} {g.pusher_z} {px1} {hw1} {g.pusher_z}" size="0.0025" mass="0.01" rgba="0.75 0.75 0.78 1"/>
+   <geom name="wire_r" type="capsule" fromto="{px0} {-hw0} {g.pusher_z} {px1} {-hw1} {g.pusher_z}" size="0.0025" mass="0.01" rgba="0.75 0.75 0.78 1"/>
+   <camera name="eye" pos="{g.cam_pos[0]} {g.cam_pos[1]} {g.cam_pos[2]}" fovy="{g.cam_fovy}"/>
+  </body>
+ </worldbody>
+ <contact><exclude body1="world" body2="base"/></contact>
+ <actuator>
+  <position name="ax" joint="rx" kp="3000" kv="130"/>
+  <position name="ay" joint="ry" kp="3000" kv="130"/>
+  <position name="ayaw" joint="ryaw" kp="60" kv="2"/>
+ </actuator>
+</mujoco>""")
+    # Kontakte mit dem Tisch (world) sind fuer den Rumpf ausgeschlossen; Banden sind ebenfalls world-Geoms,
+    # daher eigene Bandenkontakte ueber einen separaten Koerper (siehe _wall_body unten).
+    xml = "\n".join(lines)
+    xml = xml.replace('<geom name="wall_', '<geom class_="wall" name="wall_')
+    start = {"robot": (rx, ry, ryaw), "n_distractors": nd}
+    return _walls_as_body(xml), {}, start
+
+
+def _walls_as_body(xml: str) -> str:
+    """Banden in einen statischen Koerper verschieben, damit nur der Tischkontakt des Rumpfs ausgeschlossen ist."""
+    out, walls = [], []
+    for line in xml.split("\n"):
+        if 'class_="wall"' in line:
+            walls.append(line.replace(' class_="wall"', ""))
+        else:
+            out.append(line)
+    i = out.index(next(l for l in out if 'name="goal_0_board"' in l))
+    out[i:i] = ['  <body name="walls">'] + walls + ["  </body>"]
+    return "\n".join(out)
+
+
+class HexaPushSim:
+    """Eine Episode je reset(); step(action) fuehrt eine Aktion ueber dt_step = 0.20 s aus."""
+
+    def __init__(self, cfg: SimConfig | None = None, seed: int = 0):
+        self.cfg = cfg or SimConfig()
+        self.rng = np.random.default_rng(seed)
+        self.renderer = None
+        self.model = None
+
+    # ---------------------------------------------------------------- Aufbau
+    def reset(self, task_id: int | None = None) -> dict:
+        xml, assets, start = build_scene(self.rng, self.cfg)
+        self.model = mujoco.MjModel.from_xml_string(xml, assets)
+        self.data = mujoco.MjData(self.model)
+        if self.renderer is not None:
+            self.renderer.close()
+        self.renderer = mujoco.Renderer(self.model, self.cfg.height, self.cfg.width)
+        m = self.model
+        self.cam = m.camera("eye").id
+        self.j = {n: m.joint(n).qposadr[0] for n in ("rx", "ry", "ryaw")}
+        self.can_adr = [m.joint(m.body(f"can_{i}").jntadr[0]).qposadr[0] for i in range(4)]
+        rx, ry, ryaw = start["robot"]
+        self.data.qpos[[self.j["rx"], self.j["ry"], self.j["ryaw"]]] = rx, ry, ryaw
+        self.data.ctrl[:] = rx, ry, ryaw
+        mujoco.mj_forward(m, self.data)
+        for _ in range(100):                         # Dosen setzen sich
+            mujoco.mj_step(m, self.data)
+        self.task_id = int(self.rng.integers(0, 8)) if task_id is None else int(task_id)
+        self.target_can, self.target_goal = self.task_id // 2, self.task_id % 2
+        self.slip = self.rng.uniform(*self.cfg.rand.slip)
+        self.pan, self.tilt = HOME_PAN, HOME_TILT
+        self.t = 0
+        self.n_distractors = start["n_distractors"]
+        return self._observe()
+
+    def close(self):
+        if self.renderer is not None:
+            self.renderer.close()
+            self.renderer = None
+
+    # ---------------------------------------------------------------- Zustand
+    def set_robot_pose(self, x: float, y: float, yaw: float) -> None:
+        """Nur fuer Tests/Kalibrierbilder: Rumpf direkt umsetzen."""
+        self.data.qpos[[self.j["rx"], self.j["ry"], self.j["ryaw"]]] = x, y, yaw
+        self.data.qvel[:] = 0
+        self.data.ctrl[:3] = x, y, yaw
+        mujoco.mj_forward(self.model, self.data)
+
+    def robot_pose(self) -> np.ndarray:
+        q = self.data.qpos
+        return np.array([q[self.j["rx"]], q[self.j["ry"]], q[self.j["ryaw"]]], dtype=np.float64)
+
+    def cans_xyz(self) -> np.ndarray:
+        return np.array([self.data.qpos[a:a + 3] for a in self.can_adr])
+
+    def to_robot(self, xy: np.ndarray) -> np.ndarray:
+        x, y, yaw = self.robot_pose()
+        d = np.asarray(xy, float) - np.array([x, y])
+        c, s = math.cos(yaw), math.sin(yaw)
+        return np.stack([c * d[..., 0] + s * d[..., 1], -s * d[..., 0] + c * d[..., 1]], -1)
+
+    def can_in_pusher(self) -> np.ndarray:
+        r = self.to_robot(self.cans_xyz()[:, :2])
+        g = self.cfg.geometry
+        return (r[:, 0] > g.pusher_x[0]) & (r[:, 0] < g.pusher_x[1] + CAN_R) & (np.abs(r[:, 1]) < g.pusher_half_w[1])
+
+    def in_goal(self) -> np.ndarray:
+        """(4, 2) bool: Dosenmitte in der Torzone vor Tor A / Tor B (vorlaeufige Erfolgsdefinition)."""
+        c = self.cans_xyz()
+        out = np.zeros((4, 2), bool)
+        for k, sx in ((0, -1), (1, 1)):
+            out[:, k] = (sx * c[:, 0] > TABLE_X - CAN_R - self.cfg.goal_depth) & (np.abs(c[:, 1]) < GOAL_W / 2) & (c[:, 2] > 0.03)
+        return out
+
+    def gt(self) -> dict:
+        x, y, yaw = self.robot_pose()
+        return {"gt_robot_xy_yaw": np.array([x, y, yaw], np.float32),
+                "gt_cans_xy": self.cans_xyz()[:, :2].astype(np.float32),
+                "gt_goals_xy": GOALS_XY,
+                "gt_head_pan_tilt_deg": np.array([self.pan, self.tilt], np.float32),
+                "gt_can_in_pusher": self.can_in_pusher()}
+
+    # ---------------------------------------------------------------- Bild
+    def render_rgb(self) -> np.ndarray:
+        self.model.cam_quat[self.cam] = head_quat(self.pan, self.tilt)
+        mujoco.mj_forward(self.model, self.data)
+        self.renderer.update_scene(self.data, camera=self.cam)
+        img = self.renderer.render()
+        R = self.cfg.rand
+        if R.pixel_noise > 0:
+            img = np.clip(img + self.rng.normal(0, R.pixel_noise, img.shape), 0, 255).astype(np.uint8)
+        return img
+
+    def _observe(self) -> dict:
+        img = self.render_rgb()
+        if self.cfg.rand.stale_p > 0 and self.rng.random() < self.cfg.rand.stale_p:
+            img = np.zeros_like(img)
+        fov, per = extract_retina_v1(img)
+        bits, diag = compute_safety_bits_v1(fov, per, self.pan, self.tilt, 0.0)
+        return {"fovea_rgb": fov, "periph_rgb": per, "head_pan_deg": np.float32(self.pan),
+                "head_tilt_deg": np.float32(self.tilt), "task_id": self.task_id, "safety_bits": bits,
+                "safety_diag": diag, "timestamp_sec": self.t * DT_STEP}
+
+    # ---------------------------------------------------------------- Schritt
+    def step(self, action: int):
+        a = int(action)
+        if not 0 <= a < NUM_ACTIONS:
+            raise ValueError(f"action {a} not in 0..12")
+        if a in MOTION:
+            self._move(*MOTION[a])
+        else:
+            if a == ACTION_LOOK_LEFT:
+                self.pan = min(PAN_LIM, self.pan + 10.0)
+            elif a == ACTION_LOOK_RIGHT:
+                self.pan = max(-PAN_LIM, self.pan - 10.0)
+            elif a == ACTION_LOOK_DOWN:
+                self.tilt = max(TILT_MIN, self.tilt - 10.0)
+            elif a == ACTION_LOOK_HOME:
+                self.pan, self.tilt = HOME_PAN, HOME_TILT
+            self._move(0.0, 0.0, 0.0)
+        self.t += 1
+        obs = self._observe()
+        done, reason = self._termination()
+        return obs, done, reason
+
+    def _move(self, fwd, left, yaw_deg):
+        m, d, R = self.model, self.data, self.cfg.rand
+        x, y, yaw = self.robot_pose()
+        k = self.slip * (1 + self.rng.normal(0, R.step_noise)) if (fwd or left or yaw_deg) else 0.0
+        c, s = math.cos(yaw), math.sin(yaw)
+        goal = np.array([x + k * (c * fwd - s * left), y + k * (s * fwd + c * left), yaw + k * math.radians(yaw_deg)])
+        start = np.array([x, y, yaw])
+        n = int(round(DT_STEP / m.opt.timestep))
+        ramp = int(n * 0.75)
+        for i in range(n):
+            d.ctrl[:3] = start + (goal - start) * min(1.0, (i + 1) / ramp)
+            mujoco.mj_step(m, d)
+
+    def _termination(self):
+        ig = self.in_goal()
+        tc, tg = self.target_can, self.target_goal
+        if ig[tc, tg]:
+            return True, "success"
+        if ig.any():
+            return True, "wrong_can_in_goal"
+        c = self.cans_xyz()
+        if (c[:, 2] < -0.05).any() or (np.abs(c[:, 0]) > TABLE_X + 0.05).any() or (np.abs(c[:, 1]) > TABLE_Y + 0.05).any():
+            return True, "can_off_table"
+        if self.t >= self.cfg.max_steps:
+            return True, "timeout"
+        return False, ""
