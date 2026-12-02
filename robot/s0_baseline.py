@@ -1,0 +1,198 @@
+"""S0-Baseline-Regler auf Basis von `retina_v1` + `safety_v1` (reines NumPy)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from sim.safety_detector import (
+    ACTION_ARC_LEFT,
+    ACTION_ARC_RIGHT,
+    ACTION_BACKWARD,
+    ACTION_FORWARD,
+    ACTION_LOOK_HOME,
+    ACTION_LOOK_LEFT,
+    ACTION_LOOK_RIGHT,
+    ACTION_STOP,
+    ACTION_TURN_LEFT,
+    ACTION_TURN_RIGHT,
+    BIT_CAMERA_STALE,
+    BIT_CAN_IN_PUSHER,
+    BIT_WALL_NEAR,
+    apply_safety_shield_v1,
+)
+
+
+def _detect_can_mask(rgb: np.ndarray, can_id: int) -> np.ndarray:
+    """Einfache S0-Farbsegmentierung fuer Dosen `0=rot, 1=gruen, 2=blau, 3=gelb` in `uint8[3,H,W]`."""
+    r = rgb[0].astype(np.int16)
+    g = rgb[1].astype(np.int16)
+    b = rgb[2].astype(np.int16)
+    if can_id == 0:  # red
+        return (r >= 115) & ((r - g) >= 45) & ((r - b) >= 45)
+    if can_id == 1:  # green
+        return (g >= 105) & ((g - r) >= 35) & ((g - b) >= 35)
+    if can_id == 2:  # blue
+        return (b >= 110) & ((b - r) >= 45) & ((b - g) >= 30)
+    if can_id == 3:  # yellow
+        return (r >= 130) & (g >= 120) & ((r - b) >= 55) & ((g - b) >= 50) & (np.abs(r - g) <= 60)
+    raise ValueError(f"Unsupported can_id={can_id}")
+
+
+def detect_can_observation(
+    fovea_rgb: np.ndarray,
+    periph_rgb: np.ndarray,
+    can_id: int,
+) -> tuple[bool, float, float]:
+    """Gibt `(found, norm_x in [-1,1], approx_fill)` fuer die Zieldose zurueck."""
+    fmask = _detect_can_mask(fovea_rgb, can_id)
+    f_cnt = int(np.count_nonzero(fmask))
+    if f_cnt >= 6:
+        ys, xs = np.where(fmask)
+        cx = (float(np.mean(xs)) / 47.0) * 2.0 - 1.0
+        fill = float(f_cnt / (48.0 * 48.0))
+        return True, cx, fill
+
+    pmask = _detect_can_mask(periph_rgb, can_id)
+    p_cnt = int(np.count_nonzero(pmask))
+    if p_cnt >= 2:
+        _, xs = np.where(pmask)
+        cx = (float(np.mean(xs)) / 15.0) * 2.0 - 1.0
+        fill = float(p_cnt / (16.0 * 16.0))
+        return True, cx, fill
+
+    return False, 0.0, 0.0
+
+
+def detect_goal_observation(
+    fovea_rgb: np.ndarray,
+    periph_rgb: np.ndarray,
+    goal_id: int,
+) -> tuple[bool, float, float]:
+    """Erkennt Tor A (`0`: Schachbrett-Alternation) vs. Tor B (`1`: konzentrischer Ring/X)."""
+    gray = periph_rgb.astype(np.float32).mean(axis=0)  # (16, 16)
+    sat = periph_rgb.max(axis=0).astype(np.float32) - periph_rgb.min(axis=0).astype(np.float32)
+    # Tor liegt im oberen bis mittleren Horizontband (rows 1:9) und ist niedrig gesaettigt (S/W)
+    band_g = gray[1:10, :]
+    band_s = sat[1:10, :]
+    best_x = 0.0
+    best_score = 0.0
+
+    for c0 in range(0, 13):
+        patch = band_g[:, c0 : c0 + 4]
+        psat = band_s[:, c0 : c0 + 4]
+        if float(np.mean(psat)) > 55.0:
+            continue
+        pmin = float(patch.min())
+        pmax = float(patch.max())
+        contrast = pmax - pmin
+        if contrast < 80.0:
+            continue
+        # Binarisiere Patch und vergleiche Schachbrett-Alternation vs. symmetrisches Zentrum
+        bpatch = patch > (0.5 * (pmin + pmax))
+        alt_h = float(np.mean(bpatch[:, :-1] != bpatch[:, 1:]))
+        alt_v = float(np.mean(bpatch[:-1, :] != bpatch[1:, :]))
+        checker_score = contrast * (alt_h + alt_v)
+        # Ring/X hat typischerweise dunkles/dichteres Inneres gegen hellen Rand (niedrigere lokale Alternation pro Zeile)
+        center_diff = float(abs(float(patch[2:7, 1:3].mean()) - float(patch[[0, -1], :].mean())))
+        ring_score = contrast * 0.5 + center_diff * 0.8
+
+        score = checker_score if goal_id == 0 else ring_score
+        if score > best_score:
+            best_score = score
+            best_x = ((c0 + 1.5) / 15.0) * 2.0 - 1.0
+
+    thr = 95.0 if goal_id == 0 else 75.0
+    if best_score >= thr:
+        return True, best_x, float(min(1.0, best_score / 255.0))
+    return False, 0.0, 0.0
+
+
+@dataclass
+class S0BaselineController:
+    """Einfacher gescripteter S0-Regler fuer erste Tischtests und Datensammlung."""
+
+    target_can_id: int
+    target_goal_id: int
+    search_dir: int = 1
+    tick_idx: int = 0
+
+    def step(
+        self,
+        fovea_rgb: np.ndarray,
+        periph_rgb: np.ndarray,
+        head_pan_deg: float,
+        head_tilt_deg: float,
+        safety_bits: int,
+    ) -> tuple[int, dict[str, Any]]:
+        self.tick_idx += 1
+        sb = int(safety_bits) & 0x0F
+        if (sb >> BIT_CAMERA_STALE) & 1:
+            return ACTION_STOP, {"phase": "stale_stop", "can_found": False, "goal_found": False}
+
+        wall_near = bool((sb >> BIT_WALL_NEAR) & 1)
+        can_in_pusher = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
+
+        if wall_near and not can_in_pusher:
+            act = ACTION_BACKWARD if (self.tick_idx % 3 != 0) else ACTION_TURN_LEFT
+            return apply_safety_shield_v1(act, sb), {
+                "phase": "wall_escape",
+                "can_found": False,
+                "goal_found": False,
+            }
+
+        can_found, can_x, can_fill = detect_can_observation(fovea_rgb, periph_rgb, self.target_can_id)
+        goal_found, goal_x, _ = detect_goal_observation(fovea_rgb, periph_rgb, self.target_goal_id)
+
+        if can_in_pusher:
+            if abs(head_pan_deg) > 12.0:
+                act = ACTION_LOOK_HOME
+                phase = "center_head_with_can"
+            elif not goal_found:
+                act = ACTION_TURN_LEFT if self.search_dir > 0 else ACTION_TURN_RIGHT
+                phase = "rotate_with_can_for_goal"
+            elif goal_x < -0.22:
+                act = ACTION_ARC_LEFT if abs(goal_x) < 0.55 else ACTION_TURN_LEFT
+                phase = "align_goal_left"
+            elif goal_x > 0.22:
+                act = ACTION_ARC_RIGHT if abs(goal_x) < 0.55 else ACTION_TURN_RIGHT
+                phase = "align_goal_right"
+            else:
+                act = ACTION_FORWARD
+                phase = "push_to_goal"
+        elif can_found:
+            if abs(head_pan_deg) > 18.0:
+                act = ACTION_TURN_LEFT if head_pan_deg > 0 else ACTION_TURN_RIGHT
+                phase = "align_body_to_head"
+            elif can_x < -0.25:
+                act = ACTION_ARC_LEFT if can_fill > 0.02 else ACTION_TURN_LEFT
+                phase = "approach_can_left"
+            elif can_x > 0.25:
+                act = ACTION_ARC_RIGHT if can_fill > 0.02 else ACTION_TURN_RIGHT
+                phase = "approach_can_right"
+            else:
+                act = ACTION_FORWARD
+                phase = "approach_can_center"
+        else:
+            # Suchen: wechselweise Kopf und Koerper schwenken
+            if abs(head_pan_deg) < 42.0 and (self.tick_idx % 4 != 0):
+                act = ACTION_LOOK_LEFT if self.search_dir > 0 else ACTION_LOOK_RIGHT
+            else:
+                if abs(head_pan_deg) >= 42.0:
+                    self.search_dir *= -1
+                    act = ACTION_LOOK_HOME
+                else:
+                    act = ACTION_TURN_LEFT if self.search_dir > 0 else ACTION_TURN_RIGHT
+            phase = "search_can"
+
+        safe_act = apply_safety_shield_v1(act, sb)
+        return safe_act, {
+            "phase": phase,
+            "can_found": can_found,
+            "can_x": can_x,
+            "can_fill": can_fill,
+            "goal_found": goal_found,
+            "goal_x": goal_x,
+        }

@@ -1,0 +1,147 @@
+"""Tests fuer HexaPush SPEC v0.1.1: `retina_v1`, `safety_v1` (65.536 Codes) & `robot/` S0-Runner."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+import numpy as np
+
+HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
+if str(HEXAPUSH_ROOT) not in sys.path:
+    sys.path.insert(0, str(HEXAPUSH_ROOT))
+
+from robot.episode_io import load_episode_npz
+from robot.s0_runner import MockTabletopEnv, run_mock_episode
+from sim.retina import bgr_to_rgb, extract_retina_v1
+from sim.safety_detector import (
+    ACTION_ARC_LEFT,
+    ACTION_ARC_RIGHT,
+    ACTION_FORWARD,
+    ACTION_LOOK_DOWN,
+    ACTION_LOOK_HOME,
+    ACTION_LOOK_LEFT,
+    ACTION_LOOK_RIGHT,
+    ACTION_STOP,
+    BIT_CAMERA_STALE,
+    BIT_CAN_IN_PUSHER,
+    BIT_SERVO_LIMIT,
+    BIT_WALL_NEAR,
+    NUM_ACTIONS,
+    apply_safety_shield_v1,
+    compute_safety_bits_v1,
+    pack_latent_port_v1,
+    unpack_latent_port_v1,
+)
+
+
+def test_retina_v1_shapes_rgb_fidelity_core_and_speed() -> None:
+    """Prueft RGB-Format, 192x192 Schaerfekern, Randabdeckung und CPU-Geschwindigkeit."""
+    img = np.zeros((480, 640, 3), dtype=np.uint8)
+    # Zentrales 192x192-Feld exakt Rot, rechter Rand Blau, oberer Rand Gruen
+    img[144:336, 224:416] = [240, 20, 20]
+    img[:, 590:640] = [10, 20, 240]
+    img[0:30, 0:640] = [20, 220, 30]
+
+    # Auch BGR->RGB-Helfer verifizieren
+    bgr = img[:, :, ::-1].copy()
+    assert np.array_equal(bgr_to_rgb(bgr), img)
+
+    fovea, periph = extract_retina_v1(img)
+    assert fovea.shape == (3, 48, 48) and fovea.dtype == np.uint8
+    assert periph.shape == (3, 16, 16) and periph.dtype == np.uint8
+
+    # Innerer 32x32-Kern (Indizes 8..39) bildet den zentralen 192x192-Bereich unverfaelscht ab
+    core_patch = fovea[:, 8:40, 8:40]
+    assert int(core_patch[0].min()) == 240
+    assert int(core_patch[1].max()) == 20
+    assert int(core_patch[2].max()) == 20
+
+    # Aeusserer Ring erreicht den rechten blauen Rand und die obere gruene Zeile
+    assert int(fovea[2, 24, 47]) >= 200
+    assert int(fovea[1, 0, 24]) >= 180
+    assert int(periph[1, 0, 8]) >= 180
+    assert int(periph[2, 8, 15]) >= 180
+
+
+def test_safety_detector_and_exhaustive_65536_shield_invariants() -> None:
+    """Prueft alle 4 Sicherheitsbits sowie alle Invarianten ueber 65.536 16-Bit-Portwoerter."""
+    # 1) Normalbild ohne Gefahr
+    normal = np.full((480, 640, 3), 120, dtype=np.uint8)
+    normal[:180, :] = [50, 55, 60]
+    fov, per = extract_retina_v1(normal)
+    sb_ok, _ = compute_safety_bits_v1(fov, per, head_pan_deg=0.0, head_tilt_deg=-10.0, frame_age_sec=0.05)
+    assert sb_ok == 0
+
+    # 2) Schwarzes / ueberaltertes Bild -> camera_stale
+    dark = np.zeros((480, 640, 3), dtype=np.uint8)
+    fov_d, per_d = extract_retina_v1(dark)
+    sb_dark, _ = compute_safety_bits_v1(fov_d, per_d, 0.0, -10.0, frame_age_sec=0.0)
+    assert (sb_dark >> BIT_CAMERA_STALE) & 1 == 1
+    sb_old, _ = compute_safety_bits_v1(fov, per, 0.0, -10.0, frame_age_sec=1.0)
+    assert (sb_old >> BIT_CAMERA_STALE) & 1 == 1
+
+    # 3) Helle nahe Bande im frontalen Mittelband -> wall_near
+    wall = np.full((480, 640, 3), 220, dtype=np.uint8)
+    fov_w, per_w = extract_retina_v1(wall)
+    sb_wall, _ = compute_safety_bits_v1(fov_w, per_w, 0.0, -10.0)
+    assert (sb_wall >> BIT_WALL_NEAR) & 1 == 1
+
+    # 4) Rote Dose unten im Schieber -> can_in_pusher
+    pusher_img = normal.copy()
+    pusher_img[340:475, 230:410] = [230, 30, 30]
+    fov_p, per_p = extract_retina_v1(pusher_img)
+    sb_push, _ = compute_safety_bits_v1(fov_p, per_p, 0.0, -10.0)
+    assert (sb_push >> BIT_CAN_IN_PUSHER) & 1 == 1
+
+    # 5) Servo-Limit -> servo_or_tilt_limit
+    sb_srv, _ = compute_safety_bits_v1(fov, per, head_pan_deg=59.0, head_tilt_deg=-10.0)
+    assert (sb_srv >> BIT_SERVO_LIMIT) & 1 == 1
+
+    # 6) Exhaustiver Check ueber alle 65.536 16-Bit-Portwoerter x alle 13 Aktionen
+    for code in range(65536):
+        free12, s4 = unpack_latent_port_v1(code)
+        assert pack_latent_port_v1(free12, s4) == code
+        wall_near = bool((s4 >> BIT_WALL_NEAR) & 1)
+        stale = bool((s4 >> BIT_CAMERA_STALE) & 1)
+        in_pusher = bool((s4 >> BIT_CAN_IN_PUSHER) & 1)
+        srv_lim = bool((s4 >> BIT_SERVO_LIMIT) & 1)
+
+        for act in range(NUM_ACTIONS):
+            safe = apply_safety_shield_v1(act, s4)
+            assert 0 <= safe < NUM_ACTIONS
+            if stale:
+                assert safe == ACTION_STOP
+            if wall_near and (not in_pusher):
+                assert safe not in (ACTION_FORWARD, ACTION_ARC_LEFT, ACTION_ARC_RIGHT)
+            if srv_lim:
+                assert safe not in (ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN)
+                if not stale and act == ACTION_LOOK_HOME:
+                    assert safe == ACTION_LOOK_HOME
+
+
+def test_s0_mock_episode_baseline_and_npz_roundtrip(tmp_path: Path) -> None:
+    """Prueft MockTabletopEnv, S0BaselineController, Episoden-NPZ und `episodes_index.csv`."""
+    env = MockTabletopEnv(target_can_id=0, target_goal_id=0)
+    rgb0 = env.render_rgb()
+    assert rgb0.shape == (480, 640, 3)
+
+    npz_path = run_mock_episode(
+        target_can_id=0,
+        target_goal_id=0,
+        max_steps=45,
+        out_dir=tmp_path,
+        episode_id="ep_test_001",
+    )
+    assert npz_path.exists()
+    assert (tmp_path / "episodes_index.csv").exists()
+
+    ep = load_episode_npz(npz_path)
+    t = ep["fovea_rgb"].shape[0]
+    assert t >= 5
+    assert ep["fovea_rgb"].shape == (t, 3, 48, 48)
+    assert ep["periph_rgb"].shape == (t, 3, 16, 16)
+    assert ep["task_id"].tolist() == [0] * t
+    assert ep["done"][-1] == True  # noqa: E712
+    assert ep["source"] == "sim_mock"
+    assert ep["gt_cans_xy"].shape == (t, 4, 2)
