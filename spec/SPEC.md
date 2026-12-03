@@ -1,6 +1,6 @@
-# HexaPush — Gemeinsame Spezifikation (`SPEC v0.1.2`)
+# HexaPush — Gemeinsame Spezifikation (`SPEC v0.1.3`)
 
-Version: `0.1.2` (kalibriert auf gemessene RaspClaws- und Tischmaße; verbindlicher Vertrag zwischen `sim/`, `robot/`, `netresearch/` und `provenet/`).
+Version: `0.1.3` (kalibriert auf reale 7-Frame-Kamera-/Szenendaten + farbige Dosendeckel; verbindlicher Vertrag zwischen `sim/`, `robot/`, `netresearch/` und `provenet/`).
 Änderungen an Schnittstellen oder Codes erhöhen die Versionsnummer und werden über ACC abgestimmt.
 
 ---
@@ -8,7 +8,7 @@ Version: `0.1.2` (kalibriert auf gemessene RaspClaws- und Tischmaße; verbindlic
 ## 1. Arena & Physische Spielmaße (gemessen am echten Hardware-Aufbau)
 
 - **Tisch & Banden:** ca. `1.50 m × 0.80 m` (`X ∈ [-0.75, +0.75] m`, `Y ∈ [-0.40, +0.40] m`), glatte Oberfläche mit umlaufender Bande, **Bandenhöhe `0.045 m` (`4,5 cm`)**.
-- **Dosen (4 Zielobjekte):** Zylinder, Höhe `0.11 m` (`11 cm`), Durchmesser `0.075 m` (`7,5 cm`), stehend auf dem Tisch:
+- **Dosen (4 Zielobjekte):** Zylinder, Höhe `0.11 m` (`11 cm`), Durchmesser `0.075 m` (`7,5 cm`), stehend auf dem Tisch **mit farbigem Deckel in jeweiliger Dosenfarbe** (1:1 deckungsgleich zu einfarbigen Zylindern in MuJoCo, auch im Nahbereich im Schieber):
   - `can_id = 0`: **rot** (`red`)
   - `can_id = 1`: **grün** (`green`)
   - `can_id = 2`: **blau** (`blue`)
@@ -32,7 +32,7 @@ Version: `0.1.2` (kalibriert auf gemessene RaspClaws- und Tischmaße; verbindlic
 Beide Seiten (`sim/` und `robot/`) rufen **exakt dieselbe Referenz-Implementierung** [sim/retina.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/retina.py) (`extract_retina_v1`) auf.
 
 - **Kanalreihenfolge:** Strikt **`RGB`** (`uint8`, niemals `BGR` — Kamera-Frames aus OpenCV müssen vor Übergabe via `bgr_to_rgb()` konvertiert werden).
-- **Kanonische Rohbildgröße:** `640 × 480` (`H = 480, W = 640`). Bei abweichender Auflösung wird proportional skaliert.
+- **Kanonische Rohbildgröße:** `640 × 480` (`H = 480, W = 640`, `4:3`). Der reale RaspClaws ZMQ-Stream liefert `320 × 240` (`4:3`, gemessen `fovx ≈ 37°–46°`, `fovy ≈ 28°–36°`); `extract_retina_v1` skaliert proportional und erzeugt für beide Seiten identische Ausgabegrößen.
 - **Fixpunkt:** Fest auf der **Bildmitte** `(319.5, 239.5)` — die Blickrichtung wird ausschließlich über `head_pan_deg` und `head_tilt_deg` gesteuert.
 - **Abtastung & Interpolation (2D-Integralbild-Flächenmittel):**
   - **`fovea_rgb` (`uint8[3, 48, 48]`):**
@@ -82,9 +82,9 @@ Beide Seiten (`sim/` und `robot/`) rufen **exakt dieselbe Referenz-Implementieru
 | Bitbereich | Typ | Eigentümer | Belegung |
 | :--- | :--- | :--- | :--- |
 | `Bits 0..11` | **Freie Entscheidungsbits** (`12 Bit`) | NetResearch (gelernt, wie `K2`) | Durch End-to-End-/Wert-Planung gelernte Repräsentation (inkl. Aufgabenbezug aus `task_id`) |
-| `Bit 12` | **Festes Sicherheitsbit (`safety_v1` Bit 0)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `wall_near` (`1` = nahe frontale Barriere/Bande über `periph`/`fovea` erkannt) |
+| `Bit 12` | **Festes Sicherheitsbit (`safety_v1` Bit 0)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `wall_near` (`1` = helle Bande füllt `periph[:, 12:15, 1:15]` zu `>= 65 %` bei `bright >= 190`, `sat <= 34`, kalibriert auf `~25 cm`) |
 | `Bit 13` | **Festes Sicherheitsbit (`safety_v1` Bit 1)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `camera_stale` (`1` = `frame_age_sec > 0.60 s` oder schwarzes/defektes Bild `mean < 2.0`) |
-| `Bit 14` | **Festes Sicherheitsbit (`safety_v1` Bit 2)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `can_in_pusher` (`1` = gesättigtes Dosenobjekt füllt den unteren Fovea-Zangenbereich `rows 32:48, cols 12:36` zu `>= 22 %`) |
+| `Bit 14` | **Festes Sicherheitsbit (`safety_v1` Bit 2)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `can_in_pusher` (`1` = gesättigtes Dosenobjekt füllt `periph[:, 13:16, 2:14]` zu `>= 55 %` bei `sat >= 50`, `hsv_s >= 0.42`) |
 | `Bit 15` | **Festes Sicherheitsbit (`safety_v1` Bit 3)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `servo_or_tilt_limit` (`1` = `|pan| >= 58°` oder `tilt <= -43°` oder `tilt >= 28°`) |
 
 **Identischer Sicherheits-Detektor in `sim/` und `robot/`:** Beide Seiten berechnen `safety_bits` ausschließlich über `compute_safety_bits_v1(...)` aus [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py), damit keine Sim-to-Real-Lücke in den Beweis-Voraussetzungen entsteht.

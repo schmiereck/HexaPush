@@ -59,20 +59,19 @@ BIT_SERVO_LIMIT = 3
 
 @dataclass(frozen=True)
 class SafetyDetectorConfig:
-    """Kalibrierte Schwellenwerte fuer `compute_safety_bits_v1`."""
+    """Auf echte RaspClaws-/Tisch-Kalibrierbilder abgestimmte Schwellenwerte fuer `compute_safety_bits_v1`."""
 
     camera_stale_sec: float = 0.60
     dark_frame_mean: float = 2.0
-    # wall_near: Bande blockiert unmittelbar den frontalen Bereich (obere/mittlere Peripherie-Zeilen
-    # haben hohe Abdeckung durch eine nahe Wandflaeche bei gleichzeitigem Fehlen freier Tisch-Tiefe)
-    wall_top_edge_max: float = 7.0
+    # wall_near: helle weisse 4,5-cm-Bande fuellt bei ~25 cm Abstand das untere Bandenband
+    # (`periph[:, 12:15, 1:15]`: >= 65% Flachenanteil mit Helligkeit >= 190 & Saettigung <= 34)
     wall_band_sat_max: float = 34.0
-    wall_band_bright_min: float = 150.0
-    wall_band_fill_min: float = 0.78
-    # can_in_pusher: bunte Dose fuellt unteren Fovea-Zangenbereich (rows 32:48, cols 12:36)
-    can_sat_min: float = 55.0
-    can_hsv_sat_min: float = 0.45
-    can_in_pusher_frac: float = 0.22
+    wall_band_bright_min: float = 190.0
+    wall_band_fill_min: float = 0.65
+    # can_in_pusher: Dose im Schieber fuellt breite untere Peripherie-Tasche (`periph[:, 13:16, 2:14]`)
+    can_sat_min: float = 50.0
+    can_hsv_sat_min: float = 0.42
+    can_in_pusher_frac: float = 0.55
     # servo_or_tilt_limit: nahe mechanischem Kopf-Anschlag
     pan_limit_deg: float = 58.0
     tilt_min_deg: float = -43.0
@@ -101,23 +100,21 @@ def compute_safety_bits_v1(
     frame_mean = float(per.mean())
     is_stale = (float(frame_age_sec) > c.camera_stale_sec) or (frame_mean < c.dark_frame_mean)
 
-    # 2) can_in_pusher: stark gesaettigte Pixel im Zangen-Nahbereich der Fovea (unten Mitte)
-    # Kombiniere Differenz- und normierte HSV-Saettigung gegen Warmlicht-Fehlalarme
-    pocket = fov[:, 32:48, 12:36]  # (3, 16, 24)
+    # 2) can_in_pusher: stark gesaettigtes Dosenobjekt im unmittelbaren Schieber-Nahfeld
+    # (`periph[:, 13:16, 2:14]` = untere 19% Hoehe x mittlere 75% Breite)
+    pocket = per[:, 13:16, 2:14]  # (3, 3, 12)
     p_max = pocket.max(axis=0)
     p_sat = p_max - pocket.min(axis=0)
     p_hsv_s = p_sat / np.maximum(p_max, 1.0)
     can_frac = float(np.mean((p_sat >= c.can_sat_min) & (p_hsv_s >= c.can_hsv_sat_min)))
     has_can_in_pusher = can_frac >= c.can_in_pusher_frac
 
-    # 3) wall_near: nahe helle/neutrale Bande direkt im frontalen Sichtfeld (untere/mittlere Peripherie
-    # zeigt kaum dunkle/entfernte Tischtiefe und kaum Farbkontrast, ueber fast gesamte Breite geschlossen)
-    band = per[:, 5:13, 1:15]  # (3, 8, 14) frontale Bandenzone bei Nahkontakt
+    # 3) wall_near: weisse/neutrale 4,5-cm-Bande im unteren Peripherie-Band bei ~25 cm Abstand
+    band = per[:, 12:15, 1:15]  # (3, 3, 14)
     band_bright = band.mean(axis=0)
     band_sat = band.max(axis=0) - band.min(axis=0)
-    top_grad = float(np.mean(np.abs(np.diff(per.mean(axis=0)[:6, :], axis=0))))
     wall_fill = float(np.mean((band_bright >= c.wall_band_bright_min) & (band_sat <= c.wall_band_sat_max)))
-    is_wall_near = (wall_fill >= c.wall_band_fill_min) and (top_grad <= c.wall_top_edge_max)
+    is_wall_near = wall_fill >= c.wall_band_fill_min
 
     # 4) servo_or_tilt_limit
     pan = float(head_pan_deg)
@@ -139,7 +136,6 @@ def compute_safety_bits_v1(
         "can_pocket_frac": can_frac,
         "can_pocket_hsv_med": float(np.median(p_hsv_s)),
         "wall_fill": wall_fill,
-        "wall_top_grad": top_grad,
         "pan_deg": pan,
         "tilt_deg": tilt,
     }

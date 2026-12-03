@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pytest
 
 HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
 if str(HEXAPUSH_ROOT) not in sys.path:
@@ -90,27 +91,33 @@ def test_safety_detector_and_exhaustive_65536_shield_invariants() -> None:
     sb_wall, _ = compute_safety_bits_v1(fov_w, per_w, 0.0, -10.0)
     assert (sb_wall >> BIT_WALL_NEAR) & 1 == 1
 
-    # 4) Rote Dose unten im Schieber -> can_in_pusher
+    # 4) Rote Dose direkt im Schieber (breiter unterer Nahbereich) vs. entfernte 20-cm-Dose
     pusher_img = normal.copy()
-    pusher_img[340:475, 230:410] = [230, 30, 30]
+    pusher_img[380:480, 60:580] = [230, 30, 30]
     fov_p, per_p = extract_retina_v1(pusher_img)
-    sb_push, _ = compute_safety_bits_v1(fov_p, per_p, 0.0, -10.0)
+    sb_push, _ = compute_safety_bits_v1(fov_p, per_p, 0.0, 0.0)
     assert (sb_push >> BIT_CAN_IN_PUSHER) & 1 == 1
+
+    dist_can_img = normal.copy()
+    dist_can_img[340:475, 250:390] = [230, 30, 30]
+    fov_dc, per_dc = extract_retina_v1(dist_can_img)
+    sb_dc, _ = compute_safety_bits_v1(fov_dc, per_dc, 0.0, 0.0)
+    assert (sb_dc >> BIT_CAN_IN_PUSHER) & 1 == 0
 
     # 5) Warmes Innenraumlicht im Zangenbereich ([234, 223, 174]) darf weder can_in_pusher noch Gelb ausloesen,
     #    echtes Gelb ([235, 210, 35]) hingegen schon
     warm_img = normal.copy()
-    warm_img[340:475, 230:410] = [234, 223, 174]
+    warm_img[380:480, 60:580] = [234, 223, 174]
     fov_warm, per_warm = extract_retina_v1(warm_img)
-    sb_warm, _ = compute_safety_bits_v1(fov_warm, per_warm, 0.0, -10.0)
+    sb_warm, _ = compute_safety_bits_v1(fov_warm, per_warm, 0.0, 0.0)
     assert (sb_warm >> BIT_CAN_IN_PUSHER) & 1 == 0
     found_y_warm, _, _ = detect_can_observation(fov_warm, per_warm, can_id=3)
     assert found_y_warm is False
 
     yellow_img = normal.copy()
-    yellow_img[340:475, 230:410] = [235, 210, 35]
+    yellow_img[380:480, 60:580] = [235, 210, 35]
     fov_yel, per_yel = extract_retina_v1(yellow_img)
-    sb_yel, _ = compute_safety_bits_v1(fov_yel, per_yel, 0.0, -10.0)
+    sb_yel, _ = compute_safety_bits_v1(fov_yel, per_yel, 0.0, 0.0)
     assert (sb_yel >> BIT_CAN_IN_PUSHER) & 1 == 1
     found_y_real, _, _ = detect_can_observation(fov_yel, per_yel, can_id=3)
     assert found_y_real is True
@@ -301,3 +308,30 @@ def test_s0_calib_capture_mock_npz(tmp_path: Path) -> None:
     assert np.isclose(float(data["camera_height_m"]), 0.13, atol=1e-5)
     assert np.isclose(float(data["rail_height_m"]), 0.045, atol=1e-5)
     assert np.isclose(float(data["pusher_protrusion_m"]), 0.09, atol=1e-5)
+
+
+def test_safety_v1_real_calib_7_frames_if_present() -> None:
+    """Prueft exakt 7/7 Trennung von `can_in_pusher` und `wall_near` auf der echten Hardware-Kalibrierdatei."""
+    calib_path = HEXAPUSH_ROOT / "data" / "calib" / "calib_raw_640x480_1796281604.npz"
+    if not calib_path.exists():
+        pytest.skip("Real RaspClaws calibration NPZ not present locally")
+
+    d = load_episode_npz(calib_path)
+    fovs = d["fovea_rgb"]
+    pers = d["periph_rgb"]
+    labels = [str(x) for x in d["labels"]]
+    pans = d["head_pan_deg"]
+    tilts = d["head_tilt_deg"]
+
+    results: dict[str, int] = {}
+    for i, lbl in enumerate(labels):
+        sb, _ = compute_safety_bits_v1(fovs[i], pers[i], float(pans[i]), float(tilts[i]))
+        results[lbl] = sb
+
+    assert results["can_in_pusher"] == (1 << BIT_CAN_IN_PUSHER)
+    assert results["can_20cm"] == 0
+    assert results["can_40cm"] == 0
+    assert results["can_60cm"] == 0
+    assert results["rail_5cm"] == (1 << BIT_WALL_NEAR)
+    assert results["rail_15cm"] == 0
+    assert results["empty_table"] == 0
