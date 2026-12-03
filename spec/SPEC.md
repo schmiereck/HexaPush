@@ -1,26 +1,28 @@
-# HexaPush — Gemeinsame Spezifikation (`SPEC v0.1.1`)
+# HexaPush — Gemeinsame Spezifikation (`SPEC v0.1.2`)
 
-Version: `0.1.1` (verbindlicher Vertrag zwischen `sim/`, `robot/`, `netresearch/` und `provenet/`, abgestimmt nach NetResearch-Review).
+Version: `0.1.2` (kalibriert auf gemessene RaspClaws- und Tischmaße; verbindlicher Vertrag zwischen `sim/`, `robot/`, `netresearch/` und `provenet/`).
 Änderungen an Schnittstellen oder Codes erhöhen die Versionsnummer und werden über ACC abgestimmt.
 
 ---
 
-## 1. Arena & Physische Spielmaße
+## 1. Arena & Physische Spielmaße (gemessen am echten Hardware-Aufbau)
 
-- **Tisch:** ca. `1.50 m × 0.80 m` (`X ∈ [-0.75, +0.75] m`, `Y ∈ [-0.40, +0.40] m`), glatte Oberfläche mit umlaufenden Banden (Höhe mind. `0.06–0.08 m`).
+- **Tisch & Banden:** ca. `1.50 m × 0.80 m` (`X ∈ [-0.75, +0.75] m`, `Y ∈ [-0.40, +0.40] m`), glatte Oberfläche mit umlaufender Bande, **Bandenhöhe `0.045 m` (`4,5 cm`)**.
 - **Dosen (4 Zielobjekte):** Zylinder, Höhe `0.11 m` (`11 cm`), Durchmesser `0.075 m` (`7,5 cm`), stehend auf dem Tisch:
   - `can_id = 0`: **rot** (`red`)
   - `can_id = 1`: **grün** (`green`)
   - `can_id = 2`: **blau** (`blue`)
   - `can_id = 3`: **gelb** (`yellow`)
 - **Störobjekte:** Beliebige Haushalts-/Laborobjekte auf dem Tisch, die in Farbe/Form von Ziel-Dosen und Toren getrennt werden müssen (Verdeckung und Umfahren explizit möglich).
-- **Tore (2 Stück, gegenüberliegende schmale `0.80 m`-Tischseiten):** ca. DIN A5 quer (`0.21 m × 0.15 m`):
+- **Tore (2 Stück, gegenüberliegende schmale `0.80 m`-Tischseiten):** ca. DIN A5 quer (`0.21 m × 0.15 m`) **direkt als Tafel an der Bande, ohne Öffnung/Ausschnitt in der Bande**:
   - `goal_id = 0` (**Tor A**, `X = -0.75 m`): Hochkontrastiges **`2×3`-Schwarz-Weiß-Schachbrett** (Feldgröße ca. `7 × 7,5 cm`; optional schmaler Cyan-Rahmen).
   - `goal_id = 1` (**Tor B**, `X = +0.75 m`): Hochkontrastige **konzentrische Schwarz-Weiß-Zielscheibe** oder **fettes schwarzes „X“** auf weißem Grund (optional schmaler Magenta-Rahmen).
   - *Begründung:* Grundfarben Rot/Grün/Blau/Gelb sind für die Dosen reserviert; grobe S/W-Geometrie bleibt in `48×48`/`16×16` auch über `1.50 m`, bei schwankendem Licht und bei Teilverdeckung durch eine Dose eindeutig.
-- **Schieber am Adeept RaspClaws:** Zwei vordere Federdrähte in Trichterform:
-  - Öffnung vorne ca. `0.10–0.11 m`, nach hinten verjüngt auf ca. `0.08–0.085 m`, Tiefe `0.06–0.08 m` vor den vorderen Beinspitzen, Höhe `0.025–0.04 m` über der Tischoberfläche.
-  - Ermöglicht „in die Zange nehmen“ und Drehen, um Dosen von der Bande und aus den Ecken zu lösen.
+- **Roboter & Schieber (Adeept RaspClaws, gemessen):**
+  - Rumpf: Länge `0.17 m` (`17 cm`), Breite ohne Beine `0.11 m` (`11 cm`), Gesamtbreite mit Beinen `0.22 m` (`22 cm`).
+  - Zwei vordere Federdrähte: ragen **`0.09 m` (`9 cm`)** über die Rumpfvorderkante hinaus (Spitzen bei `+0.175 m` vor Rumpfmitte), Abstand am Körper **`0.08 m` (`8 cm`)**, Öffnungsweite vorne **`0.10 m` (`10 cm`)**, Höhe `0.025–0.04 m` über Tisch.
+  - Kamera (Raspberry Pi Kamera über `picamera2`, Standard-Weitwinkel): Höhe **`0.13 m` (`13 cm`)** über Tisch, Position **`0.05 m` (`5 cm`)** hinter Rumpfvorderkante (`+0.035 m` vor Rumpfmitte), **Home-Position waagerecht (`tilt = 0.0°`, `pan = 0.0°`)**.
+  - Ermöglicht „in die Zange nehmen“ und Drehen, um Dosen von der Bande und aus den Ecken zu lösen; bei geradeaus blickendem Kopf bleibt der obere Dosenrand einer gegriffenen Dose unten mittig sichtbar, ohne das Spielfeld voraus zu verdecken.
 - **Aufgabe (`task_id`):** `(target_can_id ∈ {0,1,2,3}, target_goal_id ∈ {0,1})` → `8` Aufgaben (`task_id = target_can_id * 2 + target_goal_id`).
 
 ---
@@ -67,7 +69,7 @@ Beide Seiten (`sim/` und `robot/`) rufen **exakt dieselbe Referenz-Implementieru
 | `9` | `LOOK_LEFT` | `lookLeft` | `+10.0°` Pan (geklemmt auf `[-60°, +60°]`) | Kopf nach links schwenken |
 | `10` | `LOOK_RIGHT` | `lookRight` | `-10.0°` Pan (geklemmt auf `[-60°, +60°]`) | Kopf nach rechts schwenken |
 | `11` | `LOOK_DOWN` | `lookDown` | `-10.0°` Tilt (geklemmt auf `[-45°, +30°]`) | Kopf nach unten neigen (Nahbereich im Schieber) |
-| `12` | `LOOK_HOME` | `lookHome` | Rückstellung auf `(pan=0°, tilt=-10°)` | Kopf in Grundstellung (leicht auf Tisch/Schieber gerichtet) |
+| `12` | `LOOK_HOME` | `lookHome` | Rückstellung auf `(pan=0°, tilt=0°)` | Kopf in Grundstellung (waagerecht voraus) |
 
 ---
 

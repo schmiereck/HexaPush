@@ -13,6 +13,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 
 from robot.episode_io import load_episode_npz
 from robot.s0_baseline import S0BaselineController, detect_can_observation
+from robot.s0_calib_capture import run_mock_calib_capture
 from robot.s0_runner import MockTabletopEnv, RaspClawsHardwareBridge, run_mock_episode
 from sim.retina import bgr_to_rgb, extract_retina_v1
 from sim.safety_detector import (
@@ -283,3 +284,20 @@ def test_s0_can_to_can_push_mode(tmp_path: Path) -> None:
     assert npz_path.exists()
     ep = load_episode_npz(npz_path)
     assert ep["fovea_rgb"].shape[0] >= 5
+
+
+def test_s0_calib_capture_mock_npz(tmp_path: Path) -> None:
+    """Prueft unbeschnittenen 640x480-RGB-Kalibrier-Export + gemessene Hardware-Metadaten."""
+    out_npz = tmp_path / "calib_test.npz"
+    saved = run_mock_calib_capture(out_npz)
+    assert saved.exists()
+
+    data = load_episode_npz(saved)
+    assert data["rgb_640x480"].shape == (7, 480, 640, 3)
+    assert data["rgb_640x480"].dtype == np.uint8
+    assert data["fovea_rgb"].shape == (7, 3, 48, 48)
+    assert data["periph_rgb"].shape == (7, 3, 16, 16)
+    assert len(data["labels"]) == 7
+    assert np.isclose(float(data["camera_height_m"]), 0.13, atol=1e-5)
+    assert np.isclose(float(data["rail_height_m"]), 0.045, atol=1e-5)
+    assert np.isclose(float(data["pusher_protrusion_m"]), 0.09, atol=1e-5)
