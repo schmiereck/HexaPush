@@ -70,7 +70,7 @@ class SafetyDetectorConfig:
     wall_band_fill_min: float = 0.70
     # can_in_pusher: Dose im Schieber fuellt breite untere Peripherie-Tasche (`periph[:, 13:16, 2:14]`)
     can_sat_min: float = 50.0
-    can_hsv_sat_min: float = 0.42
+    can_hsv_sat_min: float = 0.50
     can_in_pusher_frac: float = 0.55
     # servo_or_tilt_limit: nahe mechanischem Kopf-Anschlag
     pan_limit_deg: float = 58.0

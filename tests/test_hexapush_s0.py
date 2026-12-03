@@ -106,8 +106,8 @@ def test_safety_detector_and_exhaustive_65536_shield_invariants() -> None:
     sb_dc, _ = compute_safety_bits_v1(fov_dc, per_dc, 0.0, 0.0)
     assert (sb_dc >> BIT_CAN_IN_PUSHER) & 1 == 0
 
-    # 5) Warmes Innenraumlicht im Zangenbereich ([234, 223, 174]) darf weder can_in_pusher noch Gelb ausloesen,
-    #    echtes Gelb ([235, 210, 35]) hingegen schon
+    # 5) Warmes Innenraumlicht ([234, 223, 174]) und besonnte Buche ([155, 146, 78]) duerfen
+    #    weder can_in_pusher noch Gelb ausloesen, echtes Gelb ([235, 210, 35]) hingegen schon
     warm_img = normal.copy()
     warm_img[380:480, 60:580] = [234, 223, 174]
     fov_warm, per_warm = extract_retina_v1(warm_img)
@@ -115,6 +115,12 @@ def test_safety_detector_and_exhaustive_65536_shield_invariants() -> None:
     assert (sb_warm >> BIT_CAN_IN_PUSHER) & 1 == 0
     found_y_warm, _, _ = detect_can_observation(fov_warm, per_warm, can_id=3)
     assert found_y_warm is False
+
+    wood_img = normal.copy()
+    wood_img[380:480, 60:580] = [155, 146, 78]
+    fov_wood, per_wood = extract_retina_v1(wood_img)
+    sb_wood, _ = compute_safety_bits_v1(fov_wood, per_wood, 0.0, 0.0)
+    assert (sb_wood >> BIT_CAN_IN_PUSHER) & 1 == 0
 
     yellow_img = normal.copy()
     yellow_img[380:480, 60:580] = [235, 210, 35]
@@ -488,5 +494,23 @@ def test_hardware_bridge_head_angles_calibrated() -> None:
     bridge.robot.head_tilt_steps = -6
     _, tilt_6 = bridge.head_angles_deg()
     assert tilt_6 == pytest.approx(-20.0 * (134.0 / 270.0), abs=1e-3)
+
+
+def test_safety_v2_real_arena_360_zero_false_alarms_if_present() -> None:
+    """Prueft 0/12 Fehlalarme ueber alle 12 echten 360-Grad-Arenabilder (inkl. besonnter Buche H09)."""
+    arena_npz = HEXAPUSH_ROOT / "data" / "calib" / "real_arena_goals_360_1796303579.npz"
+    if not arena_npz.exists():
+        pytest.skip("Real 360-deg arena NPZ not present locally")
+
+    d = load_episode_npz(arena_npz)
+    for i in range(len(d["labels"])):
+        sb, _ = compute_safety_bits_v1(
+            d["fovea_rgb"][i],
+            d["periph_rgb"][i],
+            float(d["head_pan_deg"][i]),
+            float(d["head_tilt_deg"][i]),
+        )
+        assert sb == 0, f"Unexpected safety trigger on real heading {i}: 0b{sb:04b}"
+
 
 
