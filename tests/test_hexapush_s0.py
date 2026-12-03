@@ -466,3 +466,27 @@ def test_s0_baseline_dynamic_look_down_and_recover() -> None:
     assert act3 == ACTION_LOOK_HOME
     assert info3["phase"] == "recover_head_home"
 
+
+def test_hardware_bridge_head_angles_calibrated() -> None:
+    """Prueft kalibrierte `Move.py`/`calibration.yaml` Winkelrechnung (inkl. Up_Down_Min=180 Klemmung)."""
+
+    class _HeadDummy:
+        def __init__(self, pan_steps: int, tilt_steps: int) -> None:
+            self.head_pan_steps = pan_steps
+            self.head_tilt_steps = tilt_steps
+
+    bridge = RaspClawsHardwareBridge(robot=_HeadDummy(pan_steps=-2, tilt_steps=0))
+    pan, tilt = bridge.head_angles_deg()
+    assert pan == pytest.approx(15.0)
+    assert tilt == pytest.approx(0.0)
+
+    bridge.robot.head_tilt_steps = -1
+    _, tilt_1 = bridge.head_angles_deg()
+    assert tilt_1 == pytest.approx(-15.0 * (134.0 / 270.0), abs=1e-3)
+
+    # Server klemmt bei Up_Down_Min=180 (max. -20 PWM = -9.93 deg), auch wenn viele lookDown gesendet wurden
+    bridge.robot.head_tilt_steps = -6
+    _, tilt_6 = bridge.head_angles_deg()
+    assert tilt_6 == pytest.approx(-20.0 * (134.0 / 270.0), abs=1e-3)
+
+

@@ -406,9 +406,12 @@ class RaspClawsHardwareBridge:
         return self._active_motion
 
     def head_angles_deg(self) -> tuple[float, float]:
-        # Im RaspClaws-Protokoll entsprechen +-13 Schritte ~+-60 Grad Pan bzw. +-45 Grad Tilt
-        pan_deg = -float(self.robot.head_pan_steps) * (60.0 / 13.0)
-        tilt_deg = float(self.robot.head_tilt_steps) * (45.0 / 13.0)
+        # Kalibriert auf Adeept_RaspClaws/Server/Move.py + calibration.yaml:
+        # look_wiggle=15 PWM (~0.50 deg/PWM Pan, 134/270 deg/PWM Tilt),
+        # Home U/D=200 geklemmt auf Up_Down_Min=180 (-9.93 deg) .. Up_Down_Max=500.
+        pan_deg = float(np.clip(-float(self.robot.head_pan_steps) * 7.5, -100.0, 100.0))
+        tilt_pwm = float(np.clip(200.0 + float(self.robot.head_tilt_steps) * 15.0, 180.0, 500.0))
+        tilt_deg = (tilt_pwm - 200.0) * (134.0 / 270.0)
         return pan_deg, tilt_deg
 
     def capture_rgb(self, timeout_ms: int = 400) -> tuple[np.ndarray, float]:
