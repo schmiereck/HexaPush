@@ -295,8 +295,8 @@ class MockTabletopEnv:
 def connect_raspclaws_with_retry(
     host: str = "192.168.2.126",
     provenet_root: Path | None = None,
-    retries: int = 4,
-    retry_delay_sec: float = 1.5,
+    retries: int = 12,
+    retry_delay_sec: float = 2.0,
     timeout_sec: float = 3.0,
     standby_on_close: bool = True,
     client_cls: Any | None = None,
@@ -368,8 +368,8 @@ class RaspClawsHardwareBridge:
         host: str = "192.168.2.126",
         provenet_root: Path | None = None,
         robot: Any | None = None,
-        connect_retries: int = 4,
-        retry_delay_sec: float = 1.5,
+        connect_retries: int = 12,
+        retry_delay_sec: float = 2.0,
     ) -> None:
         self._cmd_strafe_left = "strafeLeft"
         self._cmd_strafe_right = "strafeRight"
@@ -728,8 +728,8 @@ def main() -> None:
     parser.add_argument("--policy-csv", type=Path, default=None, help="Pfad zu exportierter 65.536-Zeilen ProveNet Policy-CSV")
     parser.add_argument("--host", type=str, default="192.168.2.126")
     parser.add_argument("--provenet-root", type=Path, default=Path(r"C:\Users\thomas\Projekte\ProveNet"))
-    parser.add_argument("--connect-retries", type=int, default=4, help="Verbindungsversuche bei traegem RaspClaws-Ping")
-    parser.add_argument("--retry-delay", type=float, default=1.5, help="Pause (Sekunden) zwischen Verbindungsversuchen")
+    parser.add_argument("--connect-retries", type=int, default=12, help="Verbindungsversuche (~60s fuer WLAN-Aufwachen)")
+    parser.add_argument("--retry-delay", type=float, default=2.0, help="Pause (Sekunden) zwischen Verbindungsversuchen")
     parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args()
 

@@ -125,8 +125,8 @@ def run_live_calib_capture(
     provenet_root: Path,
     out_path: Path,
     save_png: bool = False,
-    connect_retries: int = 4,
-    retry_delay_sec: float = 1.5,
+    connect_retries: int = 12,
+    retry_delay_sec: float = 2.0,
 ) -> Path | None:
     """Verbindet sich mit RaspClaws (Beine im sicheren Standby, Kopf waagerecht Home) fuer Roh-Schnappschuesse."""
     import cv2
@@ -236,8 +236,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="HexaPush S0 Kalibrier-Schnappschuesse (640x480 RGB -> NPZ)")
     parser.add_argument("--host", type=str, default="192.168.2.126")
     parser.add_argument("--provenet-root", type=Path, default=Path(r"C:\Users\thomas\Projekte\ProveNet"))
-    parser.add_argument("--connect-retries", type=int, default=4)
-    parser.add_argument("--retry-delay", type=float, default=1.5)
+    parser.add_argument("--connect-retries", type=int, default=12)
+    parser.add_argument("--retry-delay", type=float, default=2.0)
     parser.add_argument(
         "--out",
         type=Path,
