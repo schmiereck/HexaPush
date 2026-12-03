@@ -9,11 +9,12 @@ Dieser Ordner enthält ausschließlich die gemeinsam genutzte neutrale MuJoCo-Si
 | :--- | :--- | :--- |
 | `retina.py` | ProveNet | `extract_retina_v1` (Referenz für sim und robot) |
 | `safety_detector.py` | ProveNet | `compute_safety_bits_v1`, `apply_safety_shield_v1` |
-| `hexapush_sim.py` | NetResearch | S1-MuJoCo-Szene `HexaPushSim` (`sim_s1_v1`) |
+| `hexapush_sim.py` | NetResearch | S1-MuJoCo-Szene `HexaPushSim` (`sim_s1_v2`) |
 | `policies.py` | NetResearch | Datenstrategien `Babble` (eigene Erfahrung) und `GtExpert` (Prüfstein, sieht nur `gt_*`) |
 | `generate.py` | NetResearch | Headless-Batch-Generator (NPZ nach SPEC 5, `source = sim_mujoco`) |
+| `safety_sweep.py` | NetResearch | Treffer-/Fehlalarmraten der Sicherheitsbits gegen die Wahrheit |
 
-## S1-Szene (`sim_s1_v1`)
+## S1-Szene (`sim_s1_v2`)
 
 - Tisch `1.50 × 0.80 m`, Banden `0.045 m`, 4 Dosen (`Ø 0.075 m`, `0.11 m`, freie Körper), Tor A (2×3-Schachbrett, `x = −0.75`), Tor B (Zielscheibe, `x = +0.75`), `0..5` neutrale Störobjekte, Raum mit zufälligen Wänden und Möbeln hinter dem Tisch.
 - Roboter: Rumpf über Gleit-/Giergelenke mit Positionsreglern geführt, damit Banden und Dosen ihn aufhalten. Die Beine sind nur sichtbar. Der Schieber besteht aus zwei Draht-Kapseln (Trichter `0.08 → 0.10 m`, `0.09 m` vor der Rumpfvorderkante, `0.032 m` hoch).
@@ -31,37 +32,52 @@ python -m venv .venv && .venv\Scripts\python -m pip install -r sim/requirements.
 .venv\Scripts\python -m sim.generate --policy babble --episodes 100 --workers 4 --out data/episodes/s1
 ```
 
-## Kalibrierung (`sim_s1_v1`, 2026-12-03)
+## Kalibrierung (`sim_s1_v2`, 2026-12-03)
 
-Die Maße stammen aus SPEC v0.1.2:
+Die Maße stammen aus SPEC v0.1.3:
 - Rumpf 17 × 11 cm, mit Beinen 22 cm breit.
 - Schieber 9 cm vor der Rumpfvorderkante, am Körper 8 cm weit, vorne 10 cm.
 - Kamera 13 cm hoch und 3,5 cm vor der Rumpfmitte.
 - Home `(0°, 0°)`, Bande 4,5 cm hoch, weiß.
 - Tore sind Tafeln an der Bande.
+- Die Dosen haben farbige Deckel; `open_can_p > 0` mischt offene, innen goldene Dosen bei.
 
-Die Dosen sind offen, innen golden.
-
-Kamera-Fit an `data/calib/calib_raw_640x480_1796281604.npz`: rote Dose bei „20/40/60 cm“, oberer und unterer Rand sowie Breite.
-- Ergebnis: `fovy 37°` vertikal und eine Montage-Neigung von `−4°` (nach unten).
+Kamera-Fit an `data/calib/calib_raw_640x480_1796281604.npz`:
+- Gemessen wird die rote Dose in 20/40/60 cm Abstand, von der Rumpfvorderkante bis zur Dosenmitte (vom Nutzer bestätigt).
+- Ergebnis: `fovy 41°` vertikal (wie die RPi-Kamera v1) und eine Montage-Neigung von `−4.5°`.
 - Je Episode wird gestreut: Sichtfeld ±2°, Neigung ±2°, Höhe ±0,8 cm.
-- Die Höhe 13 cm bestätigt der Fit (0,10 und 0,115 m passen schlechter).
 
-**Offen:** Der Fit passt nur, wenn die Dosen etwa 9 cm näher an der Kamera stehen, als die Angabe „vor den Drahtspitzen“ ergibt. Vielleicht wurde ab der Rumpfvorderkante gemessen. Auch die Bande liegt im Bild höher, als es zu 25 bzw. 35 cm passt.
+Behobene Fehler:
+- `sim_s1_v1`: Die nahe Clipping-Ebene lag bei 11 cm, deshalb waren Dosen im Schieber und die Drähte unsichtbar. Sie liegt jetzt bei 5 mm.
+- Licht: Ein Teil kommt jetzt aus Kamerarichtung, ein Füll-Licht schräg, damit senkrechte Flächen wie die Bande hell werden.
 
-Sicherheitsbits auf den 7 echten Kalibrierbildern und auf den nachgestellten Sim-Bildern:
+## Sicherheitsbits: Sim-Sweep (`python -m sim.safety_sweep`)
 
-| Bild | echt | Sim |
-| :--- | :---: | :---: |
-| Dose im Schieber | `can_in_pusher` | `can_in_pusher` |
-| Dose 20 cm | `can_in_pusher` | `can_in_pusher` |
-| Dose 40 cm | `can_in_pusher` | `can_in_pusher` |
-| Dose 60 cm | – | `can_in_pusher` |
-| Bande 25 / 35 cm | – | – |
-| leerer Tisch | – | – |
+Der Sweep prüft `safety_v1` (Stand 73cd205) gegen die Wahrheit. Er läuft über 30 Szenen mit voller Randomisierung, der Kopf steht auf Home. Abstände gelten ab der Rumpfvorderkante, bei der Dose bis zur Dosenmitte.
 
-Der Anteil der Dose im Taschenbereich ist bei der Dose im Schieber echt und in der Sim gleich (0,38). Echt und in der Sim gilt also dasselbe:
-- `can_in_pusher` bedeutet heute „Dose im Nahfeld voraus“, nicht nur „Dose in der Zange“.
-- `wall_near` springt an der 4,5-cm-Bande nicht an.
+**Dose:**
 
-Die Schwellen im Detektor legt ProveNet fest.
+| Dose (Mitte) | gt | n | `can_in_pusher` |
+| :--- | :---: | ---: | ---: |
+| 3–9 cm (im Schieber) | 1 | 240 | 0,78–0,88 |
+| 12 cm (Spitze) | 1 | 60 | 0,73 |
+| 15 cm | 0 | 60 | 0,17 |
+| 20–60 cm | 0 | 300 | 0,00 |
+
+**Bande:**
+
+| Bande | n | `wall_near` | `can_in_pusher` (falsch) |
+| :--- | ---: | ---: | ---: |
+| 2–5 cm | 120 | 0,00 | 0,37 |
+| 10 cm | 60 | 0,00 | 0,25 |
+| 15 cm | 60 | 0,02 | 0,05 |
+| 20–30 cm | 180 | 0,12–0,25 | 0,00 |
+| 35–60 cm | 180 | 0,00 | 0,00 |
+
+Freier Tisch: n = 180, beide Bits 0,00.
+
+Befunde:
+- **Nahe Bande:** Bei 2–10 cm Abstand ist die Bande ganz unter dem Bildrand, die Kamera blickt über die Bande in den Raum. `wall_near` springt dann nie an; erkannt wird die Bande nur bei 20–30 cm und dort selten (12–25 %), weil die Helligkeitsschwelle (≥ 190) vom Licht abhängt.
+- **Bunter Raum:** Bunte Gegenstände im Raum hinter der Bande lösen `can_in_pusher` falsch aus. In der Sim haben die Raumobjekte zufällige, teils gesättigte Farben; der echte Raum ist vermutlich weniger bunt.
+
+Die Rohdaten schreibt der Sweep als CSV nach `data/sweeps/`.

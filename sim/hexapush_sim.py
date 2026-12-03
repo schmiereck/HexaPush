@@ -29,7 +29,7 @@ from .safety_detector import (
     ACTION_LOOK_DOWN, ACTION_LOOK_HOME, ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, NUM_ACTIONS, compute_safety_bits_v1,
 )
 
-SIM_SPEC_VERSION = "sim_s1_v1"
+SIM_SPEC_VERSION = "sim_s1_v2"
 DT_STEP = 0.20
 TABLE_X, TABLE_Y = 0.75, 0.40          # halbe Innenmasse
 CAN_R, CAN_H = 0.0375, 0.11
@@ -58,8 +58,8 @@ class Geometry:
     pusher_half_w: tuple[float, float] = (0.04, 0.05)   # halbe Weite am Koerper / vorne (8 / 10 cm)
     pusher_z: float = 0.032
     cam_pos: tuple[float, float, float] = (0.035, 0.0, 0.13)
-    cam_fovy: float = 37.0               # Grad, vertikal; Fit an die Kalibrierbilder 2026-12-03 (Dose 20/40/60 cm)
-    cam_pitch_deg: float = -4.0          # Montage-Neigung bei tilt = 0 (negativ = nach unten); Fit wie oben
+    cam_fovy: float = 41.0               # Grad, vertikal; Fit an die Kalibrierbilder 2026-12-03 (= RPi-Kamera v1)
+    cam_pitch_deg: float = -4.5          # Montage-Neigung bei tilt = 0 (negativ = nach unten); Fit wie oben
 
 
 @dataclass(frozen=True)
@@ -67,11 +67,13 @@ class Randomization:
     light_diffuse: tuple[float, float] = (0.35, 0.75)
     light_temp: tuple[float, float] = (-0.08, 0.08)    # >0 warm, <0 kalt (Kamera mit Weissabgleich)
     ambient: tuple[float, float] = (0.30, 0.55)
+    headlight: tuple[float, float] = (0.25, 0.55)
     shadows_p: float = 0.7
     color_jitter: float = 0.06
     table_rgb: tuple[float, float, float] = (0.86, 0.76, 0.60)   # helles Holz (Kalibrierbilder)
     wall_rgb: tuple[float, float, float] = (0.93, 0.90, 0.84)   # weisses Holz
     can_inside_rgb: tuple[float, float, float] = (0.72, 0.60, 0.30)  # offene Dose: Goldlack innen
+    open_can_p: float = 0.0              # SPEC v0.1.3: Deckel in Dosenfarbe; >0 mischt offene Dosen bei
     friction: tuple[float, float] = (0.25, 0.7)
     can_mass: tuple[float, float] = (0.04, 0.20)
     slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
@@ -139,7 +141,8 @@ def head_quat(pan_deg: float, tilt_deg: float) -> np.ndarray:
 
 
 def _rgb(c, rng, jit):
-    c = np.clip(np.asarray(c) + rng.normal(0, jit, 3), 0, 1)
+    """Farbjitter: Helligkeit (Std jit) und schwacher Farbton (Std jit/3), damit Holz nicht rosa wird."""
+    c = np.clip(np.asarray(c) * (1 + rng.normal(0, jit)) + rng.normal(0, jit / 3, 3), 0, 1)
     return f"{c[0]:.3f} {c[1]:.3f} {c[2]:.3f}"
 
 
@@ -163,6 +166,9 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
     dif = rng.uniform(*R.light_diffuse)
     light = np.clip(dif * np.array([1 + temp, 1.0, 1 - temp]), 0, 1.2)
     amb = rng.uniform(*R.ambient)
+    hl = rng.uniform(*R.headlight)                       # Licht aus Kamerarichtung (senkrechte Flaechen)
+    el, az = rng.uniform(0.35, 1.2), rng.uniform(-math.pi, math.pi)   # schraeges Fuell-/Fensterlicht
+    fdir = -np.array([math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)])
     fr = rng.uniform(*R.friction)
     placed = []
     rx, ry = _free(rng, placed, 0.16, avoid_goals=False)
@@ -184,10 +190,10 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
     lines = [f"""<mujoco model="hexapush_s1">
  <option timestep="0.002" integrator="implicitfast"/>
  <visual><global offwidth="{cfg.width}" offheight="{cfg.height}"/><quality shadowsize="2048"/>
-  <headlight ambient="{amb:.3f} {amb:.3f} {amb:.3f}" diffuse="0.25 0.25 0.25" specular="0 0 0"/></visual>
+  <headlight ambient="{amb:.3f} {amb:.3f} {amb:.3f}" diffuse="{hl:.3f} {hl:.3f} {hl:.3f}" specular="0 0 0"/></visual>
  <worldbody>
   <light name="top" pos="{rng.uniform(-0.5, 0.5):.2f} {rng.uniform(-0.4, 0.4):.2f} 1.8" dir="0 0 -1" diffuse="{light[0]:.3f} {light[1]:.3f} {light[2]:.3f}" specular="0.1 0.1 0.1" castshadow="{shadows}" cutoff="80"/>
-  <light name="fill" pos="0 0 2.5" dir="0 0 -1" directional="true" diffuse="{0.5 * light[0]:.3f} {0.5 * light[1]:.3f} {0.5 * light[2]:.3f}" specular="0 0 0" castshadow="false"/>
+  <light name="fill" pos="0 0 2.5" dir="{fdir[0]:.3f} {fdir[1]:.3f} {fdir[2]:.3f}" directional="true" diffuse="{0.5 * light[0]:.3f} {0.5 * light[1]:.3f} {0.5 * light[2]:.3f}" specular="0 0 0" castshadow="false"/>
   <geom name="floor" type="plane" size="4 4 0.1" pos="0 0 -0.75" rgba="{_rgb((0.25, 0.22, 0.2), rng, 0.05)} 1" contype="0" conaffinity="0"/>
   <geom name="room_back" type="box" size="0.02 3 1.2" pos="2.2 0 0.4" rgba="{_rgb(rng.uniform(0.3, 0.75, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>
   <geom name="room_front" type="box" size="0.02 3 1.2" pos="-2.2 0 0.4" rgba="{_rgb(rng.uniform(0.3, 0.75, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>
@@ -207,10 +213,12 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
                      f' pos="{rad * math.cos(ang):.2f} {rad * math.sin(ang):.2f} {sz[2] - 0.2:.2f}"'
                      f' rgba="{_rgb(rng.uniform(0.1, 0.9, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>')
     for i, (x, y, m) in enumerate(cans):
+        body_rgb = _rgb(CAN_RGB[i], rng, jit)
+        lid_rgb = _rgb(R.can_inside_rgb, rng, jit) if rng.random() < R.open_can_p else body_rgb
         lines.append(f'  <body name="can_{i}" pos="{x:.4f} {y:.4f} {CAN_H / 2}"><freejoint/>'
-                     f'<geom type="cylinder" size="{CAN_R} {CAN_H / 2}" mass="{m:.3f}" rgba="{_rgb(CAN_RGB[i], rng, jit)} 1"'
+                     f'<geom type="cylinder" size="{CAN_R} {CAN_H / 2}" mass="{m:.3f}" rgba="{body_rgb} 1"'
                      f' friction="{fr:.3f} 0.005 0.0001"/>'
-                     f'<geom type="cylinder" size="{CAN_R - 0.003} 0.0005" pos="0 0 {CAN_H / 2}" rgba="{_rgb(R.can_inside_rgb, rng, jit)} 1"'
+                     f'<geom type="cylinder" size="{CAN_R - 0.003} 0.0005" pos="0 0 {CAN_H / 2}" rgba="{lid_rgb} 1"'
                      f' contype="0" conaffinity="0" mass="0"/></body>')
     for k, (kind, s, hgt, x, y, yaw, base) in enumerate(dis):
         size = f"{s:.3f} {hgt / 2:.3f}" if kind == "cylinder" else f"{s:.3f} {s * rng.uniform(0.5, 1.0):.3f} {hgt / 2:.3f}"
@@ -281,6 +289,9 @@ class HexaPushSim:
     def reset(self, task_id: int | None = None) -> dict:
         xml, assets, start = build_scene(self.rng, self.cfg)
         self.model = mujoco.MjModel.from_xml_string(xml, assets)
+        # Nahe Clipping-Ebene auf 5 mm (Standard 1 % der Modellausdehnung waere hier ~11 cm und schnitte
+        # Dosen im Schieber und die Drahtbuegel weg)
+        self.model.vis.map.znear = 0.005 / self.model.stat.extent
         self.data = mujoco.MjData(self.model)
         if self.renderer is not None:
             self.renderer.close()
