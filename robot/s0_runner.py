@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import math
 from pathlib import Path
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -16,7 +17,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH_ROOT))
 
 from robot.episode_io import EpisodeRecorder
-from robot.s0_baseline import S0BaselineController
+from robot.s0_baseline import S0BaselineController, detect_can_observation, detect_goal_observation
 from sim.retina import CANONICAL_H, CANONICAL_W, bgr_to_rgb, extract_retina_v1
 from sim.safety_detector import (
     ACTION_ARC_LEFT,
@@ -33,9 +34,11 @@ from sim.safety_detector import (
     ACTION_STRAFE_RIGHT,
     ACTION_TURN_LEFT,
     ACTION_TURN_RIGHT,
+    NUM_ACTIONS,
     SafetyTrackerV2,
     apply_safety_shield_v1,
     compute_safety_bits_v1,
+    pack_latent_port_v1,
 )
 
 
@@ -289,6 +292,60 @@ class MockTabletopEnv:
             self.termination_reason = "success"
 
 
+def connect_raspclaws_with_retry(
+    host: str = "192.168.2.126",
+    provenet_root: Path | None = None,
+    retries: int = 4,
+    retry_delay_sec: float = 1.5,
+    timeout_sec: float = 3.0,
+    standby_on_close: bool = True,
+    client_cls: Any | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[Any, str, str]:
+    """Verbindet zum RaspClaws mit Retry + Verzoegerung (fuer traeges Ping/TCP-Aufwachen)."""
+    cmd_sl = "strafeLeft"
+    cmd_sr = "strafeRight"
+    if client_cls is None:
+        root = Path(r"C:\Users\thomas\Projekte\ProveNet") if provenet_root is None else provenet_root
+        p_root = str(root.resolve())
+        if p_root not in sys.path:
+            sys.path.insert(0, p_root)
+        from src.raspclaws_client import (  # type: ignore[import-not-found]
+            CMD_STRAFE_LEFT,
+            CMD_STRAFE_RIGHT,
+            RaspClaws,
+        )
+
+        cls = RaspClaws
+        cmd_sl = CMD_STRAFE_LEFT
+        cmd_sr = CMD_STRAFE_RIGHT
+    else:
+        cls = client_cls
+
+    n_tries = max(1, int(retries))
+    last_exc: Exception | None = None
+    for attempt in range(1, n_tries + 1):
+        try:
+            robot = cls(
+                host=host,
+                timeout_sec=float(timeout_sec),
+                auto_connect=True,
+                standby_on_close=standby_on_close,
+            )
+            return robot, cmd_sl, cmd_sr
+        except (OSError, TimeoutError, RuntimeError) as exc:
+            last_exc = exc
+            if attempt >= n_tries:
+                break
+            print(
+                f"[RaspClaws] Verbindungsversuch {attempt}/{n_tries} zu {host} fehlgeschlagen ({exc}); "
+                f"warte {retry_delay_sec:.1f}s..."
+            )
+            sleep_fn(float(retry_delay_sec))
+    assert last_exc is not None
+    raise last_exc
+
+
 class RaspClawsHardwareBridge:
     """Duenner Adapter auf `src.raspclaws_client.RaspClaws` aus ProveNet (lazy Import)."""
 
@@ -311,6 +368,8 @@ class RaspClawsHardwareBridge:
         host: str = "192.168.2.126",
         provenet_root: Path | None = None,
         robot: Any | None = None,
+        connect_retries: int = 4,
+        retry_delay_sec: float = 1.5,
     ) -> None:
         self._cmd_strafe_left = "strafeLeft"
         self._cmd_strafe_right = "strafeRight"
@@ -322,20 +381,16 @@ class RaspClawsHardwareBridge:
             self.robot = robot
             return
 
-        root = Path(r"C:\Users\thomas\Projekte\ProveNet") if provenet_root is None else provenet_root
-        p_root = str(root.resolve())
-        if p_root not in sys.path:
-            sys.path.insert(0, p_root)
-        from src.raspclaws_client import (  # type: ignore[import-not-found]
-            CMD_STRAFE_LEFT,
-            CMD_STRAFE_RIGHT,
-            RaspClaws,
+        self.robot, self._cmd_strafe_left, self._cmd_strafe_right = connect_raspclaws_with_retry(
+            host=host,
+            provenet_root=provenet_root,
+            retries=connect_retries,
+            retry_delay_sec=retry_delay_sec,
+            standby_on_close=True,
         )
-
-        self._cmd_strafe_left = CMD_STRAFE_LEFT
-        self._cmd_strafe_right = CMD_STRAFE_RIGHT
-        self.robot = RaspClaws(host=host, auto_connect=True, standby_on_close=True)
-        self.robot.wakeup(wait_timeout=2.0)
+        if self.robot.wakeup(wait_timeout=2.0) is None:
+            time.sleep(0.5)
+            self.robot.wakeup(wait_timeout=2.0)
         self.robot.camera_resume(wait_timeout=2.0)
         # Warte bis zu 2.0 s auf das erste gueltige Kamerabild nach camera_resume()
         deadline = time.monotonic() + 2.0
@@ -472,6 +527,136 @@ def _poll_held_teleop_action(window_title: str = _TELEOP_WINDOW_TITLE) -> int | 
     return None
 
 
+def load_policy_table_csv(csv_path: Path) -> np.ndarray:
+    """Laedt eine verifizierte `65.536`-Zeilen ProveNet-Wahrheitstabelle (`code,action`)."""
+    p = Path(csv_path)
+    table = np.full(65536, -1, dtype=np.int32)
+    with p.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            code = int(row["code"])
+            act = int(row["action"])
+            if code < 0 or code >= 65536:
+                raise ValueError(f"Invalid code {code} in {p}")
+            if act < 0 or act >= NUM_ACTIONS:
+                raise ValueError(f"Invalid action {act} in {p} (expected 0..{NUM_ACTIONS - 1})")
+            table[code] = act
+    if np.any(table < 0):
+        raise ValueError(f"Policy CSV {p} does not cover all 65536 codes")
+    return table.astype(np.uint8)
+
+
+def encode_s0_free_bits_12(
+    fovea_rgb: np.ndarray,
+    periph_rgb: np.ndarray,
+    head_pan_deg: float,
+    head_tilt_deg: float,
+    target_can_id: int,
+    target_goal_id: int,
+    target_dest_can_id: int | None = None,
+) -> int:
+    """Deterministischer S0-Fallback-Encoder fuer die freien `12` Portbits (bis NetResearch S2 uebernimmt)."""
+    task_id = (int(target_can_id) * 2 + int(target_goal_id)) & 0x7
+    can_found, can_x, _ = detect_can_observation(fovea_rgb, periph_rgb, target_can_id)
+    if not can_found:
+        can_x_bin = 3
+    elif can_x < -0.25:
+        can_x_bin = 0
+    elif can_x > 0.25:
+        can_x_bin = 2
+    else:
+        can_x_bin = 1
+
+    if target_dest_can_id is not None:
+        goal_found, goal_x, _ = detect_can_observation(fovea_rgb, periph_rgb, target_dest_can_id)
+    else:
+        goal_found, goal_x, _ = detect_goal_observation(fovea_rgb, periph_rgb, target_goal_id)
+
+    if not goal_found:
+        goal_x_bin = 3
+    elif goal_x < -0.22:
+        goal_x_bin = 0
+    elif goal_x > 0.22:
+        goal_x_bin = 2
+    else:
+        goal_x_bin = 1
+
+    pan_big = 1 if abs(float(head_pan_deg)) > 15.0 else 0
+    pan_pos = 1 if float(head_pan_deg) > 0.0 else 0
+    tilted_down = 1 if float(head_tilt_deg) <= -15.0 else 0
+
+    return (
+        task_id
+        | ((1 if can_found else 0) << 3)
+        | (can_x_bin << 4)
+        | ((1 if goal_found else 0) << 6)
+        | (goal_x_bin << 7)
+        | (pan_big << 9)
+        | (pan_pos << 10)
+        | (tilted_down << 11)
+    )
+
+
+def run_mock_policy_episode(
+    policy_csv: Path,
+    target_can_id: int,
+    target_goal_id: int,
+    max_steps: int,
+    out_dir: Path,
+    episode_id: str,
+    target_dest_can_id: int | None = None,
+    seed: int = 7,
+) -> Path:
+    """Fuehrt eine Episode im Offline-Mock-Simulator ueber eine exportierte `65.536`-Code Policy-CSV aus."""
+    policy_table = load_policy_table_csv(policy_csv)
+    env = MockTabletopEnv(
+        target_can_id=target_can_id,
+        target_goal_id=target_goal_id,
+        target_dest_can_id=target_dest_can_id,
+        seed=seed,
+    )
+    task_id = target_can_id * 2 + target_goal_id
+    rec = EpisodeRecorder(task_id=task_id, source="sim_mock_policy")
+    tracker = SafetyTrackerV2()
+    prev_act = ACTION_STOP
+
+    for step_idx in range(max_steps):
+        rgb = env.render_rgb()
+        fovea, periph = extract_retina_v1(rgb)
+        sb, _ = tracker.update(fovea, periph, env.pan_deg, env.tilt_deg, prev_action_id=prev_act, frame_age_sec=0.0)
+        free12 = encode_s0_free_bits_12(
+            fovea,
+            periph,
+            env.pan_deg,
+            env.tilt_deg,
+            target_can_id=target_can_id,
+            target_goal_id=target_goal_id,
+            target_dest_can_id=target_dest_can_id,
+        )
+        code = pack_latent_port_v1(free12, sb)
+        act = apply_safety_shield_v1(int(policy_table[code]), sb)
+        gt = env.get_gt()
+        env.step(act)
+        prev_act = act
+        is_last = env.done or (step_idx + 1 == max_steps)
+        rec.record_step(
+            fovea_rgb=fovea,
+            periph_rgb=periph,
+            head_pan_deg=env.pan_deg,
+            head_tilt_deg=env.tilt_deg,
+            action_id=act,
+            safety_bits=sb,
+            timestamp_sec=env.t_sec,
+            done=is_last,
+            gt=gt,
+        )
+        if env.done:
+            break
+
+    reason = env.termination_reason if env.done else "timeout"
+    return rec.save(out_dir=out_dir, episode_id=episode_id, success=env.success, termination_reason=reason)
+
+
 def run_mock_episode(
     target_can_id: int,
     target_goal_id: int,
@@ -526,19 +711,31 @@ def run_mock_episode(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="HexaPush S0 Teleop-, Mock- und Baseline-Runner")
-    parser.add_argument("--mode", choices=("mock_baseline", "live_baseline", "live_teleop"), default="mock_baseline")
+    parser = argparse.ArgumentParser(description="HexaPush S0 Teleop-, Mock-, Policy- und Baseline-Runner")
+    parser.add_argument(
+        "--mode",
+        choices=("mock_baseline", "mock_policy", "live_baseline", "live_teleop", "live_policy"),
+        default="mock_baseline",
+    )
     parser.add_argument("--can", type=int, default=0, help="Target can ID: 0=red, 1=green, 2=blue, 3=yellow")
     parser.add_argument("--goal", type=int, default=0, help="Target goal ID: 0=Goal A, 1=Goal B")
     parser.add_argument("--dest-can", type=int, default=None, help="Optional Ziel-Dosen-ID (0..3) statt Tor, z. B. --can 0 --dest-can 1")
-    parser.add_argument("--steps", type=int, default=None, help="Max steps (0=unbegrenzt; Default: teleop=0, baseline=40)")
+    parser.add_argument("--steps", type=int, default=None, help="Max steps (0=unbegrenzt; Default: teleop=0, sonst=40)")
     parser.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "data" / "episodes" / "s0")
+    parser.add_argument("--policy-csv", type=Path, default=None, help="Pfad zu exportierter 65.536-Zeilen ProveNet Policy-CSV")
     parser.add_argument("--host", type=str, default="192.168.2.126")
     parser.add_argument("--provenet-root", type=Path, default=Path(r"C:\Users\thomas\Projekte\ProveNet"))
+    parser.add_argument("--connect-retries", type=int, default=4, help="Verbindungsversuche bei traegem RaspClaws-Ping")
+    parser.add_argument("--retry-delay", type=float, default=1.5, help="Pause (Sekunden) zwischen Verbindungsversuchen")
     parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args()
 
     steps_limit = (0 if args.mode == "live_teleop" else 40) if args.steps is None else int(args.steps)
+    policy_table: np.ndarray | None = None
+    if args.mode in ("mock_policy", "live_policy"):
+        if args.policy_csv is None:
+            parser.error(f"--policy-csv is required for --mode {args.mode}")
+        policy_table = load_policy_table_csv(args.policy_csv)
 
     if args.mode == "mock_baseline":
         dest_tag = f"_to_can{args.dest_can}" if args.dest_can is not None else f"_goal{args.goal}"
@@ -554,14 +751,36 @@ def main() -> None:
         print(f"[S0 mock_baseline] Saved episode -> {npz_path}")
         return
 
-    bridge = RaspClawsHardwareBridge(host=args.host, provenet_root=args.provenet_root)
+    if args.mode == "mock_policy":
+        assert args.policy_csv is not None
+        dest_tag = f"_to_can{args.dest_can}" if args.dest_can is not None else f"_goal{args.goal}"
+        ep_id = f"s0_mock_policy_can{args.can}{dest_tag}_{int(time.time())}"
+        npz_path = run_mock_policy_episode(
+            policy_csv=args.policy_csv,
+            target_can_id=args.can,
+            target_goal_id=args.goal,
+            max_steps=steps_limit if steps_limit > 0 else 40,
+            out_dir=args.out_dir,
+            episode_id=ep_id,
+            target_dest_can_id=args.dest_can,
+        )
+        print(f"[S0 mock_policy] Saved episode -> {npz_path}")
+        return
+
+    bridge = RaspClawsHardwareBridge(
+        host=args.host,
+        provenet_root=args.provenet_root,
+        connect_retries=args.connect_retries,
+        retry_delay_sec=args.retry_delay,
+    )
     ctrl = S0BaselineController(
         target_can_id=args.can,
         target_goal_id=args.goal,
         target_dest_can_id=args.dest_can,
     )
     dest_label = f"dest=can{args.dest_can}" if args.dest_can is not None else f"goal={args.goal}"
-    rec = EpisodeRecorder(task_id=args.can * 2 + args.goal, source="real_s0" if args.mode == "live_baseline" else "real_teleop")
+    src_name = {"live_baseline": "real_s0", "live_teleop": "real_teleop", "live_policy": "real_policy"}[args.mode]
+    rec = EpisodeRecorder(task_id=args.can * 2 + args.goal, source=src_name)
     tracker = SafetyTrackerV2()
     prev_act = ACTION_STOP
     t0 = time.monotonic()
@@ -578,6 +797,20 @@ def main() -> None:
 
             if args.mode == "live_baseline":
                 act, info = ctrl.step(fovea, periph, pan_deg, tilt_deg, sb)
+            elif args.mode == "live_policy":
+                assert policy_table is not None
+                free12 = encode_s0_free_bits_12(
+                    fovea,
+                    periph,
+                    pan_deg,
+                    tilt_deg,
+                    target_can_id=args.can,
+                    target_goal_id=args.goal,
+                    target_dest_can_id=args.dest_can,
+                )
+                port_code = pack_latent_port_v1(free12, sb)
+                act = int(policy_table[port_code])
+                info = {"phase": f"policy(0x{port_code:04X})"}
             else:
                 act = apply_safety_shield_v1(ACTION_STOP, sb)
                 info = {"phase": "teleop"}
@@ -653,7 +886,7 @@ def main() -> None:
                 break
             bridge.apply_action(act)
             prev_act = act
-            if args.mode == "live_baseline":
+            if args.mode in ("live_baseline", "live_policy"):
                 rem = (step_t0 + dt_step) - time.monotonic()
                 if rem > 0.0:
                     time.sleep(rem)

@@ -15,7 +15,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 from robot.episode_io import load_episode_npz
 from robot.s0_baseline import S0BaselineController, detect_can_observation
 from robot.s0_calib_capture import run_mock_calib_capture
-from robot.s0_runner import MockTabletopEnv, RaspClawsHardwareBridge, run_mock_episode
+from robot.s0_runner import MockTabletopEnv, RaspClawsHardwareBridge, connect_raspclaws_with_retry, run_mock_episode
 from sim.retina import bgr_to_rgb, extract_retina_v1
 from sim.safety_detector import (
     ACTION_ARC_LEFT,
@@ -401,3 +401,68 @@ def test_safety_tracker_v2_wall_latch_lookdown_and_antispoof() -> None:
     fov_pu, per_pu = extract_retina_v1(purple_img)
     sb_pu, _ = compute_safety_bits_v1(fov_pu, per_pu, 0.0, 0.0)
     assert (sb_pu >> BIT_CAN_IN_PUSHER) & 1 == 0
+
+
+def test_raspclaws_connect_retry_with_delay() -> None:
+    """Prueft TCP-Verbindungs-Retry mit Pause (wenn RaspClaws erst beim 2./3. Ping antwortet)."""
+    calls = 0
+    sleeps: list[float] = []
+
+    class _FlakyRaspClaws:
+        def __init__(self, host: str, timeout_sec: float, auto_connect: bool, standby_on_close: bool) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise TimeoutError("1st ping timed out")
+            if calls == 2:
+                raise OSError("2nd ping reset")
+            self.host = host
+            self.connected = auto_connect
+
+    robot, _, _ = connect_raspclaws_with_retry(
+        host="192.168.2.126",
+        retries=4,
+        retry_delay_sec=1.5,
+        client_cls=_FlakyRaspClaws,
+        sleep_fn=sleeps.append,
+    )
+    assert calls == 3
+    assert sleeps == [1.5, 1.5]
+    assert robot.connected is True
+
+    # Erschoepfung bei retries=2 muss letzte Exception durchreichen
+    calls = 0
+    sleeps.clear()
+    with pytest.raises(OSError):
+        connect_raspclaws_with_retry(
+            host="192.168.2.126",
+            retries=2,
+            retry_delay_sec=1.5,
+            client_cls=_FlakyRaspClaws,
+            sleep_fn=sleeps.append,
+        )
+    assert calls == 2
+    assert sleeps == [1.5]
+
+
+def test_s0_baseline_dynamic_look_down_and_recover() -> None:
+    """Prueft dynamisches LOOK_DOWN bei `wall_near` und Rueckkehr via LOOK_HOME."""
+    ctrl = S0BaselineController(target_can_id=0, target_goal_id=0)
+    fov = np.full((3, 48, 48), 120, dtype=np.uint8)
+    per = np.full((3, 16, 16), 120, dtype=np.uint8)
+
+    # 1) wall_near ohne Dose im Schieber + Kopf waagerecht -> erst LOOK_DOWN zur Pruefung
+    act1, info1 = ctrl.step(fov, per, head_pan_deg=0.0, head_tilt_deg=0.0, safety_bits=(1 << BIT_WALL_NEAR))
+    assert act1 == ACTION_LOOK_DOWN
+    assert info1["phase"] == "wall_verify_look_down"
+
+    # 2) Kopf bereits gesenkt (-20 Grad), Bande weiter erkannt -> ausweichen (BACKWARD/TURN_LEFT)
+    act2, info2 = ctrl.step(fov, per, head_pan_deg=0.0, head_tilt_deg=-20.0, safety_bits=(1 << BIT_WALL_NEAR))
+    assert act2 in (ACTION_BACKWARD, ACTION_TURN_LEFT)
+    assert info2["phase"] == "wall_escape"
+
+    # 3) Bahn frei + Kopf gesenkt (-20 Grad) -> LOOK_HOME
+    act3, info3 = ctrl.step(fov, per, head_pan_deg=0.0, head_tilt_deg=-20.0, safety_bits=0)
+    assert act3 == ACTION_LOOK_HOME
+    assert info3["phase"] == "recover_head_home"
+

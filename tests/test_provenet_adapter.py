@@ -1,0 +1,165 @@
+"""Tests fuer den duennen ProveNet-Adapter (`provenet/hexapush_synth.py`) & `live_policy`/`mock_policy`."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+
+HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
+if str(HEXAPUSH_ROOT) not in sys.path:
+    sys.path.insert(0, str(HEXAPUSH_ROOT))
+
+from provenet.hexapush_synth import (
+    build_demo_s0_tuples,
+    compile_hexapush_policy_to_provenet_genome,
+    ensure_provenet_on_path,
+    synthesize_and_export_hexapush_policy,
+    verify_hexapush_policy_formal,
+)
+from robot.episode_io import load_episode_npz
+from robot.s0_runner import load_policy_table_csv, run_mock_policy_episode
+from sim.safety_detector import (
+    ACTION_ARC_LEFT,
+    ACTION_ARC_RIGHT,
+    ACTION_FORWARD,
+    ACTION_LOOK_DOWN,
+    ACTION_LOOK_HOME,
+    ACTION_LOOK_LEFT,
+    ACTION_LOOK_RIGHT,
+    ACTION_STOP,
+    BIT_CAMERA_STALE,
+    BIT_CAN_IN_PUSHER,
+    BIT_SERVO_LIMIT,
+    BIT_WALL_NEAR,
+    NUM_ACTIONS,
+    apply_safety_shield_v1,
+)
+
+
+def test_hexapush_synth_compile_formal_5_of_5_and_c99(tmp_path: Path) -> None:
+    """Prueft 13-Aktions-Synthese, Ring1D(4)-Kompilation, 5/5 formale Beweise & Bare-Metal C99 (0/65536)."""
+    codes, actions = build_demo_s0_tuples()
+    res = synthesize_and_export_hexapush_policy(
+        codes_12bit=codes,
+        actions=actions,
+        out_dir=tmp_path,
+        name="demo_s0_t16",
+        max_nodes=16,
+        export_c99=True,
+    )
+
+    assert res["compile"]["compile_mismatches_65536"] == 0
+    formal = res["formal_verification"]
+    assert formal["all_proved"] is True
+    expected_theorems = {
+        "valid_action_range",
+        "camera_stale_stop",
+        "wall_near_guard",
+        "servo_limit_guard",
+        "exact_policy_spec_65536",
+    }
+    assert set(formal["theorems"].keys()) == expected_theorems
+    for thm_name in expected_theorems:
+        assert formal["theorems"][thm_name]["status"] == "PROVED"
+
+    c99 = res["c99"]
+    assert c99 is not None
+    assert c99["mismatches"] == 0
+    assert c99["vectors_checked"] == 65536
+
+    csv_path = Path(res["paths"]["csv"])
+    c_path = Path(res["paths"]["c"])
+    genome_path = Path(res["paths"]["genome_npy"])
+    cert_path = Path(res["cert_path"])
+    assert csv_path.exists()
+    assert c_path.exists()
+    assert genome_path.exists()
+    assert cert_path.exists()
+
+    loaded_table = load_policy_table_csv(csv_path)
+    assert np.array_equal(loaded_table, res["table"])
+    cert_json = json.loads(cert_path.read_text(encoding="utf-8"))
+    assert cert_json["formal_verification"]["all_proved"] is True
+
+
+def test_hexapush_shield_blocks_all_forbidden_actions_in_compiled_genome() -> None:
+    """Synthetisiert Minimal-Baum ueber ALLE 13 Aktionen (0..12) und prueft jedes Schild-Verbot."""
+    ensure_provenet_on_path()
+    from src.netresearch_ka import evaluate_ka_provenet_all_65536  # type: ignore[import-not-found]
+    from src.netresearch_ka_k2 import K2TreeBranch, K2TreeLeaf  # type: ignore[import-not-found]
+
+    def _build_4bit_action_tree(bit: int, prefix: int) -> object:
+        if bit < 0:
+            return K2TreeLeaf(prefix if prefix < NUM_ACTIONS else 0)
+        lo = _build_4bit_action_tree(bit - 1, prefix)
+        hi = _build_4bit_action_tree(bit - 1, prefix | (1 << bit))
+        return K2TreeBranch(bit=bit, lo=lo, hi=hi)
+
+    tree = _build_4bit_action_tree(3, 0)
+    genome, ticks, comp = compile_hexapush_policy_to_provenet_genome(tree)
+    assert comp["compile_mismatches_65536"] == 0
+
+    formal = verify_hexapush_policy_formal(genome, ticks, tree)
+    assert formal["all_proved"] is True
+
+    table = evaluate_ka_provenet_all_65536(genome, ticks)
+
+    # 1) Bit 13 (camera_stale) -> STOP (0) fuer alle 0..12
+    sb_stale = 1 << BIT_CAMERA_STALE
+    for act in range(NUM_ACTIONS):
+        assert int(table[act | (sb_stale << 12)]) == ACTION_STOP
+
+    # 2) Bit 12 & ~Bit 14 (wall_near ohne Dose) -> blockiert {1, 5, 6}, erlaubt Rest
+    sb_wall_free = 1 << BIT_WALL_NEAR
+    for act in range(NUM_ACTIONS):
+        got = int(table[act | (sb_wall_free << 12)])
+        if act in (ACTION_FORWARD, ACTION_ARC_LEFT, ACTION_ARC_RIGHT):
+            assert got == ACTION_STOP
+        else:
+            assert got == act
+
+    # 3) Bit 12 & Bit 14 (wall_near mit Dose im Schieber) -> erlaubt {1, 5, 6}
+    sb_wall_push = (1 << BIT_WALL_NEAR) | (1 << BIT_CAN_IN_PUSHER)
+    for act in (ACTION_FORWARD, ACTION_ARC_LEFT, ACTION_ARC_RIGHT):
+        assert int(table[act | (sb_wall_push << 12)]) == act
+
+    # 4) Bit 15 (servo_limit) -> blockiert {9, 10, 11}, laesst LOOK_HOME (12) frei
+    sb_servo = 1 << BIT_SERVO_LIMIT
+    for act in (ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN):
+        assert int(table[act | (sb_servo << 12)]) == ACTION_STOP
+    assert int(table[ACTION_LOOK_HOME | (sb_servo << 12)]) == ACTION_LOOK_HOME
+
+
+def test_hexapush_mock_policy_end_to_end(tmp_path: Path) -> None:
+    """Exportiert Demo-Policy CSV und fuehrt komplette Offline-Mock-Policy-Episode aus."""
+    codes, actions = build_demo_s0_tuples()
+    res = synthesize_and_export_hexapush_policy(
+        codes_12bit=codes,
+        actions=actions,
+        out_dir=tmp_path / "exports",
+        name="demo_mock_policy",
+        max_nodes=16,
+        export_c99=False,
+    )
+    policy_csv = Path(res["paths"]["csv"])
+    ep_path = run_mock_policy_episode(
+        policy_csv=policy_csv,
+        target_can_id=0,
+        target_goal_id=0,
+        max_steps=30,
+        out_dir=tmp_path / "episodes",
+        episode_id="ep_policy_001",
+    )
+    assert ep_path.exists()
+    ep = load_episode_npz(ep_path)
+    assert ep["source"] == "sim_mock_policy"
+    t = ep["action_id"].shape[0]
+    assert t >= 5
+    for idx in range(t):
+        act = int(ep["action_id"][idx])
+        sb = int(ep["safety_bits"][idx])
+        assert 0 <= act < NUM_ACTIONS
+        assert apply_safety_shield_v1(act, sb) == act

@@ -12,6 +12,7 @@ from sim.safety_detector import (
     ACTION_ARC_RIGHT,
     ACTION_BACKWARD,
     ACTION_FORWARD,
+    ACTION_LOOK_DOWN,
     ACTION_LOOK_HOME,
     ACTION_LOOK_LEFT,
     ACTION_LOOK_RIGHT,
@@ -20,6 +21,7 @@ from sim.safety_detector import (
     ACTION_TURN_RIGHT,
     BIT_CAMERA_STALE,
     BIT_CAN_IN_PUSHER,
+    BIT_SERVO_LIMIT,
     BIT_WALL_NEAR,
     apply_safety_shield_v1,
 )
@@ -151,14 +153,28 @@ class S0BaselineController:
 
         wall_near = bool((sb >> BIT_WALL_NEAR) & 1)
         can_in_pusher = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
+        servo_limit = bool((sb >> BIT_SERVO_LIMIT) & 1)
         holding_target = can_in_pusher and (
             self.target_dest_can_id is None or _target_can_in_pocket(fovea_rgb, self.target_can_id)
         )
 
         if wall_near and not holding_target:
+            if float(head_tilt_deg) > -15.0 and not servo_limit:
+                return apply_safety_shield_v1(ACTION_LOOK_DOWN, sb), {
+                    "phase": "wall_verify_look_down",
+                    "can_found": False,
+                    "goal_found": False,
+                }
             act = ACTION_BACKWARD if (self.tick_idx % 3 != 0) else ACTION_TURN_LEFT
             return apply_safety_shield_v1(act, sb), {
                 "phase": "wall_escape",
+                "can_found": False,
+                "goal_found": False,
+            }
+
+        if not wall_near and float(head_tilt_deg) <= -15.0:
+            return apply_safety_shield_v1(ACTION_LOOK_HOME, sb), {
+                "phase": "recover_head_home",
                 "can_found": False,
                 "goal_found": False,
             }

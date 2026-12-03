@@ -15,6 +15,7 @@ HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
 if str(HEXAPUSH_ROOT) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH_ROOT))
 
+from robot.s0_runner import connect_raspclaws_with_retry
 from sim.retina import CANONICAL_H, CANONICAL_W, bgr_to_rgb, extract_retina_v1
 from sim.safety_detector import compute_safety_bits_v1
 
@@ -124,25 +125,30 @@ def run_live_calib_capture(
     provenet_root: Path,
     out_path: Path,
     save_png: bool = False,
+    connect_retries: int = 4,
+    retry_delay_sec: float = 1.5,
 ) -> Path | None:
     """Verbindet sich mit RaspClaws (Beine im sicheren Standby, Kopf waagerecht Home) fuer Roh-Schnappschuesse."""
     import cv2
-
-    p_root = str(provenet_root.resolve())
-    if p_root not in sys.path:
-        sys.path.insert(0, p_root)
-    from src.raspclaws_client import RaspClaws  # type: ignore[import-not-found]
 
     frames: list[np.ndarray] = []
     labels: list[str] = []
     pans: list[float] = []
     tilts: list[float] = []
 
-    robot = RaspClaws(host=host, auto_connect=True, standby_on_close=True)
+    robot, _, _ = connect_raspclaws_with_retry(
+        host=host,
+        provenet_root=provenet_root,
+        retries=connect_retries,
+        retry_delay_sec=retry_delay_sec,
+        standby_on_close=True,
+    )
     win = "HexaPush Calib 640x480"
     try:
         # Einmal wecken -> Kopf exakt waagerecht Home -> Beine wieder sicher in Standby legen
-        robot.wakeup(wait_timeout=2.0)
+        if robot.wakeup(wait_timeout=2.0) is None:
+            time.sleep(0.5)
+            robot.wakeup(wait_timeout=2.0)
         robot.look_home()
         time.sleep(0.35)
         robot.standby(wait_timeout=1.5)
@@ -230,6 +236,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="HexaPush S0 Kalibrier-Schnappschuesse (640x480 RGB -> NPZ)")
     parser.add_argument("--host", type=str, default="192.168.2.126")
     parser.add_argument("--provenet-root", type=Path, default=Path(r"C:\Users\thomas\Projekte\ProveNet"))
+    parser.add_argument("--connect-retries", type=int, default=4)
+    parser.add_argument("--retry-delay", type=float, default=1.5)
     parser.add_argument(
         "--out",
         type=Path,
@@ -243,7 +251,14 @@ def main() -> None:
         saved = run_mock_calib_capture(args.out)
         print(f"[mock calib] Saved -> {saved}")
         return
-    run_live_calib_capture(host=args.host, provenet_root=args.provenet_root, out_path=args.out, save_png=args.save_png)
+    run_live_calib_capture(
+        host=args.host,
+        provenet_root=args.provenet_root,
+        out_path=args.out,
+        save_png=args.save_png,
+        connect_retries=args.connect_retries,
+        retry_delay_sec=args.retry_delay,
+    )
 
 
 if __name__ == "__main__":
