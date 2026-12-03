@@ -15,16 +15,19 @@ from pathlib import Path
 import numpy as np
 
 from .hexapush_sim import SIM_SPEC_VERSION, HexaPushSim, SimConfig
+from .safety_detector import apply_safety_shield_v1
 from .policies import Babble, GtExpert
 
 INDEX_COLUMNS = ["episode_id", "npz_file", "source", "task_id", "num_steps", "success", "termination_reason", "has_gt"]
 
 
-def run_episode(sim: HexaPushSim, policy, task_id=None) -> tuple[dict, str]:
-    """Kausal: action_id[t] wird nach Bild t gewaehlt und fuehrt zu Bild t+1; das letzte Bild hat action 0."""
+def run_episode(sim: HexaPushSim, policy, task_id=None, shield=True) -> tuple[dict, str]:
+    """Kausal: action_id[t] wird nach Bild t gewaehlt und fuehrt zu Bild t+1; das letzte Bild hat action 0.
+    shield: der Schild apply_safety_shield_v1 wirkt wie auf dem Roboter; action_id ist die ausgefuehrte Aktion,
+    proposed_action die der Strategie."""
     obs = sim.reset(task_id)
     keys = ("fovea_rgb", "periph_rgb", "head_pan_deg", "head_tilt_deg", "safety_bits", "timestamp_sec")
-    rec = {k: [] for k in keys + ("action_id",)}
+    rec = {k: [] for k in keys + ("action_id", "proposed_action", "safety_raw")}
     gts = {k: [] for k in ("gt_robot_xy_yaw", "gt_cans_xy", "gt_head_pan_tilt_deg", "gt_can_in_pusher")}
     done, reason = False, ""
     while True:
@@ -33,10 +36,14 @@ def run_episode(sim: HexaPushSim, policy, task_id=None) -> tuple[dict, str]:
         g = sim.gt()
         for k in gts:
             gts[k].append(g[k])
+        rec["safety_raw"].append(obs["safety_raw"])
         if done:
             rec["action_id"].append(0)
+            rec["proposed_action"].append(0)
             break
-        a = int(policy(sim, obs))
+        p = int(policy(sim, obs))
+        a = apply_safety_shield_v1(p, obs["safety_bits"]) if shield else p
+        rec["proposed_action"].append(p)
         rec["action_id"].append(a)
         obs, done, reason = sim.step(a)
     T = len(rec["action_id"])
@@ -48,6 +55,8 @@ def run_episode(sim: HexaPushSim, policy, task_id=None) -> tuple[dict, str]:
         "task_id": np.full(T, sim.task_id, np.uint8),
         "action_id": np.asarray(rec["action_id"], np.uint8),
         "safety_bits": np.asarray(rec["safety_bits"], np.uint8),
+        "safety_raw": np.asarray(rec["safety_raw"], np.uint8),
+        "proposed_action": np.asarray(rec["proposed_action"], np.uint8),
         "timestamp_sec": np.asarray(rec["timestamp_sec"], np.float64),
         "done": np.arange(T) == T - 1,
         "success": np.asarray(reason == "success"),
@@ -62,13 +71,13 @@ def run_episode(sim: HexaPushSim, policy, task_id=None) -> tuple[dict, str]:
 
 
 def _worker(args):
-    seed, n, policy, out_dir, max_steps = args
+    seed, n, policy, out_dir, max_steps, shield = args
     sim = HexaPushSim(SimConfig(max_steps=max_steps), seed=seed)
     rng = np.random.default_rng(seed + 10_000)
     rows = []
     for e in range(n):
         pol = Babble(rng) if policy == "babble" else GtExpert()
-        ep, reason = run_episode(sim, pol)
+        ep, reason = run_episode(sim, pol, shield=shield)
         eid = f"s1_{policy}_seed{seed}_ep{e:04d}_task{sim.task_id}"
         np.savez_compressed(Path(out_dir) / f"{eid}.npz", **ep)
         rows.append([eid, f"{eid}.npz", "sim_mujoco", sim.task_id, len(ep["action_id"]), int(reason == "success"), reason, 1])
@@ -84,11 +93,12 @@ def main():
     ap.add_argument("--max-steps", type=int, default=300)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="data/episodes/s1")
+    ap.add_argument("--no-shield", action="store_true")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     per = [a.episodes // a.workers + (i < a.episodes % a.workers) for i in range(a.workers)]
-    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps) for i, n in enumerate(per) if n > 0]
+    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield) for i, n in enumerate(per) if n > 0]
     t0 = time.time()
     if a.workers > 1:
         with Pool(a.workers) as p:

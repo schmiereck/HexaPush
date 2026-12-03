@@ -9,7 +9,7 @@ Aufbau (Owner: NetResearch, gemeinsam ausgefuehrt mit ProveNet):
   mit einem Schlupffaktor je Episode und Rauschen je Schritt.
 - Kopf: Kamera am Rumpf; Pan/Tilt setzen die Kameralage direkt (SPEC 3: +-10 Grad je LOOK-Aktion, geklemmt).
 - Beobachtung: 640x480-RGB-Render -> sim.retina.extract_retina_v1 -> (fovea, periph);
-  safety_bits ausschliesslich ueber sim.safety_detector.compute_safety_bits_v1.
+  safety_bits ausschliesslich ueber sim.safety_detector.SafetyTrackerV2 (safety_v2, SPEC v0.1.4; Rohbits als safety_raw).
 - gt_* (Roboterpose, Dosenpositionen, Tore, Kopfwinkel, Dose im Schieber) nur fuer Auswertung / Labels.
 
 VORLAEUFIG (bis zur Kalibrierung mit gemessenen Werten vom echten RaspClaws, siehe GEOMETRY):
@@ -26,10 +26,10 @@ import numpy as np
 
 from .retina import extract_retina_v1
 from .safety_detector import (
-    ACTION_LOOK_DOWN, ACTION_LOOK_HOME, ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, NUM_ACTIONS, compute_safety_bits_v1,
+    ACTION_LOOK_DOWN, ACTION_LOOK_HOME, ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_STOP, NUM_ACTIONS, SafetyTrackerV2,
 )
 
-SIM_SPEC_VERSION = "sim_s1_v2"
+SIM_SPEC_VERSION = "sim_s1_v3"
 DT_STEP = 0.20
 TABLE_X, TABLE_Y = 0.75, 0.40          # halbe Innenmasse
 CAN_R, CAN_H = 0.0375, 0.11
@@ -314,7 +314,9 @@ class HexaPushSim:
         self.pan, self.tilt = HOME_PAN, HOME_TILT
         self.t = 0
         self.n_distractors = start["n_distractors"]
-        return self._observe()
+        self.tracker = SafetyTrackerV2()
+        self.tracker.reset()
+        return self._observe(ACTION_STOP)
 
     def close(self):
         if self.renderer is not None:
@@ -374,15 +376,15 @@ class HexaPushSim:
             img = np.clip(img + self.rng.normal(0, R.pixel_noise, img.shape), 0, 255).astype(np.uint8)
         return img
 
-    def _observe(self) -> dict:
+    def _observe(self, prev_action: int) -> dict:
         img = self.render_rgb()
         if self.cfg.rand.stale_p > 0 and self.rng.random() < self.cfg.rand.stale_p:
             img = np.zeros_like(img)
         fov, per = extract_retina_v1(img)
-        bits, diag = compute_safety_bits_v1(fov, per, self.pan, self.tilt, 0.0)
+        bits, diag = self.tracker.update(fov, per, self.pan, self.tilt, prev_action_id=prev_action, frame_age_sec=0.0)
         return {"fovea_rgb": fov, "periph_rgb": per, "head_pan_deg": np.float32(self.pan),
                 "head_tilt_deg": np.float32(self.tilt), "task_id": self.task_id, "safety_bits": bits,
-                "safety_diag": diag, "timestamp_sec": self.t * DT_STEP}
+                "safety_diag": diag, "safety_raw": int(diag["raw_safety_bits"]), "timestamp_sec": self.t * DT_STEP}
 
     # ---------------------------------------------------------------- Schritt
     def step(self, action: int):
@@ -402,7 +404,7 @@ class HexaPushSim:
                 self.pan, self.tilt = HOME_PAN, HOME_TILT
             self._move(0.0, 0.0, 0.0)
         self.t += 1
-        obs = self._observe()
+        obs = self._observe(a)
         done, reason = self._termination()
         return obs, done, reason
 

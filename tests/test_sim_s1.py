@@ -76,6 +76,10 @@ def test_episode_format_and_causality():
     assert ep["done"][-1] and not ep["done"][:-1].any()
     assert np.allclose(np.diff(ep["timestamp_sec"]), 0.2)
     assert ep["gt_goals_xy"].shape == (2, 2) and str(ep["source"]) == "sim_mujoco"
+    assert len(ep["safety_raw"]) == T and len(ep["proposed_action"]) == T
+    from sim.safety_detector import apply_safety_shield_v1
+    for t in range(T - 1):                              # Schild wirkt wie auf dem Roboter
+        assert ep["action_id"][t] == apply_safety_shield_v1(int(ep["proposed_action"][t]), int(ep["safety_bits"][t]))
     sim.close()
 
 
