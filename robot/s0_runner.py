@@ -33,6 +33,7 @@ from sim.safety_detector import (
     ACTION_STRAFE_RIGHT,
     ACTION_TURN_LEFT,
     ACTION_TURN_RIGHT,
+    SafetyTrackerV2,
     apply_safety_shield_v1,
     compute_safety_bits_v1,
 )
@@ -494,14 +495,17 @@ def run_mock_episode(
     )
     task_id = target_can_id * 2 + target_goal_id
     rec = EpisodeRecorder(task_id=task_id, source="sim_mock")
+    tracker = SafetyTrackerV2()
+    prev_act = ACTION_STOP
 
     for step_idx in range(max_steps):
         rgb = env.render_rgb()
         fovea, periph = extract_retina_v1(rgb)
-        sb, _ = compute_safety_bits_v1(fovea, periph, env.pan_deg, env.tilt_deg, frame_age_sec=0.0)
+        sb, _ = tracker.update(fovea, periph, env.pan_deg, env.tilt_deg, prev_action_id=prev_act, frame_age_sec=0.0)
         act, _ = ctrl.step(fovea, periph, env.pan_deg, env.tilt_deg, sb)
         gt = env.get_gt()
         env.step(act)
+        prev_act = act
         is_last = env.done or (step_idx + 1 == max_steps)
         rec.record_step(
             fovea_rgb=fovea,
@@ -558,6 +562,8 @@ def main() -> None:
     )
     dest_label = f"dest=can{args.dest_can}" if args.dest_can is not None else f"goal={args.goal}"
     rec = EpisodeRecorder(task_id=args.can * 2 + args.goal, source="real_s0" if args.mode == "live_baseline" else "real_teleop")
+    tracker = SafetyTrackerV2()
+    prev_act = ACTION_STOP
     t0 = time.monotonic()
 
     try:
@@ -568,7 +574,7 @@ def main() -> None:
             rgb, frame_age = bridge.capture_rgb()
             fovea, periph = extract_retina_v1(rgb)
             pan_deg, tilt_deg = bridge.head_angles_deg()
-            sb, _ = compute_safety_bits_v1(fovea, periph, pan_deg, tilt_deg, frame_age_sec=frame_age)
+            sb, _ = tracker.update(fovea, periph, pan_deg, tilt_deg, prev_action_id=prev_act, frame_age_sec=frame_age)
 
             if args.mode == "live_baseline":
                 act, info = ctrl.step(fovea, periph, pan_deg, tilt_deg, sb)
@@ -646,6 +652,7 @@ def main() -> None:
                 bridge.apply_action(ACTION_STOP)
                 break
             bridge.apply_action(act)
+            prev_act = act
             if args.mode == "live_baseline":
                 rem = (step_t0 + dt_step) - time.monotonic()
                 if rem > 0.0:

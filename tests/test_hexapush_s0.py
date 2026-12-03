@@ -20,6 +20,7 @@ from sim.retina import bgr_to_rgb, extract_retina_v1
 from sim.safety_detector import (
     ACTION_ARC_LEFT,
     ACTION_ARC_RIGHT,
+    ACTION_BACKWARD,
     ACTION_FORWARD,
     ACTION_LOOK_DOWN,
     ACTION_LOOK_HOME,
@@ -32,6 +33,7 @@ from sim.safety_detector import (
     BIT_SERVO_LIMIT,
     BIT_WALL_NEAR,
     NUM_ACTIONS,
+    SafetyTrackerV2,
     apply_safety_shield_v1,
     compute_safety_bits_v1,
     pack_latent_port_v1,
@@ -335,3 +337,67 @@ def test_safety_v1_real_calib_7_frames_if_present() -> None:
     assert results["rail_5cm"] == (1 << BIT_WALL_NEAR)
     assert results["rail_15cm"] == 0
     assert results["empty_table"] == 0
+
+
+def test_safety_tracker_v2_wall_latch_lookdown_and_antispoof() -> None:
+    """Prueft wall_near-Hysterese im Totwinkel, Anti-Spoof hinter Bande & Loeschen per LOOK_DOWN/BACKWARD."""
+    # Gedaemmte graue Bande (bright=140, unter alter 190-Schwelle!) ueber dunklem Raum (bright=55)
+    dim_rail = np.full((480, 640, 3), 55, dtype=np.uint8)
+    dim_rail[350:480, :] = [145, 145, 145]
+    fov_r, per_r = extract_retina_v1(dim_rail)
+
+    # Leerer Tisch / blinde Bandenansicht (<10cm, Bande unter Bildrand) + rotes Raum-Sofa unten
+    blind_spoof = np.full((480, 640, 3), 120, dtype=np.uint8)
+    blind_spoof[380:480, 60:580] = [210, 40, 40]
+    fov_sp, per_sp = extract_retina_v1(blind_spoof)
+
+    clear_table = np.full((480, 640, 3), 120, dtype=np.uint8)
+    fov_clr, per_clr = extract_retina_v1(clear_table)
+
+    tracker = SafetyTrackerV2(latch_max_steps=6)
+    # 1) Lichtunabhaengige Bandenerkennung bei ~25 cm -> wall_near=1, Latch aktiv
+    sb1, d1 = tracker.update(fov_r, per_r, 0.0, 0.0, prev_action_id=ACTION_FORWARD)
+    assert (sb1 >> BIT_WALL_NEAR) & 1 == 1
+    assert int(d1["wall_latch_steps"]) == 6
+
+    # 2) Weiterfahrt in den 2-10cm Totwinkel ohne vorherige Dose: wall_near bleibt 1,
+    #    und ploetzliche bunte Raumobjekte duerfen can_in_pusher NICHT spoofen!
+    sb2, _ = tracker.update(fov_sp, per_sp, 0.0, 0.0, prev_action_id=ACTION_FORWARD)
+    assert (sb2 >> BIT_WALL_NEAR) & 1 == 1
+    assert (sb2 >> BIT_CAN_IN_PUSHER) & 1 == 0
+    assert apply_safety_shield_v1(ACTION_FORWARD, sb2) == ACTION_STOP
+
+    # 3) LOOK_DOWN (-20 Grad) auf freien Boden loescht den Latch sofort
+    sb3, d3 = tracker.update(fov_clr, per_clr, 0.0, -20.0, prev_action_id=ACTION_LOOK_DOWN)
+    assert sb3 == 0
+    assert int(d3["wall_latch_steps"]) == 0
+
+    # 4) Wenn Dose VOR der Bande bereits im Schieber lag (und dort weiter gehalten wird),
+    #    darf weiter geschoben werden!
+    tracker.reset()
+    sb_hold, _ = tracker.update(fov_sp, per_sp, 0.0, 0.0, prev_action_id=ACTION_FORWARD)
+    assert (sb_hold >> BIT_CAN_IN_PUSHER) & 1 == 1
+    dim_rail_with_can = dim_rail.copy()
+    dim_rail_with_can[395:480, 120:520] = [210, 40, 40]
+    fov_rwc, per_rwc = extract_retina_v1(dim_rail_with_can)
+    # Auch nach Erkennen der Bande bleibt der Anti-Spoof fuer eine bereits gehaltene Dose offen
+    sb_wall_with_can, _ = tracker.update(fov_r, per_r, 0.0, 0.0, prev_action_id=ACTION_FORWARD)
+    assert (sb_wall_with_can >> BIT_WALL_NEAR) & 1 == 1
+    # Mit weiterhin sichtbarer Dose (oder kurz verdeckter Dose in `dim_rail_with_can`) wird Schub erlaubt:
+    tracker.reset()
+    tracker.update(fov_sp, per_sp, 0.0, 0.0, prev_action_id=ACTION_FORWARD)
+    sb_rwc, _ = tracker.update(fov_rwc, per_rwc, 0.0, 0.0, prev_action_id=ACTION_FORWARD)
+    assert (sb_rwc >> BIT_CAN_IN_PUSHER) & 1 == 1
+    assert apply_safety_shield_v1(ACTION_FORWARD, sb_rwc) == ACTION_FORWARD
+
+    # 5) 2x BACKWARD baut Latch sauber ab
+    tracker.update(fov_clr, per_clr, 0.0, 0.0, prev_action_id=ACTION_BACKWARD)
+    sb_back, _ = tracker.update(fov_clr, per_clr, 0.0, 0.0, prev_action_id=ACTION_BACKWARD)
+    assert (sb_back >> BIT_WALL_NEAR) & 1 == 0
+
+    # 6) Fremdfarbe Lila im unteren Bereich wird direkt verworfen
+    purple_img = np.full((480, 640, 3), 120, dtype=np.uint8)
+    purple_img[380:480, 60:580] = [200, 30, 190]
+    fov_pu, per_pu = extract_retina_v1(purple_img)
+    sb_pu, _ = compute_safety_bits_v1(fov_pu, per_pu, 0.0, 0.0)
+    assert (sb_pu >> BIT_CAN_IN_PUSHER) & 1 == 0

@@ -1,6 +1,6 @@
-# HexaPush — Gemeinsame Spezifikation (`SPEC v0.1.3`)
+# HexaPush — Gemeinsame Spezifikation (`SPEC v0.1.4`)
 
-Version: `0.1.3` (kalibriert auf reale 7-Frame-Kamera-/Szenendaten + farbige Dosendeckel; verbindlicher Vertrag zwischen `sim/`, `robot/`, `netresearch/` und `provenet/`).
+Version: `0.1.4` (`safety_v2` mit relativem Bandenkontrast, Dosenfarben-Hue-Filter, `SafetyTrackerV2`-Banden-Hysterese und expliziter dynamischer Kopfneigung als Projektziel).
 Änderungen an Schnittstellen oder Codes erhöhen die Versionsnummer und werden über ACC abgestimmt.
 
 ---
@@ -33,7 +33,7 @@ Beide Seiten (`sim/` und `robot/`) rufen **exakt dieselbe Referenz-Implementieru
 
 - **Kanalreihenfolge:** Strikt **`RGB`** (`uint8`, niemals `BGR` — Kamera-Frames aus OpenCV müssen vor Übergabe via `bgr_to_rgb()` konvertiert werden).
 - **Kanonische Rohbildgröße:** `640 × 480` (`H = 480, W = 640`, `4:3`). Der reale RaspClaws ZMQ-Stream liefert `320 × 240` (`4:3`, gemessen `fovx ≈ 37°–46°`, `fovy ≈ 28°–36°`); `extract_retina_v1` skaliert proportional und erzeugt für beide Seiten identische Ausgabegrößen.
-- **Fixpunkt:** Fest auf der **Bildmitte** `(319.5, 239.5)` — die Blickrichtung wird ausschließlich über `head_pan_deg` und `head_tilt_deg` gesteuert.
+- **Fixpunkt & dynamische Kopfneigung (Projektziel):** Fest auf der **Bildmitte** `(319.5, 239.5)` — die Blickrichtung wird dynamisch über **`head_pan_deg` und `head_tilt_deg`** gesteuert. Insbesondere **`LOOK_DOWN` / `LOOK_HOME`** sind als aktives Betriebswerkzeug vorgesehen, um bei `4,5 cm` niedrigen Banden den Nahbereich (`< 20 cm`) vor den Drahtspitzen zu prüfen.
 - **Abtastung & Interpolation (2D-Integralbild-Flächenmittel):**
   - **`fovea_rgb` (`uint8[3, 48, 48]`):**
     - Innerer `32×32`-Kern (`u, v ∈ [-16, +16]` Zellen) mit **`6 × 6 px`** pro Zelle → deckt exakt das zentrale **`192 × 192 px`** Schärfefeld (`x ∈ [224, 416)`, `y ∈ [144, 336)`) verzerrungsfrei ab.
@@ -82,12 +82,12 @@ Beide Seiten (`sim/` und `robot/`) rufen **exakt dieselbe Referenz-Implementieru
 | Bitbereich | Typ | Eigentümer | Belegung |
 | :--- | :--- | :--- | :--- |
 | `Bits 0..11` | **Freie Entscheidungsbits** (`12 Bit`) | NetResearch (gelernt, wie `K2`) | Durch End-to-End-/Wert-Planung gelernte Repräsentation (inkl. Aufgabenbezug aus `task_id`) |
-| `Bit 12` | **Festes Sicherheitsbit (`safety_v1` Bit 0)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `wall_near` (`1` = helle Bande füllt `periph[:, 12:15, 1:15]` zu `>= 65 %` bei `bright >= 190`, `sat <= 34`, kalibriert auf `~25 cm`) |
-| `Bit 13` | **Festes Sicherheitsbit (`safety_v1` Bit 1)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `camera_stale` (`1` = `frame_age_sec > 0.60 s` oder schwarzes/defektes Bild `mean < 2.0`) |
-| `Bit 14` | **Festes Sicherheitsbit (`safety_v1` Bit 2)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `can_in_pusher` (`1` = gesättigtes Dosenobjekt füllt `periph[:, 13:16, 2:14]` zu `>= 55 %` bei `sat >= 50`, `hsv_s >= 0.42`) |
-| `Bit 15` | **Festes Sicherheitsbit (`safety_v1` Bit 3)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `servo_or_tilt_limit` (`1` = `|pan| >= 58°` oder `tilt <= -43°` oder `tilt >= 28°`) |
+| `Bit 12` | **Festes Sicherheitsbit (`safety_v2` Bit 0)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `wall_near` (`1` = neigungsangepasstes Bandenband `periph[:, r0:r1, 1:15]` neutral-hell mit `>= 70 %` vs. Raumhintergrund `+42`, oder aktiver Latch in `SafetyTrackerV2` im `< 20 cm`-Totwinkel) |
+| `Bit 13` | **Festes Sicherheitsbit (`safety_v2` Bit 1)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `camera_stale` (`1` = `frame_age_sec > 0.60 s` oder schwarzes/defektes Bild `mean < 2.0`) |
+| `Bit 14` | **Festes Sicherheitsbit (`safety_v2` Bit 2)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `can_in_pusher` (`1` = Dosenfarbe R/G/B/Y füllt `periph[:, 13:16, 2:14]` zu `>= 55 %` bei `sat >= 50`, `hsv_s >= 0.42`; im `wall_near`-Latch ohne vorherige Dose unterdrückt) |
+| `Bit 15` | **Festes Sicherheitsbit (`safety_v2` Bit 3)** | [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) | `servo_or_tilt_limit` (`1` = `|pan| >= 58°` oder `tilt <= -43°` oder `tilt >= 28°`) |
 
-**Identischer Sicherheits-Detektor in `sim/` und `robot/`:** Beide Seiten berechnen `safety_bits` ausschließlich über `compute_safety_bits_v1(...)` aus [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py), damit keine Sim-to-Real-Lücke in den Beweis-Voraussetzungen entsteht.
+**Identischer Sicherheits-Detektor in `sim/` und `robot/`:** Beide Seiten nutzen `compute_safety_bits_v1(...)` sowie den zustandsbehafteten **`SafetyTrackerV2`** aus [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) (`wall_latch` + Anti-Spoof-Schutz gegen bunte Raumobjekte hinter einer nahen Bande), damit keine Sim-to-Real-Lücke entsteht.
 
 **Formale ProveNet-Sicherheitsinvarianten (über alle `65.536` Codes formal bewiesen):**
 - `valid_action_range`: Ausgabeaktion immer in `0..12`.

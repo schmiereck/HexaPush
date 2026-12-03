@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 
-SAFETY_SPEC_VERSION = "safety_v1"
+SAFETY_SPEC_VERSION = "safety_v2"
 
 # Aktions-IDs gemaess spec/SPEC.md Section 3 (actions_v1)
 ACTION_STOP = 0
@@ -59,15 +59,15 @@ BIT_SERVO_LIMIT = 3
 
 @dataclass(frozen=True)
 class SafetyDetectorConfig:
-    """Auf echte RaspClaws-/Tisch-Kalibrierbilder abgestimmte Schwellenwerte fuer `compute_safety_bits_v1`."""
+    """Auf echte RaspClaws-/Tisch-Kalibrierbilder & MuJoCo-Sweep abgestimmte Schwellen (`safety_v2`)."""
 
     camera_stale_sec: float = 0.60
     dark_frame_mean: float = 2.0
-    # wall_near: helle weisse 4,5-cm-Bande fuellt bei ~25 cm Abstand das untere Bandenband
-    # (`periph[:, 12:15, 1:15]`: >= 65% Flachenanteil mit Helligkeit >= 190 & Saettigung <= 34)
-    wall_band_sat_max: float = 34.0
-    wall_band_bright_min: float = 190.0
-    wall_band_fill_min: float = 0.65
+    # wall_near: lichtunabhaengiger & neigungsgesteuerter Banden-Detektor (neutral-hell vs. Raumhintergrund)
+    wall_band_bright_min: float = 135.0
+    wall_band_hsv_max: float = 0.18
+    wall_contrast_min: float = 42.0
+    wall_band_fill_min: float = 0.70
     # can_in_pusher: Dose im Schieber fuellt breite untere Peripherie-Tasche (`periph[:, 13:16, 2:14]`)
     can_sat_min: float = 50.0
     can_hsv_sat_min: float = 0.42
@@ -76,6 +76,30 @@ class SafetyDetectorConfig:
     pan_limit_deg: float = 58.0
     tilt_min_deg: float = -43.0
     tilt_max_deg: float = 28.0
+
+
+def _can_hue_mask(rgb_patch: np.ndarray) -> np.ndarray:
+    """Filtert Fremdfarben (Cyan 165-198 Grad, Lila/Magenta 272-335 Grad) aus Hintergrundmoebeln heraus."""
+    r = rgb_patch[0]
+    g = rgb_patch[1]
+    b = rgb_patch[2]
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    delta = mx - mn
+    safe_d = np.where(delta > 1e-3, delta, 1.0)
+
+    h6 = np.zeros_like(delta)
+    m_r = (delta > 1e-3) & (mx == r)
+    m_g = (delta > 1e-3) & (mx == g) & (~m_r)
+    m_b = (delta > 1e-3) & (~m_r) & (~m_g)
+    h6[m_r] = np.mod((g[m_r] - b[m_r]) / safe_d[m_r], 6.0)
+    h6[m_g] = ((b[m_g] - r[m_g]) / safe_d[m_g]) + 2.0
+    h6[m_b] = ((r[m_b] - g[m_b]) / safe_d[m_b]) + 4.0
+    hue_deg = np.mod(h6 * 60.0, 360.0)
+
+    is_cyan = (hue_deg >= 165.0) & (hue_deg <= 198.0)
+    is_purple = (hue_deg >= 272.0) & (hue_deg <= 335.0)
+    return ~(is_cyan | is_purple)
 
 
 def compute_safety_bits_v1(
@@ -100,25 +124,36 @@ def compute_safety_bits_v1(
     frame_mean = float(per.mean())
     is_stale = (float(frame_age_sec) > c.camera_stale_sec) or (frame_mean < c.dark_frame_mean)
 
-    # 2) can_in_pusher: stark gesaettigtes Dosenobjekt im unmittelbaren Schieber-Nahfeld
-    # (`periph[:, 13:16, 2:14]` = untere 19% Hoehe x mittlere 75% Breite)
+    # 2) can_in_pusher: stark gesaettigtes Dosenobjekt (Dosenfarbe) im Schieber-Nahfeld
     pocket = per[:, 13:16, 2:14]  # (3, 3, 12)
     p_max = pocket.max(axis=0)
     p_sat = p_max - pocket.min(axis=0)
     p_hsv_s = p_sat / np.maximum(p_max, 1.0)
-    can_frac = float(np.mean((p_sat >= c.can_sat_min) & (p_hsv_s >= c.can_hsv_sat_min)))
+    hue_ok = _can_hue_mask(pocket)
+    can_frac = float(np.mean((p_sat >= c.can_sat_min) & (p_hsv_s >= c.can_hsv_sat_min) & hue_ok))
     has_can_in_pusher = can_frac >= c.can_in_pusher_frac
 
-    # 3) wall_near: weisse/neutrale 4,5-cm-Bande im unteren Peripherie-Band bei ~25 cm Abstand
-    band = per[:, 12:15, 1:15]  # (3, 3, 14)
+    # 3) wall_near: neigungsgesteuert verschobenes Bandenband + relativer Lichtkontrast
+    tilt = float(head_tilt_deg)
+    tilt_shift = min(8, max(0, int(round(-tilt / 6.0))))
+    r0 = max(4, 12 - tilt_shift)
+    r1 = r0 + 3
+    band = per[:, r0:r1, 1:15]  # (3, 3, 14)
+    above = per[:, max(0, r0 - 6) : max(1, r0 - 2), 1:15]
+    above_mean = float(above.mean())
     band_bright = band.mean(axis=0)
-    band_sat = band.max(axis=0) - band.min(axis=0)
-    wall_fill = float(np.mean((band_bright >= c.wall_band_bright_min) & (band_sat <= c.wall_band_sat_max)))
+    band_max = band.max(axis=0)
+    band_hsv_s = (band_max - band.min(axis=0)) / np.maximum(band_max, 1.0)
+    wall_mask = (
+        (band_bright >= c.wall_band_bright_min)
+        & (band_hsv_s <= c.wall_band_hsv_max)
+        & ((band_bright >= 185.0) | ((band_bright - above_mean) >= c.wall_contrast_min))
+    )
+    wall_fill = float(np.mean(wall_mask))
     is_wall_near = wall_fill >= c.wall_band_fill_min
 
     # 4) servo_or_tilt_limit
     pan = float(head_pan_deg)
-    tilt = float(head_tilt_deg)
     at_servo_limit = (abs(pan) >= c.pan_limit_deg) or (tilt <= c.tilt_min_deg) or (tilt >= c.tilt_max_deg)
 
     bits = 0
@@ -136,10 +171,75 @@ def compute_safety_bits_v1(
         "can_pocket_frac": can_frac,
         "can_pocket_hsv_med": float(np.median(p_hsv_s)),
         "wall_fill": wall_fill,
+        "wall_above_mean": above_mean,
         "pan_deg": pan,
         "tilt_deg": tilt,
     }
     return int(bits), diag
+
+
+@dataclass
+class SafetyTrackerV2:
+    """Identischer deterministischer Zustands-Tracker (`sim/` & `robot/`) fuer Totwinkel & Anti-Spoof."""
+
+    latch_max_steps: int = 6
+    wall_latch_steps: int = 0
+    can_in_pusher_prev: bool = False
+    cfg: SafetyDetectorConfig = SafetyDetectorConfig()
+
+    def reset(self) -> None:
+        self.wall_latch_steps = 0
+        self.can_in_pusher_prev = False
+
+    def update(
+        self,
+        fovea_rgb: np.ndarray,
+        periph_rgb: np.ndarray,
+        head_pan_deg: float,
+        head_tilt_deg: float,
+        prev_action_id: int = ACTION_STOP,
+        frame_age_sec: float = 0.0,
+    ) -> tuple[int, dict[str, float]]:
+        raw_bits, diag = compute_safety_bits_v1(
+            fovea_rgb=fovea_rgb,
+            periph_rgb=periph_rgb,
+            head_pan_deg=head_pan_deg,
+            head_tilt_deg=head_tilt_deg,
+            frame_age_sec=frame_age_sec,
+            cfg=self.cfg,
+        )
+        raw_wall = bool((raw_bits >> BIT_WALL_NEAR) & 1)
+        raw_can = bool((raw_bits >> BIT_CAN_IN_PUSHER) & 1)
+        prev_act = int(prev_action_id)
+
+        if raw_wall:
+            self.wall_latch_steps = int(self.latch_max_steps)
+        elif float(head_tilt_deg) <= -15.0:
+            # Aktiver Blick nach unten (LOOK_DOWN) bestaetigt freie Bahn vor dem Schieber
+            self.wall_latch_steps = 0
+        elif prev_act == ACTION_BACKWARD:
+            self.wall_latch_steps = max(0, self.wall_latch_steps - 3)
+        elif prev_act in (ACTION_TURN_LEFT, ACTION_TURN_RIGHT, ACTION_STRAFE_LEFT, ACTION_STRAFE_RIGHT):
+            self.wall_latch_steps = max(0, self.wall_latch_steps - 2)
+
+        eff_wall = raw_wall or (self.wall_latch_steps > 0)
+        # Schutz vor Fehl-Ausloesung direkt vor der Bande durch bunte Raumobjekte im Hintergrund:
+        # Wenn ohne Dose auf die Bande zugefahren wurde, kann ein ploetzliches Raum-Signal keinen
+        # Vorwaertsschub ueber den Schild freischalten.
+        eff_can = raw_can
+        if self.wall_latch_steps > 0 and (not raw_wall) and (not self.can_in_pusher_prev) and raw_can:
+            eff_can = False
+
+        self.can_in_pusher_prev = eff_can
+        eff_bits = raw_bits & ~((1 << BIT_WALL_NEAR) | (1 << BIT_CAN_IN_PUSHER))
+        if eff_wall:
+            eff_bits |= 1 << BIT_WALL_NEAR
+        if eff_can:
+            eff_bits |= 1 << BIT_CAN_IN_PUSHER
+
+        diag["wall_latch_steps"] = float(self.wall_latch_steps)
+        diag["raw_safety_bits"] = float(raw_bits)
+        return int(eff_bits), diag
 
 
 def pack_latent_port_v1(free_bits_12: int, safety_bits_4: int) -> int:
