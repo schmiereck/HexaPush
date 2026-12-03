@@ -26,7 +26,7 @@ def test_observation_matches_spec():
     assert obs["fovea_rgb"].shape == (3, 48, 48) and obs["fovea_rgb"].dtype == np.uint8
     assert obs["periph_rgb"].shape == (3, 16, 16) and obs["periph_rgb"].dtype == np.uint8
     assert (sim.target_can, sim.target_goal) == (2, 1)
-    assert (obs["head_pan_deg"], obs["head_tilt_deg"]) == (0.0, -10.0)
+    assert (obs["head_pan_deg"], obs["head_tilt_deg"]) == (0.0, 0.0)
     assert 0 <= obs["safety_bits"] <= 15
     sim.close()
 
@@ -50,7 +50,7 @@ def test_action_step_sizes():
         sim.step(9)
     assert sim.pan == 60.0
     sim.step(12)
-    assert (sim.pan, sim.tilt) == (0.0, -10.0)
+    assert (sim.pan, sim.tilt) == (0.0, 0.0)
     sim.close()
 
 

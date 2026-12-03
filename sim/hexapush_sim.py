@@ -29,7 +29,7 @@ from .safety_detector import (
     ACTION_LOOK_DOWN, ACTION_LOOK_HOME, ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, NUM_ACTIONS, compute_safety_bits_v1,
 )
 
-SIM_SPEC_VERSION = "sim_s1_v0"
+SIM_SPEC_VERSION = "sim_s1_v1"
 DT_STEP = 0.20
 TABLE_X, TABLE_Y = 0.75, 0.40          # halbe Innenmasse
 CAN_R, CAN_H = 0.0375, 0.11
@@ -43,31 +43,35 @@ MOTION = {
     5: (0.035, 0.0, 8.0), 6: (0.035, 0.0, -8.0), 7: (0.0, 0.025, 0.0), 8: (0.0, -0.025, 0.0),
 }
 PAN_LIM, TILT_MIN, TILT_MAX = 60.0, -45.0, 30.0
-HOME_PAN, HOME_TILT = 0.0, -10.0
+HOME_PAN, HOME_TILT = 0.0, 0.0            # SPEC v0.1.2: Home waagerecht
+RAIL_H = 0.045                              # SPEC v0.1.2: Bandenhoehe
 
 
 @dataclass(frozen=True)
 class Geometry:
-    """Vorlaeufige Robotermasse (aus den Live-Frames geschaetzt; Kalibrierung offen)."""
-    body_len: float = 0.20               # Rumpf-Kollisionsquader inkl. Beinen (x)
-    body_wid: float = 0.22               # (y)
+    """Robotermasse nach SPEC v0.1.2 (gemessen); cam_fovy / cam_pitch_deg aus den Kalibrierbildern geschaetzt."""
+    body_len: float = 0.17               # Rumpflaenge (x)
+    body_wid: float = 0.22               # Breite mit Beinen (y)
+    body_core_wid: float = 0.11          # Breite ohne Beine
     body_z: tuple[float, float] = (0.012, 0.09)
-    pusher_x: tuple[float, float] = (0.10, 0.17)       # Draht von Rumpffront bis Spitze
-    pusher_half_w: tuple[float, float] = (0.041, 0.053)  # halbe Weite hinten / vorne
+    pusher_x: tuple[float, float] = (0.085, 0.175)      # Draht von Rumpfvorderkante bis Spitze (+9 cm)
+    pusher_half_w: tuple[float, float] = (0.04, 0.05)   # halbe Weite am Koerper / vorne (8 / 10 cm)
     pusher_z: float = 0.032
-    cam_pos: tuple[float, float, float] = (0.075, 0.0, 0.14)
-    cam_fovy: float = 41.0               # Grad (RPi-Kamera v1: ~41 vertikal, ~54 horizontal)
+    cam_pos: tuple[float, float, float] = (0.035, 0.0, 0.13)
+    cam_fovy: float = 37.0               # Grad, vertikal; Fit an die Kalibrierbilder 2026-12-03 (Dose 20/40/60 cm)
+    cam_pitch_deg: float = -4.0          # Montage-Neigung bei tilt = 0 (negativ = nach unten); Fit wie oben
 
 
 @dataclass(frozen=True)
 class Randomization:
     light_diffuse: tuple[float, float] = (0.35, 0.75)
-    light_temp: tuple[float, float] = (-0.15, 0.15)    # >0 warm, <0 kalt
+    light_temp: tuple[float, float] = (-0.08, 0.08)    # >0 warm, <0 kalt (Kamera mit Weissabgleich)
     ambient: tuple[float, float] = (0.30, 0.55)
     shadows_p: float = 0.7
     color_jitter: float = 0.06
-    table_rgb: tuple[float, float, float] = (0.78, 0.66, 0.48)
-    wall_rgb: tuple[float, float, float] = (0.90, 0.90, 0.88)
+    table_rgb: tuple[float, float, float] = (0.86, 0.76, 0.60)   # helles Holz (Kalibrierbilder)
+    wall_rgb: tuple[float, float, float] = (0.93, 0.90, 0.84)   # weisses Holz
+    can_inside_rgb: tuple[float, float, float] = (0.72, 0.60, 0.30)  # offene Dose: Goldlack innen
     friction: tuple[float, float] = (0.25, 0.7)
     can_mass: tuple[float, float] = (0.04, 0.20)
     slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
@@ -75,6 +79,9 @@ class Randomization:
     distractors: tuple[int, int] = (0, 5)
     pixel_noise: float = 3.0                           # Std. in Grauwerten
     stale_p: float = 0.0                               # Wahrscheinlichkeit eines schwarzen Frames
+    cam_fovy_jit: float = 2.0                          # +- Grad je Episode
+    cam_pitch_jit: float = 2.0                         # +- Grad je Episode
+    cam_height_jit: float = 0.008                      # +- m je Episode
 
 
 @dataclass(frozen=True)
@@ -173,7 +180,7 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
         dis.append((kind, s, hgt, x, y, rng.uniform(0, math.pi), base))
 
     shadows = "true" if rng.random() < R.shadows_p else "false"
-    hw = 0.035  # halbe Bandenhoehe (0.07 m)
+    hw = RAIL_H / 2
     lines = [f"""<mujoco model="hexapush_s1">
  <option timestep="0.002" integrator="implicitfast"/>
  <visual><global offwidth="{cfg.width}" offheight="{cfg.height}"/><quality shadowsize="2048"/>
@@ -202,7 +209,9 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
     for i, (x, y, m) in enumerate(cans):
         lines.append(f'  <body name="can_{i}" pos="{x:.4f} {y:.4f} {CAN_H / 2}"><freejoint/>'
                      f'<geom type="cylinder" size="{CAN_R} {CAN_H / 2}" mass="{m:.3f}" rgba="{_rgb(CAN_RGB[i], rng, jit)} 1"'
-                     f' friction="{fr:.3f} 0.005 0.0001"/></body>')
+                     f' friction="{fr:.3f} 0.005 0.0001"/>'
+                     f'<geom type="cylinder" size="{CAN_R - 0.003} 0.0005" pos="0 0 {CAN_H / 2}" rgba="{_rgb(R.can_inside_rgb, rng, jit)} 1"'
+                     f' contype="0" conaffinity="0" mass="0"/></body>')
     for k, (kind, s, hgt, x, y, yaw, base) in enumerate(dis):
         size = f"{s:.3f} {hgt / 2:.3f}" if kind == "cylinder" else f"{s:.3f} {s * rng.uniform(0.5, 1.0):.3f} {hgt / 2:.3f}"
         lines.append(f'  <body name="dis_{k}" pos="{x:.4f} {y:.4f} {hgt / 2:.3f}" euler="0 0 {yaw:.3f}"><freejoint/>'
@@ -214,21 +223,21 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
     legs = []
     for sx in (-1, 0, 1):
         for sy in (-1, 1):
-            x = sx * 0.065
+            x = sx * 0.06
             legs.append(f'<geom type="capsule" fromto="{x} {sy * 0.05} 0.06 {x + sx * 0.02} {sy * (bw - 0.005)} 0.005"'
                         f' size="0.008" rgba="0.12 0.12 0.14 1" contype="0" conaffinity="0"/>')
     lines.append(f"""  <body name="base" pos="0 0 0">
    <joint name="rx" type="slide" axis="1 0 0" armature="0.05"/>
    <joint name="ry" type="slide" axis="0 1 0" armature="0.05"/>
    <joint name="ryaw" type="hinge" axis="0 0 1" armature="0.005"/>
-   <geom name="body" type="box" size="{bl} {bw - 0.04} {(z1 - z0) / 2}" pos="0 0 {(z0 + z1) / 2}" mass="1.2" rgba="0.10 0.11 0.14 1"/>
+   <geom name="body" type="box" size="{bl} {g.body_core_wid / 2} {(z1 - z0) / 2}" pos="0 0 {(z0 + z1) / 2}" mass="1.2" rgba="0.10 0.11 0.14 1"/>
    <geom name="body_legs" type="box" size="{bl - 0.02} {bw} 0.02" pos="0 0 {z0 + 0.02}" mass="0.1" rgba="0 0 0 0"/>
    <geom name="board" type="box" size="0.05 0.04 0.004" pos="0 0 {z1 + 0.004}" rgba="0.1 0.3 0.6 1" contype="0" conaffinity="0"/>
    <geom name="head" type="box" size="0.02 0.035 0.02" pos="{g.cam_pos[0] - 0.02} 0 {g.cam_pos[2]}" rgba="0.15 0.15 0.17 1" contype="0" conaffinity="0"/>
    {" ".join(legs)}
    <geom name="wire_l" type="capsule" fromto="{px0} {hw0} {g.pusher_z} {px1} {hw1} {g.pusher_z}" size="0.0025" mass="0.01" rgba="0.75 0.75 0.78 1"/>
    <geom name="wire_r" type="capsule" fromto="{px0} {-hw0} {g.pusher_z} {px1} {-hw1} {g.pusher_z}" size="0.0025" mass="0.01" rgba="0.75 0.75 0.78 1"/>
-   <camera name="eye" pos="{g.cam_pos[0]} {g.cam_pos[1]} {g.cam_pos[2]}" fovy="{g.cam_fovy}"/>
+   <camera name="eye" pos="{g.cam_pos[0]} {g.cam_pos[1]} {g.cam_pos[2] + rng.uniform(-R.cam_height_jit, R.cam_height_jit):.4f}" fovy="{g.cam_fovy + rng.uniform(-R.cam_fovy_jit, R.cam_fovy_jit):.2f}"/>
   </body>
  </worldbody>
  <contact><exclude body1="world" body2="base"/></contact>
@@ -289,6 +298,8 @@ class HexaPushSim:
         self.task_id = int(self.rng.integers(0, 8)) if task_id is None else int(task_id)
         self.target_can, self.target_goal = self.task_id // 2, self.task_id % 2
         self.slip = self.rng.uniform(*self.cfg.rand.slip)
+        j = self.cfg.rand.cam_pitch_jit
+        self.pitch = self.cfg.geometry.cam_pitch_deg + self.rng.uniform(-j, j)
         self.pan, self.tilt = HOME_PAN, HOME_TILT
         self.t = 0
         self.n_distractors = start["n_distractors"]
@@ -343,7 +354,7 @@ class HexaPushSim:
 
     # ---------------------------------------------------------------- Bild
     def render_rgb(self) -> np.ndarray:
-        self.model.cam_quat[self.cam] = head_quat(self.pan, self.tilt)
+        self.model.cam_quat[self.cam] = head_quat(self.pan, self.tilt + self.pitch)
         mujoco.mj_forward(self.model, self.data)
         self.renderer.update_scene(self.data, camera=self.cam)
         img = self.renderer.render()
