@@ -49,8 +49,13 @@ def test_action_step_sizes():
     for _ in range(8):
         sim.step(9)
     assert sim.pan == 60.0
+    sim.step(11)
+    sim.step(11)
+    assert abs(sim.tilt + 9.93) < 0.01                   # LOOK_DOWN klemmt sofort bei -9.93 Grad (echter RaspClaws)
     sim.step(12)
     assert (sim.pan, sim.tilt) == (0.0, 0.0)
+    sim.step(9)
+    assert sim.pan == 15.0                               # ein LOOK_LEFT = 15 Grad
     sim.close()
 
 

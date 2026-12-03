@@ -29,7 +29,7 @@ from .safety_detector import (
     ACTION_LOOK_DOWN, ACTION_LOOK_HOME, ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_STOP, NUM_ACTIONS, SafetyTrackerV2,
 )
 
-SIM_SPEC_VERSION = "sim_s1_v3"
+SIM_SPEC_VERSION = "sim_s1_v4"
 DT_STEP = 0.20
 TABLE_X, TABLE_Y = 0.75, 0.40          # halbe Innenmasse
 CAN_R, CAN_H = 0.0375, 0.11
@@ -44,6 +44,9 @@ MOTION = {
 }
 PAN_LIM, TILT_MIN, TILT_MAX = 60.0, -45.0, 30.0
 HOME_PAN, HOME_TILT = 0.0, 0.0            # SPEC v0.1.2: Home waagerecht
+# sim_s1_v4: echter RaspClaws (ProveNet 2a5ec31, Move.py): ein LOOK_LEFT/RIGHT = 2 x 15 PWM = 15 Grad; LOOK_DOWN klemmt
+# schon beim ersten Mal bei Up_Down_Min = 180 PWM (-20 PWM * 134/270 = -9.93 Grad), weiteres LOOK_DOWN bleibt dort.
+PAN_STEP, TILT_DOWN = 15.0, -20.0 * 134.0 / 270.0
 RAIL_H = 0.045                              # SPEC v0.1.2: Bandenhoehe
 
 
@@ -395,11 +398,11 @@ class HexaPushSim:
             self._move(*MOTION[a])
         else:
             if a == ACTION_LOOK_LEFT:
-                self.pan = min(PAN_LIM, self.pan + 10.0)
+                self.pan = min(PAN_LIM, self.pan + PAN_STEP)
             elif a == ACTION_LOOK_RIGHT:
-                self.pan = max(-PAN_LIM, self.pan - 10.0)
+                self.pan = max(-PAN_LIM, self.pan - PAN_STEP)
             elif a == ACTION_LOOK_DOWN:
-                self.tilt = max(TILT_MIN, self.tilt - 10.0)
+                self.tilt = TILT_DOWN
             elif a == ACTION_LOOK_HOME:
                 self.pan, self.tilt = HOME_PAN, HOME_TILT
             self._move(0.0, 0.0, 0.0)
