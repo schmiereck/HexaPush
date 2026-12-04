@@ -99,17 +99,24 @@ _F, _B = ACTION_FORWARD, ACTION_BACKWARD
 CLOSE_PLAN = (_F, _F, _F, _F, _F, _F, ACTION_ARC_LEFT, ACTION_ARC_RIGHT)  # v2: FORWARD x6, Bogen links/rechts
 FAR_PLAN = (_F, _F, _F, _F, ACTION_TURN_LEFT, ACTION_TURN_LEFT, ACTION_TURN_RIGHT, ACTION_TURN_RIGHT)
 LOST_RECOVERY = False
+CLOSE_PUSH = 4
 FSM_VERSION = "v2"
 
 
-def configure_lost_recovery(on: bool = True) -> None:
-    """v3: Dose nach Annaeherung verloren -> FORWARD x4 (~13 cm), BACKWARD x4, dann Kopfsuche neu (Zustand 0)."""
-    global CLOSE_PLAN, FAR_PLAN, LOST_RECOVERY, FSM_VERSION
+def configure_lost_recovery(on: bool = True, close_push: int = 4) -> None:
+    """v3: Dose nach Annaeherung verloren -> FORWARD x4 (~13 cm), BACKWARD x4, dann Kopfsuche neu (Zustand 0).
+
+    close_push != 4 (v4): nah verloren -> FORWARD x close_push, BACKWARD x (8 - close_push); fern bleibt 4/4.
+    """
+    global CLOSE_PLAN, FAR_PLAN, LOST_RECOVERY, FSM_VERSION, CLOSE_PUSH
+    if not 0 <= close_push <= 8:
+        raise ValueError("close_push muss in 0..8 liegen")
     LOST_RECOVERY = bool(on)
+    CLOSE_PUSH = close_push if on else 4
     if on:
-        CLOSE_PLAN = (_F, _F, _F, _F, _B, _B, _B, _B)
+        CLOSE_PLAN = (_F,) * CLOSE_PUSH + (_B,) * (8 - CLOSE_PUSH)
         FAR_PLAN = (_F, _F, _F, _F, _B, _B, _B, _B)
-        FSM_VERSION = "v3"
+        FSM_VERSION = "v3" if CLOSE_PUSH == 4 else "v4"
     else:
         CLOSE_PLAN = (_F, _F, _F, _F, _F, _F, ACTION_ARC_LEFT, ACTION_ARC_RIGHT)
         FAR_PLAN = (_F, _F, _F, _F, ACTION_TURN_LEFT, ACTION_TURN_LEFT, ACTION_TURN_RIGHT, ACTION_TURN_RIGHT)
@@ -555,9 +562,17 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
     if LOST_RECOVERY:
         ahead_mem = all_(s6[5], s6[4] ^ 1)  # 32..47
         late = s6[2]  # Alter 4..7
+        def any_(*xs: int) -> int:
+            return all_(*(x ^ 1 for x in xs)) ^ 1
+
+        far_mem = all_(ahead_mem, s6[3])  # 40..47
+        close_push = any_(0, *(state_is(ST_MEM_CLOSE + a) for a in range(CLOSE_PUSH)))
+        close_back = any_(0, *(state_is(ST_MEM_CLOSE + a) for a in range(CLOSE_PUSH, 8)))
+        push = any_(close_push, all_(far_mem, s6[2] ^ 1))
+        back = any_(close_back, all_(far_mem, late))
         props["lost_target_backs_up_then_rescans"] = all_(
-            implies(all_(ahead_mem, late, c_vis ^ 1, live, no_capt, pan_nz ^ 1), is_act(ACTION_BACKWARD)),
-            implies(all_(ahead_mem, s6[2] ^ 1, c_vis ^ 1, live, no_capt, pan_nz ^ 1, wall_free ^ 1), is_act(ACTION_FORWARD)),
+            implies(all_(back, c_vis ^ 1, live, no_capt, pan_nz ^ 1), is_act(ACTION_BACKWARD)),
+            implies(all_(push, c_vis ^ 1, live, no_capt, pan_nz ^ 1, wall_free ^ 1), is_act(ACTION_FORWARD)),
             implies(all_(ahead_mem, s6[0], s6[1], s6[2], c_vis ^ 1, live, no_capt), mgr.bv_eq_const(nxt, 0)),
         )
     theorems = {}
@@ -610,6 +625,7 @@ def build_and_export_fsm_v2(
         "name": name,
         "fsm_version": FSM_VERSION,
         "lost_recovery": LOST_RECOVERY,
+        "close_push": CLOSE_PUSH,
         "memory_plan": {"close": list(CLOSE_PLAN), "far": list(FAR_PLAN)},
         "scan_steps_per_side": len(SCAN_LEFT),
         "search_plan": {
@@ -639,11 +655,12 @@ def main() -> None:
     ap.add_argument("--name", default="hexapush_fsm_v2")
     ap.add_argument("--scan-steps", type=int, default=4, help="Kopf-Scan je Seite: 4 = +-60 Grad, 2 = +-30 Grad")
     ap.add_argument("--lost-recovery", action="store_true", help="v3: verlorene Dose -> 4x vor, 4x zurueck, neu suchen")
+    ap.add_argument("--close-push", type=int, default=4, help="mit --lost-recovery: FORWARD-Schritte nach Nah-Verlust (Rest BACKWARD)")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
     configure_scan(args.scan_steps)
-    configure_lost_recovery(args.lost_recovery)
+    configure_lost_recovery(args.lost_recovery, args.close_push)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_fsm_v2(
         args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc, check_scalar=not args.no_scalar_check

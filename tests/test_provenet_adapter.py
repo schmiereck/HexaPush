@@ -326,3 +326,34 @@ def test_hexapush_fsm_v3_lost_recovery_backs_up_and_rescans_16_of_16() -> None:
     finally:
         v2.configure_lost_recovery(False)
         v2.configure_scan(4)
+
+
+def test_hexapush_fsm_v4_close_loss_backs_up_longer_16_of_16() -> None:
+    """FSM v4 (= v3 mit close_push=2): nah verloren -> 2x FORWARD, 6x BACKWARD; fern bleibt 4/4; 16/16 Beweise."""
+    import provenet.hexapush_fsm_v2 as v2
+
+    v2.configure_scan(2)
+    v2.configure_lost_recovery(True, close_push=2)
+    try:
+        assert v2.FSM_VERSION == "v4"
+        nxt, act = v2.build_fsm_v2_tables()
+        rng = np.random.default_rng(17)
+        for s, pw in zip(rng.integers(0, 64, 20000), rng.integers(0, 65536, 20000)):
+            assert v2.eval_fsm_v2_scalar(int(s), int(pw)) == (int(nxt[s, pw]), int(act[s, pw]))
+
+        def lost_after(code: int) -> list[int]:
+            state, seq = int(nxt[0, code]), []
+            for _ in range(9):
+                seq.append(int(act[state, 0]))
+                state = int(nxt[state, 0])
+            return seq
+
+        assert lost_after(1 | (3 << 1) | (1 << 4)) == [ACTION_FORWARD] * 2 + [2] * 6 + [ACTION_LOOK_LEFT]  # nah
+        assert lost_after(1 | (3 << 1) | (2 << 4)) == [ACTION_FORWARD] * 4 + [2] * 4 + [ACTION_LOOK_LEFT]  # fern
+        genome, ticks, comp = v2.compile_fsm_v2()
+        assert comp["sample_mismatches"] == 0
+        formal = v2.verify_fsm_v2_formal(genome, ticks)
+        assert formal["all_proved"] is True and len(formal["theorems"]) == 16
+    finally:
+        v2.configure_lost_recovery(False)
+        v2.configure_scan(4)
