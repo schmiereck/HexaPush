@@ -163,3 +163,51 @@ def test_hexapush_mock_policy_end_to_end(tmp_path: Path) -> None:
         sb = int(ep["safety_bits"][idx])
         assert 0 <= act < NUM_ACTIONS
         assert apply_safety_shield_v1(act, sb) == act
+
+
+def test_hexapush_fsm_compile_formal_8_of_8_and_npz(tmp_path: Path) -> None:
+    """64-Zustands-FSM: Ring1D(4)-Kompilation, 8/8 Beweise, `.npz`-Format, Reset nach 8 blinden Schritten."""
+    import shutil
+
+    from provenet.hexapush_fsm import (
+        FSM_NUM_STATES,
+        build_and_export_hexapush_fsm,
+        eval_fsm_spec_scalar,
+    )
+
+    has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
+    res = build_and_export_hexapush_fsm(out_dir=tmp_path, name="fsm_test", export_c99=has_gcc)
+
+    assert res["compile"]["sample_mismatches"] == 0
+    formal = res["formal_verification"]
+    assert formal["all_proved"] is True
+    assert len(formal["theorems"]) == 8
+    for thm in formal["theorems"].values():
+        assert thm["status"] == "PROVED"
+    if has_gcc:
+        assert res["c99"]["mismatches"] == 0
+        assert res["c99"]["vectors_checked"] == FSM_NUM_STATES * 65536
+
+    d = np.load(res["paths"]["npz"])
+    nxt, act = d["next_state"], d["action"]
+    assert nxt.shape == (FSM_NUM_STATES, 65536) and nxt.dtype == np.uint8
+    assert act.shape == (FSM_NUM_STATES, 65536) and act.dtype == np.uint8
+    assert int(d["initial_state"]) == 0
+    assert int(nxt.max()) < FSM_NUM_STATES
+    assert int(act.max()) < NUM_ACTIONS
+
+    # Tabelle == Referenz-Spec (Stichprobe) und Schild auf jeder Zeile
+    rng = np.random.default_rng(7)
+    for s, pw in zip(rng.integers(0, FSM_NUM_STATES, 4000), rng.integers(0, 65536, 4000)):
+        s, pw = int(s), int(pw)
+        assert eval_fsm_spec_scalar(s, pw) == (int(nxt[s, pw]), int(act[s, pw]))
+        assert apply_safety_shield_v1(int(act[s, pw]), pw >> 12) == int(act[s, pw])
+
+    # Sichtung (Ziel voraus-links, Distanz <0.15 m) setzt Gedaechtnis, danach 8 blinde Schritte -> Zustand 0
+    sight = 1 | (4 << 1)
+    state = int(nxt[0, sight])
+    assert state >= 32
+    blind = 0
+    for _ in range(8):
+        state = int(nxt[state, blind])
+    assert state == 0

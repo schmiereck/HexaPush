@@ -21,4 +21,7 @@ C:\Users\thomas\Projekte\ProveNet\.venv\Scripts\python.exe -m provenet.hexapush_
 
 # Aus NetResearch-(code_12bit, action)-Tupel-CSV synthetisieren
 C:\Users\thomas\Projekte\ProveNet\.venv\Scripts\python.exe -m provenet.hexapush_synth --tuples-csv data/tuples.csv --max-nodes 16 --name s2_policy_t16
+
+# 64-Zustands Kurzzeitgedaechtnis-FSM auf `code_v0` kompilieren, 8/8 beweisen + `.npz`/C99 exportieren
+C:\Users\thomas\Projekte\ProveNet\.venv\Scripts\python.exe -m provenet.hexapush_fsm --out-dir exports --name hexapush_fsm_v0
 ```
