@@ -15,14 +15,19 @@ from .hexapush_sim import CAN_R, TABLE_X, TABLE_Y, HexaPushSim
 
 
 class Babble:
-    def __init__(self, rng: np.random.Generator, hold=(1, 6), p_look=0.15):
-        self.rng, self.hold, self.p_look = rng, hold, p_look
+    def __init__(self, rng: np.random.Generator, hold=(1, 6), p_look=0.15, looks=(9, 10, 11, 12)):
+        """looks: the head actions drawn uniformly on a look decision; babble_head (NetResearch 2026-12-04) uses
+        p_look 0.35 and looks (9, 10, 9, 10, 11, 12), so the head stays panned more often (LOOK_HOME 1/6)."""
+        self.rng, self.hold, self.p_look, self.looks = rng, hold, p_look, tuple(looks)
         self.a, self.left = 0, 0
 
     def __call__(self, sim: HexaPushSim, obs: dict) -> int:
         if self.left <= 0:
             if self.rng.random() < self.p_look:
-                self.a = int(self.rng.integers(9, 13))
+                if self.looks == (9, 10, 11, 12):                  # unchanged draw: earlier babble runs reproduce
+                    self.a = int(self.rng.integers(9, 13))
+                else:
+                    self.a = int(self.rng.choice(self.looks))
                 self.left = 1
             else:
                 self.a = int(self.rng.choice([1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0]))

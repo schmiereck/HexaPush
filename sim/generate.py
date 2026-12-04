@@ -76,7 +76,12 @@ def _worker(args):
     rng = np.random.default_rng(seed + 10_000)
     rows = []
     for e in range(n):
-        pol = Babble(rng) if policy == "babble" else GtExpert()
+        if policy == "babble":
+            pol = Babble(rng)
+        elif policy == "babble_head":
+            pol = Babble(rng, p_look=0.35, looks=(9, 10, 9, 10, 11, 12))
+        else:
+            pol = GtExpert()
         ep, reason = run_episode(sim, pol, shield=shield)
         eid = f"s1_{policy}_seed{seed}_ep{e:04d}_task{sim.task_id}"
         np.savez_compressed(Path(out_dir) / f"{eid}.npz", **ep)
@@ -87,7 +92,7 @@ def _worker(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--policy", choices=["babble", "gt_expert"], default="babble")
+    ap.add_argument("--policy", choices=["babble", "babble_head", "gt_expert"], default="babble")
     ap.add_argument("--episodes", type=int, default=8)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=300)
