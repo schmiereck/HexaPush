@@ -211,3 +211,43 @@ def test_hexapush_fsm_compile_formal_8_of_8_and_npz(tmp_path: Path) -> None:
     for _ in range(8):
         state = int(nxt[state, blind])
     assert state == 0
+
+
+def test_hexapush_fsm_v1_head_scan_rules_compile_formal_11_of_11() -> None:
+    """FSM v1 (Kopfsuche): Wuerfelzerlegung, Regeltabelle == Referenz (Stichprobe), 11/11 Beweise, Suchablauf."""
+    import provenet.hexapush_fsm_v1 as v1
+
+    # Wuerfelzerlegung ist exakt und disjunkt
+    rng = np.random.default_rng(11)
+    for _ in range(50):
+        vals = set(int(v) for v in rng.choice(64, size=int(rng.integers(1, 64)), replace=False))
+        covered: list[int] = []
+        for m, p in v1._cubes(vals, 6):
+            covered += [x for x in range(64) if (x & m) == p]
+        assert sorted(covered) == sorted(vals)
+
+    v1.configure_scan(4)
+    nxt, act = v1.build_fsm_v1_tables()
+    for s, pw in zip(rng.integers(0, 64, 20000), rng.integers(0, 65536, 20000)):
+        assert v1.eval_fsm_v1_scalar(int(s), int(pw)) == (int(nxt[s, pw]), int(act[s, pw]))
+
+    # Suchablauf ohne Sichtung (Kopf-Pan wie in sim_s1_v4: 15 Grad je Aktion, LOOK_HOME -> 0)
+    pan, state, seq = 0, 0, []
+    for _ in range(32):
+        pan_b = 0 if pan == 0 else (3 if abs(pan) >= 60 else (1 if pan > 0 else 2))
+        a = int(act[state, pan_b << 10])
+        seq.append(a)
+        state = int(nxt[state, pan_b << 10])
+        pan = {ACTION_LOOK_LEFT: min(60, pan + 15), ACTION_LOOK_RIGHT: max(-60, pan - 15), ACTION_LOOK_HOME: 0}.get(a, pan)
+    assert seq[:10] == [ACTION_LOOK_LEFT] * 4 + [ACTION_LOOK_HOME] + [ACTION_LOOK_RIGHT] * 4 + [ACTION_LOOK_HOME]
+    assert seq[10:28] == [3] * 18 and seq[28:32] == [ACTION_FORWARD] * 4 and state == 0
+
+    # Sichtung bei Kopf links am Anschlag waehrend des Links-Scans -> Gedaechtnis links + LOOK_HOME, danach drehen
+    port = 1 | (3 << 10)
+    assert int(nxt[4, port]) == v1.ST_MEM_LEFT and int(act[4, port]) == ACTION_LOOK_HOME
+    assert int(act[v1.ST_MEM_LEFT + 1, 0]) == 3  # TURN_LEFT
+
+    genome, ticks, comp = v1.compile_fsm_v1()
+    assert comp["sample_mismatches"] == 0
+    formal = v1.verify_fsm_v1_formal(genome, ticks)
+    assert formal["all_proved"] is True and len(formal["theorems"]) == 11
