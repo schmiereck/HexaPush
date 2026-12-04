@@ -130,6 +130,36 @@ CAPT_BASE = 28
 CAPT_LAST = 31
 CLOSE_MEM = range(ST_MEM_CLOSE, ST_MEM_CLOSE + 8)
 CAPT_ELIGIBLE = (*CAPTURE, *CLOSE_MEM)
+
+# v5: nahe Sichtung merkt die Seite (Sektor 4 -> links, 3 -> rechts); bei Verlust SIDE_BACK x BACKWARD,
+# dann auf der Stelle zur Seite drehen. Kopf-Sichtungen steigen hinter der Rueckwaertsphase ein (Alter PAN_ENTRY).
+NEAR_SIDE = False
+NEAR_SIDE_DISTS: tuple[int, ...] = ()
+SIDE_BACK = 0
+PAN_ENTRY = 0
+ST_PAN_LEFT = ST_MEM_LEFT
+ST_PAN_RIGHT = ST_MEM_RIGHT
+SIDE_BACK_MEM: tuple[int, ...] = ()  # Seiten-Gedaechtnis in der Rueckwaertsphase (fangberechtigt)
+CAPT_MEM = tuple(CLOSE_MEM)
+
+
+def configure_near_side(on: bool = True, dists: tuple[int, ...] = (1,), back: int = 2) -> None:
+    """v5 an/aus (setzt FSM_VERSION auf v5, wenn an; vorher configure_lost_recovery aufrufen)."""
+    global NEAR_SIDE, NEAR_SIDE_DISTS, SIDE_BACK, PAN_ENTRY, ST_PAN_LEFT, ST_PAN_RIGHT
+    global SIDE_BACK_MEM, CAPT_MEM, CAPT_ELIGIBLE, FSM_VERSION
+    if on and not 1 <= back <= 6:
+        raise ValueError("back muss in 1..6 liegen")
+    NEAR_SIDE = bool(on)
+    NEAR_SIDE_DISTS = tuple(sorted(set(dists))) if on else ()
+    SIDE_BACK = back if on else 0
+    PAN_ENTRY = SIDE_BACK
+    ST_PAN_LEFT = ST_MEM_LEFT + PAN_ENTRY
+    ST_PAN_RIGHT = ST_MEM_RIGHT + PAN_ENTRY
+    SIDE_BACK_MEM = tuple(b + a for b in (ST_MEM_LEFT, ST_MEM_RIGHT) for a in range(SIDE_BACK))
+    CAPT_MEM = (*CLOSE_MEM, *SIDE_BACK_MEM)
+    CAPT_ELIGIBLE = (*CAPTURE, *CAPT_MEM)
+    if on:
+        FSM_VERSION = "v5"
 SCAN_LEFT = range(0, 4)
 SCAN_LEFT_HOME = 4
 SCAN_RIGHT = range(5, 9)
@@ -180,7 +210,7 @@ def eval_fsm_v2_scalar(state: int, port_word: int) -> tuple[int, int]:
     if stale:
         return st, ACTION_STOP
 
-    capt_ok = cip and (st in CAPTURE or st in CLOSE_MEM or (c_vis and pan_b == 0 and dist <= 1))
+    capt_ok = cip and (st in CAPTURE or st in CAPT_MEM or (c_vis and pan_b == 0 and dist <= 1))
     if capt_ok:  # Fang: 4 Zyklen nachschieben, dann in 31 stehen bleiben
         if st == CAPT_LAST:
             return out(CAPT_LAST, ACTION_LOOK_HOME if pan_b else ACTION_STOP)
@@ -200,10 +230,12 @@ def eval_fsm_v2_scalar(state: int, port_word: int) -> tuple[int, int]:
             side = kind
         else:
             side = MEM_LEFT if sect >= 4 else MEM_RIGHT
-        return out(32 | (side << 3), ACTION_LOOK_HOME)
+        return out(32 | (side << 3) | PAN_ENTRY, ACTION_LOOK_HOME)
 
     if c_vis:  # Kopf in der Mitte: Sektor aufs FOV geklemmt
         nxt = ST_MEM_CLOSE if dist <= 1 else ST_MEM_FAR
+        if dist in NEAR_SIDE_DISTS and sect in (3, 4):
+            nxt = ST_MEM_LEFT if sect == 4 else ST_MEM_RIGHT
         if wall_free:
             act = ACTION_BACKWARD
         elif dist == 0 and sect not in (3, 4):
@@ -229,6 +261,8 @@ def eval_fsm_v2_scalar(state: int, port_word: int) -> tuple[int, int]:
             act = CLOSE_PLAN[age]
         elif kind == MEM_AHEAD_FAR:
             act = FAR_PLAN[age]
+        elif age < SIDE_BACK:
+            act = ACTION_BACKWARD
         elif kind == MEM_LEFT:
             act = ACTION_TURN_LEFT
         else:
@@ -269,16 +303,24 @@ def next_state_rules() -> list[Rule]:
         _rule(HOLD, "body phase with turned head: hold", states=BODY_PHASE, c_vis=0, pan_b=PAN_NZ),
         _rule(ST_MEM_CLOSE, "sight centre close/very close", c_vis=1, pan_b=0, dist=(0, 1)),
         _rule(ST_MEM_FAR, "sight centre far", c_vis=1, pan_b=0, dist=(2, 3)),
-        _rule(ST_MEM_LEFT, "sight panned left", c_vis=1, pan_b=1),
-        _rule(ST_MEM_RIGHT, "sight panned right", c_vis=1, pan_b=2),
-        _rule(ST_MEM_LEFT, "sight at pan limit, fallback sect>=4", c_vis=1, pan_b=3, sect=(4, 5, 6, 7)),
-        _rule(ST_MEM_RIGHT, "sight at pan limit, fallback sect<=3", c_vis=1, pan_b=3, sect=(0, 1, 2, 3)),
-        _rule(ST_MEM_LEFT, "sight at pan limit during left scan", states=range(0, SCAN_LEFT_HOME + 1), c_vis=1, pan_b=3),
-        _rule(ST_MEM_RIGHT, "sight at pan limit during right scan",
+        *(
+            [
+                _rule(ST_MEM_LEFT, "near sight left (sect 4): side memory", c_vis=1, pan_b=0, sect=(4,), dist=NEAR_SIDE_DISTS),
+                _rule(ST_MEM_RIGHT, "near sight right (sect 3): side memory", c_vis=1, pan_b=0, sect=(3,), dist=NEAR_SIDE_DISTS),
+            ]
+            if NEAR_SIDE
+            else []
+        ),
+        _rule(ST_PAN_LEFT, "sight panned left", c_vis=1, pan_b=1),
+        _rule(ST_PAN_RIGHT, "sight panned right", c_vis=1, pan_b=2),
+        _rule(ST_PAN_LEFT, "sight at pan limit, fallback sect>=4", c_vis=1, pan_b=3, sect=(4, 5, 6, 7)),
+        _rule(ST_PAN_RIGHT, "sight at pan limit, fallback sect<=3", c_vis=1, pan_b=3, sect=(0, 1, 2, 3)),
+        _rule(ST_PAN_LEFT, "sight at pan limit during left scan", states=range(0, SCAN_LEFT_HOME + 1), c_vis=1, pan_b=3),
+        _rule(ST_PAN_RIGHT, "sight at pan limit during right scan",
               states=range(SCAN_LEFT_HOME + 1, SCAN_RIGHT_HOME + 1), c_vis=1, pan_b=3),
-        _rule(ST_MEM_LEFT, "sight at pan limit, memory left", states=_kind_states(MEM_LEFT), c_vis=1, pan_b=3),
-        _rule(ST_MEM_RIGHT, "sight at pan limit, memory right", states=_kind_states(MEM_RIGHT), c_vis=1, pan_b=3),
-        _rule(CAPT_BASE, "can in pusher after close memory: capture", states=CLOSE_MEM, cip=1),
+        _rule(ST_PAN_LEFT, "sight at pan limit, memory left", states=_kind_states(MEM_LEFT), c_vis=1, pan_b=3),
+        _rule(ST_PAN_RIGHT, "sight at pan limit, memory right", states=_kind_states(MEM_RIGHT), c_vis=1, pan_b=3),
+        _rule(CAPT_BASE, "can in pusher after close memory: capture", states=CAPT_MEM, cip=1),
         _rule(CAPT_BASE, "can in pusher with close centred sighting: capture", cip=1, c_vis=1, pan_b=0, dist=(0, 1)),
         _rule(29, "capture push 1", states=[28], cip=1),
         _rule(30, "capture push 2", states=[29], cip=1),
@@ -313,6 +355,7 @@ def action_rules() -> list[Rule]:
         *_plan_rules(MEM_AHEAD_CLOSE, CLOSE_PLAN, "close"),
         *_plan_rules(MEM_AHEAD_FAR, FAR_PLAN, "far"),
         _rule(ACTION_TURN_RIGHT, "memory right", states=_kind_states(MEM_RIGHT), c_vis=0),
+        *([_rule(ACTION_BACKWARD, "side memory: back up first", states=SIDE_BACK_MEM, c_vis=0)] if NEAR_SIDE else []),
         _rule(ACTION_LOOK_HOME, "memory, head turned", states=MEM, c_vis=0, pan_b=PAN_NZ),
         _rule(ACTION_BACKWARD, "memory at wall", states=MEM, c_vis=0, wall=1, cip=0),
         _rule(ACTION_TURN_RIGHT, "memory right at wall", states=_kind_states(MEM_RIGHT), c_vis=0, wall=1, cip=0),
@@ -515,6 +558,8 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
     timeout = all_(c_vis ^ 1, live, s6[5], s6[0], s6[1], s6[2])
     in_capt = all_(s6[5] ^ 1, s6[4], s6[3], s6[2])
     in_close = all_(s6[5], s6[4] ^ 1, s6[3] ^ 1)
+    for v in SIDE_BACK_MEM:
+        in_close = mgr.or_(in_close, state_is(v))
     near_centred = all_(c_vis, pan_nz ^ 1, port[5] ^ 1)
     capt_ok = all_(cip, live, mgr.or_(mgr.or_(in_capt, in_close), near_centred))
     no_capt = capt_ok ^ 1
@@ -541,8 +586,12 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
             implies(all_(in_capt, c_vis ^ 1, live, no_cip, wall ^ 1, pan_nz ^ 1), is_act(ACTION_FORWARD)),
             implies(all_(state_is(CAPTURE.stop - 1), c_vis ^ 1, live, no_cip), mgr.bv_eq_const(nxt, ST_MEM_CLOSE)),
         ),
-        "sight_refreshes_memory": implies(
-            all_(c_vis, live, no_capt), all_(nxt[5], nxt[0] ^ 1, nxt[1] ^ 1, nxt[2] ^ 1)
+        "sight_refreshes_memory": all_(
+            implies(all_(c_vis, live, no_capt, pan_nz ^ 1), all_(nxt[5], nxt[0] ^ 1, nxt[1] ^ 1, nxt[2] ^ 1)),
+            implies(
+                all_(c_vis, live, no_capt, pan_nz),
+                all_(nxt[5], *(nxt[i] if (PAN_ENTRY >> i) & 1 else nxt[i] ^ 1 for i in range(3))),
+            ),
         ),
         "memory_resets_after_N": implies(all_(timeout, no_capt), mgr.bv_eq_const(nxt, 0)),
         "centred_sighting_never_turns_in_place": implies(
@@ -554,8 +603,8 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
         "search_walks_only_with_head_centred": implies(all_(c_vis ^ 1, s6[5] ^ 1, loco), pan_nz ^ 1),
         "panned_sighting_recentres_and_remembers_side": all_(
             implies(all_(c_vis, live, no_capt, pan_nz), is_act(ACTION_LOOK_HOME)),
-            implies(all_(c_vis, live, no_capt, pan_left), mgr.bv_eq_const(nxt, ST_MEM_LEFT)),
-            implies(all_(c_vis, live, no_capt, pan_right), mgr.bv_eq_const(nxt, ST_MEM_RIGHT)),
+            implies(all_(c_vis, live, no_capt, pan_left), mgr.bv_eq_const(nxt, ST_PAN_LEFT)),
+            implies(all_(c_vis, live, no_capt, pan_right), mgr.bv_eq_const(nxt, ST_PAN_RIGHT)),
         ),
         "exact_rule_spec_4194304": mgr.bv_eq(o0, _bv_from_rules(mgr, state, port)),
     }
@@ -574,6 +623,24 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
             implies(all_(back, c_vis ^ 1, live, no_capt, pan_nz ^ 1), is_act(ACTION_BACKWARD)),
             implies(all_(push, c_vis ^ 1, live, no_capt, pan_nz ^ 1, wall_free ^ 1), is_act(ACTION_FORWARD)),
             implies(all_(ahead_mem, s6[0], s6[1], s6[2], c_vis ^ 1, live, no_capt), mgr.bv_eq_const(nxt, 0)),
+        )
+    if NEAR_SIDE:
+        def any_n(*xs: int) -> int:
+            return all_(*(x ^ 1 for x in xs)) ^ 1
+
+        d_in = any_n(0, *(all_(*(port[4 + i] if (d >> i) & 1 else port[4 + i] ^ 1 for i in range(2))) for d in NEAR_SIDE_DISTS))
+        sect3 = all_(port[1], port[2], port[3] ^ 1)
+        sect4 = all_(port[1] ^ 1, port[2] ^ 1, port[3])
+        back_ph = any_n(0, *(state_is(v) for v in SIDE_BACK_MEM))
+        left_turn = any_n(0, *(state_is(ST_MEM_LEFT + a) for a in range(SIDE_BACK, 8)))
+        right_turn = any_n(0, *(state_is(ST_MEM_RIGHT + a) for a in range(SIDE_BACK, 8)))
+        quiet = all_(c_vis ^ 1, live, no_capt, pan_nz ^ 1, wall_free ^ 1)
+        props["near_side_loss_backs_up_then_turns_to_side"] = all_(
+            implies(all_(c_vis, live, no_capt, pan_nz ^ 1, d_in, sect4), mgr.bv_eq_const(nxt, ST_MEM_LEFT)),
+            implies(all_(c_vis, live, no_capt, pan_nz ^ 1, d_in, sect3), mgr.bv_eq_const(nxt, ST_MEM_RIGHT)),
+            implies(all_(back_ph, quiet), is_act(ACTION_BACKWARD)),
+            implies(all_(left_turn, quiet), is_act(ACTION_TURN_LEFT)),
+            implies(all_(right_turn, quiet), is_act(ACTION_TURN_RIGHT)),
         )
     theorems = {}
     for name, p in props.items():
@@ -626,6 +693,7 @@ def build_and_export_fsm_v2(
         "fsm_version": FSM_VERSION,
         "lost_recovery": LOST_RECOVERY,
         "close_push": CLOSE_PUSH,
+        "near_side": {"on": NEAR_SIDE, "dists": list(NEAR_SIDE_DISTS), "back": SIDE_BACK, "pan_entry_age": PAN_ENTRY},
         "memory_plan": {"close": list(CLOSE_PLAN), "far": list(FAR_PLAN)},
         "scan_steps_per_side": len(SCAN_LEFT),
         "search_plan": {
@@ -656,11 +724,15 @@ def main() -> None:
     ap.add_argument("--scan-steps", type=int, default=4, help="Kopf-Scan je Seite: 4 = +-60 Grad, 2 = +-30 Grad")
     ap.add_argument("--lost-recovery", action="store_true", help="v3: verlorene Dose -> 4x vor, 4x zurueck, neu suchen")
     ap.add_argument("--close-push", type=int, default=4, help="mit --lost-recovery: FORWARD-Schritte nach Nah-Verlust (Rest BACKWARD)")
+    ap.add_argument("--near-side", action="store_true", help="v5: nahe Sichtung merkt Seite; Verlust -> zurueck, dann zur Seite drehen")
+    ap.add_argument("--near-side-dists", default="1", help="Distanzklassen fuer --near-side, z. B. 1 oder 0,1")
+    ap.add_argument("--side-back", type=int, default=2, help="BACKWARD-Schritte vor dem Drehen (v5)")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
     configure_scan(args.scan_steps)
     configure_lost_recovery(args.lost_recovery, args.close_push)
+    configure_near_side(args.near_side, tuple(int(x) for x in args.near_side_dists.split(",")), args.side_back)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_fsm_v2(
         args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc, check_scalar=not args.no_scalar_check

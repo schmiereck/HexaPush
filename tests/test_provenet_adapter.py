@@ -357,3 +357,42 @@ def test_hexapush_fsm_v4_close_loss_backs_up_longer_16_of_16() -> None:
     finally:
         v2.configure_lost_recovery(False)
         v2.configure_scan(4)
+
+
+def test_hexapush_fsm_v5_near_side_loss_backs_up_and_turns_17_of_17() -> None:
+    """FSM v5 (= v4 + Seiten-Gedaechtnis nah): nahe Sichtung Sektor 4/3 -> links/rechts merken;
+    Verlust -> 2x BACKWARD, dann zur Seite drehen; Kopf-Sichtung steigt beim Drehen ein; 17/17 Beweise."""
+    import provenet.hexapush_fsm_v2 as v2
+
+    v2.configure_scan(2)
+    v2.configure_lost_recovery(True, close_push=2)
+    v2.configure_near_side(True, dists=(0, 1), back=2)
+    try:
+        assert v2.FSM_VERSION == "v5"
+        nxt, act = v2.build_fsm_v2_tables()
+        rng = np.random.default_rng(19)
+        for s, pw in zip(rng.integers(0, 64, 20000), rng.integers(0, 65536, 20000)):
+            assert v2.eval_fsm_v2_scalar(int(s), int(pw)) == (int(nxt[s, pw]), int(act[s, pw]))
+
+        def lost_after(code: int, n: int = 9) -> list[int]:
+            state, seq = int(nxt[0, code]), []
+            for _ in range(n):
+                seq.append(int(act[state, 0]))
+                state = int(nxt[state, 0])
+            return seq
+
+        assert lost_after(1 | (4 << 1) | (1 << 4)) == [2, 2] + [3] * 6 + [ACTION_LOOK_LEFT]  # nah links
+        assert lost_after(1 | (3 << 1) | (0 << 4)) == [2, 2] + [4] * 6 + [ACTION_LOOK_LEFT]  # sehr nah rechts
+        assert lost_after(1 | (3 << 1) | (2 << 4)) == [ACTION_FORWARD] * 4 + [2] * 4 + [ACTION_LOOK_LEFT]  # fern
+        assert int(nxt[2, 1 | (1 << 10)]) == v2.ST_MEM_LEFT + 2  # Kopf-Sichtung links: direkt drehen
+        # Dose im Schieber direkt nach nahem Verlust: Fang
+        st = int(nxt[0, 1 | (4 << 1)])
+        assert int(nxt[st, 1 << 14]) == v2.CAPT_BASE and int(act[st, 1 << 14]) == ACTION_FORWARD
+        genome, ticks, comp = v2.compile_fsm_v2()
+        assert comp["sample_mismatches"] == 0
+        formal = v2.verify_fsm_v2_formal(genome, ticks)
+        assert formal["all_proved"] is True and len(formal["theorems"]) == 17
+    finally:
+        v2.configure_near_side(False)
+        v2.configure_lost_recovery(False)
+        v2.configure_scan(4)
