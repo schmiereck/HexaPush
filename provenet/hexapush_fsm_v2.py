@@ -94,8 +94,26 @@ FSM_INITIAL_STATE = 0
 ST_MEM_CLOSE = 32 | (MEM_AHEAD_CLOSE << 3)  # 32
 ST_MEM_FAR = 32 | (MEM_AHEAD_FAR << 3)  # 40
 
-CLOSE_FORWARD_AGES = range(0, 6)  # FORWARD x6, dann ARC_LEFT (6), ARC_RIGHT (7)
-FAR_FORWARD_AGES = range(0, 4)  # FORWARD x4, dann TURN_LEFT (4,5), TURN_RIGHT (6,7)
+_F, _B = ACTION_FORWARD, ACTION_BACKWARD
+# Gedaechtnis "vorn" ohne Sicht: Aktion je Alter 0..7 (danach Suche ab Zustand 0)
+CLOSE_PLAN = (_F, _F, _F, _F, _F, _F, ACTION_ARC_LEFT, ACTION_ARC_RIGHT)  # v2: FORWARD x6, Bogen links/rechts
+FAR_PLAN = (_F, _F, _F, _F, ACTION_TURN_LEFT, ACTION_TURN_LEFT, ACTION_TURN_RIGHT, ACTION_TURN_RIGHT)
+LOST_RECOVERY = False
+FSM_VERSION = "v2"
+
+
+def configure_lost_recovery(on: bool = True) -> None:
+    """v3: Dose nach Annaeherung verloren -> FORWARD x4 (~13 cm), BACKWARD x4, dann Kopfsuche neu (Zustand 0)."""
+    global CLOSE_PLAN, FAR_PLAN, LOST_RECOVERY, FSM_VERSION
+    LOST_RECOVERY = bool(on)
+    if on:
+        CLOSE_PLAN = (_F, _F, _F, _F, _B, _B, _B, _B)
+        FAR_PLAN = (_F, _F, _F, _F, _B, _B, _B, _B)
+        FSM_VERSION = "v3"
+    else:
+        CLOSE_PLAN = (_F, _F, _F, _F, _F, _F, ACTION_ARC_LEFT, ACTION_ARC_RIGHT)
+        FAR_PLAN = (_F, _F, _F, _F, ACTION_TURN_LEFT, ACTION_TURN_LEFT, ACTION_TURN_RIGHT, ACTION_TURN_RIGHT)
+        FSM_VERSION = "v2"
 
 # Suchplan (Zustaende 0..27) und Fang (28..31)
 RELOCATE = range(24, 28)  # FORWARD x4
@@ -201,9 +219,9 @@ def eval_fsm_v2_scalar(state: int, port_word: int) -> tuple[int, int]:
         elif pan_b != 0:
             act = ACTION_LOOK_HOME
         elif kind == MEM_AHEAD_CLOSE:
-            act = ACTION_FORWARD if age in CLOSE_FORWARD_AGES else (ACTION_ARC_LEFT if age == 6 else ACTION_ARC_RIGHT)
+            act = CLOSE_PLAN[age]
         elif kind == MEM_AHEAD_FAR:
-            act = ACTION_FORWARD if age in FAR_FORWARD_AGES else (ACTION_TURN_LEFT if age <= 5 else ACTION_TURN_RIGHT)
+            act = FAR_PLAN[age]
         elif kind == MEM_LEFT:
             act = ACTION_TURN_LEFT
         else:
@@ -263,6 +281,14 @@ def next_state_rules() -> list[Rule]:
     ]
 
 
+def _plan_rules(kind: int, plan: tuple[int, ...], label: str) -> list[Rule]:
+    out = []
+    for a in sorted(set(plan)):
+        ages = [i for i, x in enumerate(plan) if x == a]
+        out.append(_rule(a, f"{label} memory ages {ages}", states=_kind_age_states(kind, ages), c_vis=0))
+    return out
+
+
 def action_rules() -> list[Rule]:
     """Prioritaet niedrig -> hoch, ungeschildet. Default (ohne Regel): TURN_LEFT."""
     return [
@@ -277,11 +303,8 @@ def action_rules() -> list[Rule]:
         _rule(ACTION_FORWARD, "capture dropout: push on", states=CAPTURE, c_vis=0),
         _rule(ACTION_LOOK_HOME, "capture dropout, head turned", states=CAPTURE, c_vis=0, pan_b=PAN_NZ),
         # Gedaechtnis, nicht sichtbar
-        _rule(ACTION_FORWARD, "close forward", states=_kind_age_states(MEM_AHEAD_CLOSE, CLOSE_FORWARD_AGES), c_vis=0),
-        _rule(ACTION_ARC_LEFT, "close age 6", states=_kind_age_states(MEM_AHEAD_CLOSE, (6,)), c_vis=0),
-        _rule(ACTION_ARC_RIGHT, "close age 7", states=_kind_age_states(MEM_AHEAD_CLOSE, (7,)), c_vis=0),
-        _rule(ACTION_FORWARD, "far forward", states=_kind_age_states(MEM_AHEAD_FAR, FAR_FORWARD_AGES), c_vis=0),
-        _rule(ACTION_TURN_RIGHT, "far age 6..7", states=_kind_age_states(MEM_AHEAD_FAR, (6, 7)), c_vis=0),
+        *_plan_rules(MEM_AHEAD_CLOSE, CLOSE_PLAN, "close"),
+        *_plan_rules(MEM_AHEAD_FAR, FAR_PLAN, "far"),
         _rule(ACTION_TURN_RIGHT, "memory right", states=_kind_states(MEM_RIGHT), c_vis=0),
         _rule(ACTION_LOOK_HOME, "memory, head turned", states=MEM, c_vis=0, pan_b=PAN_NZ),
         _rule(ACTION_BACKWARD, "memory at wall", states=MEM, c_vis=0, wall=1, cip=0),
@@ -433,7 +456,7 @@ def _bv_from_rules(mgr: Any, state_bv: Any, port_bv: Any) -> Any:
 
 
 def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | None = None) -> dict[str, Any]:
-    """15 Theoreme ueber alle `64 x 65.536` `(state, port)`-Paare direkt am kompilierten Genom."""
+    """15 Theoreme (v3: 16) ueber alle `64 x 65.536` `(state, port)`-Paare direkt am kompilierten Genom."""
     pn = _import_provenet_core(provenet_root)
     mgr = pn["AIGManager"]()
     prove = pn["prove_always_true"]
@@ -529,6 +552,14 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
         ),
         "exact_rule_spec_4194304": mgr.bv_eq(o0, _bv_from_rules(mgr, state, port)),
     }
+    if LOST_RECOVERY:
+        ahead_mem = all_(s6[5], s6[4] ^ 1)  # 32..47
+        late = s6[2]  # Alter 4..7
+        props["lost_target_backs_up_then_rescans"] = all_(
+            implies(all_(ahead_mem, late, c_vis ^ 1, live, no_capt, pan_nz ^ 1), is_act(ACTION_BACKWARD)),
+            implies(all_(ahead_mem, s6[2] ^ 1, c_vis ^ 1, live, no_capt, pan_nz ^ 1, wall_free ^ 1), is_act(ACTION_FORWARD)),
+            implies(all_(ahead_mem, s6[0], s6[1], s6[2], c_vis ^ 1, live, no_capt), mgr.bv_eq_const(nxt, 0)),
+        )
     theorems = {}
     for name, p in props.items():
         r = prove(mgr, p)
@@ -573,10 +604,13 @@ def build_and_export_fsm_v2(
         c_path = out / f"{name}.c"
         c99 = export_hexapush_fsm_c99_and_verify(
             genome=genome, ticks=ticks, nxt_table=nxt, act_table=act, out_c_path=c_path,
-            func_name="hexapush_provenet_fsm_v2", provenet_root=provenet_root,
+            func_name=f"hexapush_provenet_fsm_{FSM_VERSION}", provenet_root=provenet_root,
         )
     cert = {
         "name": name,
+        "fsm_version": FSM_VERSION,
+        "lost_recovery": LOST_RECOVERY,
+        "memory_plan": {"close": list(CLOSE_PLAN), "far": list(FAR_PLAN)},
         "scan_steps_per_side": len(SCAN_LEFT),
         "search_plan": {
             "look_left": list(SCAN_LEFT), "look_home": [SCAN_LEFT_HOME, SCAN_RIGHT_HOME],
@@ -604,17 +638,19 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "exports")
     ap.add_argument("--name", default="hexapush_fsm_v2")
     ap.add_argument("--scan-steps", type=int, default=4, help="Kopf-Scan je Seite: 4 = +-60 Grad, 2 = +-30 Grad")
+    ap.add_argument("--lost-recovery", action="store_true", help="v3: verlorene Dose -> 4x vor, 4x zurueck, neu suchen")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
     configure_scan(args.scan_steps)
+    configure_lost_recovery(args.lost_recovery)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_fsm_v2(
         args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc, check_scalar=not args.no_scalar_check
     )
     comp, formal = res["compile"], res["formal_verification"]
     print(
-        f"[fsm v2] ticks={comp['ticks']} rules next/act={comp['next_state_rules_expanded']}/{comp['action_rules_expanded']} "
+        f"[fsm {FSM_VERSION}] ticks={comp['ticks']} rules next/act={comp['next_state_rules_expanded']}/{comp['action_rules_expanded']} "
         f"rom_B={comp['provenet_rom_bytes']:.1f} scalar_mismatches={res['rules_vs_scalar_mismatches_4194304']} "
         f"proved={sum(t['status'] == 'PROVED' for t in formal['theorems'].values())}/{len(formal['theorems'])}"
     )

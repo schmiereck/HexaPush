@@ -299,3 +299,30 @@ def test_hexapush_fsm_v2_capture_no_strafe_compile_formal_15_of_15() -> None:
     assert comp["sample_mismatches"] == 0
     formal = v2.verify_fsm_v2_formal(genome, ticks)
     assert formal["all_proved"] is True and len(formal["theorems"]) == 15
+
+
+def test_hexapush_fsm_v3_lost_recovery_backs_up_and_rescans_16_of_16() -> None:
+    """FSM v3 (= v2 + Verlust-Korrektur): verlorene Dose -> 4x FORWARD, 4x BACKWARD, dann Kopfsuche; 16/16 Beweise."""
+    import provenet.hexapush_fsm_v2 as v2
+
+    v2.configure_scan(2)
+    v2.configure_lost_recovery(True)
+    try:
+        nxt, act = v2.build_fsm_v2_tables()
+        rng = np.random.default_rng(13)
+        for s, pw in zip(rng.integers(0, 64, 20000), rng.integers(0, 65536, 20000)):
+            assert v2.eval_fsm_v2_scalar(int(s), int(pw)) == (int(nxt[s, pw]), int(act[s, pw]))
+        # nahe Sichtung (Sektor 3, dist 1), dann nicht mehr sichtbar
+        state = int(nxt[0, 1 | (3 << 1) | (1 << 4)])
+        seq = []
+        for _ in range(9):
+            seq.append(int(act[state, 0]))
+            state = int(nxt[state, 0])
+        assert seq == [ACTION_FORWARD] * 4 + [2] * 4 + [ACTION_LOOK_LEFT]
+        genome, ticks, comp = v2.compile_fsm_v2()
+        assert comp["sample_mismatches"] == 0
+        formal = v2.verify_fsm_v2_formal(genome, ticks)
+        assert formal["all_proved"] is True and len(formal["theorems"]) == 16
+    finally:
+        v2.configure_lost_recovery(False)
+        v2.configure_scan(4)
