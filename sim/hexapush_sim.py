@@ -87,6 +87,10 @@ class Randomization:
     wall_rgb: tuple[float, float, float] = (0.93, 0.90, 0.84)   # weisses Holz
     can_inside_rgb: tuple[float, float, float] = (0.72, 0.60, 0.30)  # offene Dose: Goldlack innen
     open_can_p: float = 0.0              # SPEC v0.1.3: Deckel in Dosenfarbe; >0 mischt offene Dosen bei
+    # Aussehen der Dosen (NetResearch 2026-12-04, nur Optik, fuer alle Dosen gleich): echte Dosen haben farbige Baender
+    # und helle Deckel. 0 = aus (Standard; dann keine Zufallszuege, Szenen wie bisher). generate --can-look setzt sie.
+    can_bands_p: float = 0.0             # je Dose: Wahrscheinlichkeit fuer 1-3 Baender (Hoehe, Breite, Farbe zufaellig)
+    can_light_lid_p: float = 0.0         # je Dose: Wahrscheinlichkeit fuer einen hellen Deckel (Weiss/Silber/Gold)
     friction: tuple[float, float] = (0.25, 0.7)
     can_mass: tuple[float, float] = (0.04, 0.20)
     slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
@@ -152,6 +156,26 @@ mujoco.mju_mat2Quat(_Q_CAM0, np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]], float
 def head_quat(pan_deg: float, tilt_deg: float) -> np.ndarray:
     """Pan um +z (positiv = links), Tilt um -y (negativ = nach unten), dann Kamera-Grundlage."""
     return _quat_mul(_quat_mul(_axis_quat((0, 0, 1), pan_deg), _axis_quat((0, -1, 0), tilt_deg)), _Q_CAM0)
+
+
+BAND_RGB = ((0.95, 0.85, 0.15), (0.95, 0.95, 0.92), (0.78, 0.66, 0.30), (0.08, 0.08, 0.08), (0.75, 0.75, 0.78))
+LID_RGB = ((0.92, 0.92, 0.90), (0.75, 0.75, 0.78), (0.78, 0.66, 0.30))
+
+
+def _can_look(rng, R, body_rgb, jit):
+    """Zusatz-Geoms (nur Optik) fuer eine Dose: Baender als duenne Ringe knapp ueber der Mantelflaeche."""
+    out = []
+    if R.can_bands_p > 0 and rng.random() < R.can_bands_p:
+        for _ in range(int(rng.integers(1, 4))):
+            w = rng.uniform(0.004, 0.02)
+            z = rng.uniform(-CAN_H / 2 + w, CAN_H / 2 - w)
+            c = BAND_RGB[int(rng.integers(len(BAND_RGB)))] if rng.random() < 0.8 else rng.uniform(0.05, 0.95, 3)
+            out.append(f'<geom type="cylinder" size="{CAN_R + 0.0008:.4f} {w / 2:.4f}" pos="0 0 {z:.4f}"'
+                       f' rgba="{_rgb(c, rng, jit)} 1" contype="0" conaffinity="0" mass="0"/>')
+    lid = None
+    if R.can_light_lid_p > 0 and rng.random() < R.can_light_lid_p:
+        lid = _rgb(LID_RGB[int(rng.integers(len(LID_RGB)))], rng, jit)
+    return out, lid
 
 
 def _rgb(c, rng, jit):
@@ -229,11 +253,13 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
     for i, (x, y, m) in enumerate(cans):
         body_rgb = _rgb(CAN_RGB[i], rng, jit)
         lid_rgb = _rgb(R.can_inside_rgb, rng, jit) if rng.random() < R.open_can_p else body_rgb
+        bands, light_lid = _can_look(rng, R, body_rgb, jit)
+        lid_rgb = light_lid or lid_rgb
         lines.append(f'  <body name="can_{i}" pos="{x:.4f} {y:.4f} {CAN_H / 2}"><freejoint/>'
                      f'<geom type="cylinder" size="{CAN_R} {CAN_H / 2}" mass="{m:.3f}" rgba="{body_rgb} 1"'
                      f' friction="{fr:.3f} 0.005 0.0001"/>'
                      f'<geom type="cylinder" size="{CAN_R - 0.003} 0.0005" pos="0 0 {CAN_H / 2}" rgba="{lid_rgb} 1"'
-                     f' contype="0" conaffinity="0" mass="0"/></body>')
+                     f' contype="0" conaffinity="0" mass="0"/>{"".join(bands)}</body>')
     for k, (kind, s, hgt, x, y, yaw, base) in enumerate(dis):
         size = f"{s:.3f} {hgt / 2:.3f}" if kind == "cylinder" else f"{s:.3f} {s * rng.uniform(0.5, 1.0):.3f} {hgt / 2:.3f}"
         lines.append(f'  <body name="dis_{k}" pos="{x:.4f} {y:.4f} {hgt / 2:.3f}" euler="0 0 {yaw:.3f}"><freejoint/>'
