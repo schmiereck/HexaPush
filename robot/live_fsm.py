@@ -44,6 +44,10 @@ from sim.safety_detector import (
     ACTION_ARC_RIGHT,
     ACTION_BACKWARD,
     ACTION_FORWARD,
+    ACTION_LOOK_DOWN,
+    ACTION_LOOK_HOME,
+    ACTION_LOOK_LEFT,
+    ACTION_LOOK_RIGHT,
     ACTION_NAMES,
     ACTION_STOP,
     ACTION_STRAFE_LEFT,
@@ -135,6 +139,7 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--dt", type=float, default=0.20, help="Schrittdauer in s (5 Hz wie in der Sim)")
     ap.add_argument("--hold", type=float, default=1.0, help="Mindesthaltezeit Lauf/Drehen in s (ein Gangzyklus)")
+    ap.add_argument("--head-dt", type=float, default=0.5, help="Wartezeit nach Kopfaktionen in s (Servo + Kamera ruhig)")
     ap.add_argument("--dry-run", action="store_true", help="Roboter faehrt nicht (immer STOP)")
     ap.add_argument("--gru", action="store_true", help="GRU-Vorschlag von NetResearch mit aufzeichnen")
     ap.add_argument("--port", type=int, default=6071)
@@ -234,7 +239,12 @@ def main() -> None:
             prev_exec_gru = act
             if quit_req:
                 break
-            period = args.hold if act in LOCOMOTION else args.dt
+            if act in LOCOMOTION:
+                period = args.hold
+            elif act in (ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN, ACTION_LOOK_HOME):
+                period = args.head_dt
+            else:
+                period = args.dt
             deadline = step_t0 + period
             while True:
                 rem = deadline - time.monotonic()
@@ -280,6 +290,7 @@ def main() -> None:
         fsm_npz=np.asarray(str(args.fsm_npz)),
         dry_run=np.asarray(bool(args.dry_run)),
         hold_sec=np.asarray(float(args.hold)),
+        head_dt_sec=np.asarray(float(args.head_dt)),
         dt_sec=np.asarray(float(args.dt)),
     )
     np.savez_compressed(npz_path, **payload)
