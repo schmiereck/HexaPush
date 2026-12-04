@@ -32,8 +32,8 @@ def test_observation_matches_spec():
 
 
 def test_action_step_sizes():
-    """FORWARD ~0.04 m * Schlupf, TURN_LEFT ~+12 Grad * Schlupf, LOOK-Klemmung (SPEC 3)."""
-    sim = HexaPushSim(seed=3)
+    """sim_s1_v4: FORWARD ~0.04 m * Schlupf, TURN_LEFT ~+12 Grad * Schlupf, LOOK-Klemmung (SPEC 3)."""
+    sim = HexaPushSim(SimConfig(spec="sim_s1_v4"), seed=3)
     sim.reset(task_id=0)
     sim.set_robot_pose(0.0, -0.05, 0.0)
     for i in range(4):                                   # freie Bahn: Dosen weg
@@ -79,7 +79,9 @@ def test_episode_format_and_causality():
               "done", "gt_robot_xy_yaw", "gt_cans_xy", "gt_head_pan_tilt_deg", "gt_can_in_pusher"):
         assert len(ep[k]) == T, k
     assert ep["done"][-1] and not ep["done"][:-1].any()
-    assert np.allclose(np.diff(ep["timestamp_sec"]), 0.2)
+    dts = np.diff(ep["timestamp_sec"])                    # v5: Fortbewegung 1 s, Kopf und STOP 0,2 s
+    loco = np.isin(ep["action_id"][:-1], np.arange(1, 9))
+    assert np.allclose(dts, np.where(loco, 1.0, 0.2))
     assert ep["gt_goals_xy"].shape == (2, 2) and str(ep["source"]) == "sim_mujoco"
     assert len(ep["safety_raw"]) == T and len(ep["proposed_action"]) == T
     from sim.safety_detector import apply_safety_shield_v1
@@ -95,4 +97,27 @@ def test_gt_expert_can_succeed():
     while not done:
         obs, done, reason = sim.step(pol(sim, obs))
     assert reason == "success"
+    sim.close()
+
+
+def test_v5_measured_gait_cycles():
+    """sim_s1_v5: Schrittweiten je 1-s-Gangzyklus wie am echten Roboter gemessen, STRAFE = Drehung, Zeitstempel."""
+    sim = HexaPushSim(seed=3)
+    assert sim.cfg.spec == "sim_s1_v5"
+    obs = sim.reset(task_id=0)
+    sim.set_robot_pose(0.0, -0.05, 0.0)
+    for i in range(4):
+        a = sim.can_adr[i]
+        sim.data.qpos[a:a + 3] = [0.6 * (i % 2 * 2 - 1), 0.3 * (i // 2 * 2 - 1), CAN_R + 0.02]
+    t0 = float(obs["timestamp_sec"])
+    p0 = sim.robot_pose()
+    obs, _, _ = sim.step(1)                              # FORWARD 3,2 cm * Schlupf, 1 s
+    p1 = sim.robot_pose()
+    assert 0.02 < p1[0] - p0[0] < 0.04 and abs(p1[1] - p0[1]) < 0.005
+    assert abs(float(obs["timestamp_sec"]) - t0 - 1.0) < 1e-6
+    obs, _, _ = sim.step(7)                              # STRAFE_LEFT dreht links, kein Seitwaertsschritt
+    p2 = sim.robot_pose()
+    assert 8 < math.degrees(p2[2] - p1[2]) < 17 and math.hypot(p2[0] - p1[0], p2[1] - p1[1]) < 0.01
+    obs, _, _ = sim.step(9)                              # Kopf 0,2 s
+    assert abs(float(obs["timestamp_sec"]) - t0 - 2.2) < 1e-6
     sim.close()

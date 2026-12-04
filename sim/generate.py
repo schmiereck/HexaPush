@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .hexapush_sim import SIM_SPEC_VERSION, HexaPushSim, SimConfig
+from .hexapush_sim import SIM_SPEC_VERSION, SIM_SPECS, HexaPushSim, SimConfig
 from .safety_detector import apply_safety_shield_v1
 from .policies import Babble, GtExpert
 
@@ -63,7 +63,7 @@ def run_episode(sim: HexaPushSim, policy, task_id=None, shield=True) -> tuple[di
         "termination_reason": np.asarray(reason),
         "source": np.asarray("sim_mujoco"),
         "gt_goals_xy": sim.gt()["gt_goals_xy"],
-        "sim_version": np.asarray(SIM_SPEC_VERSION),
+        "sim_version": np.asarray(sim.cfg.spec),
     }
     for k, v in gts.items():
         out[k] = np.stack(v)
@@ -71,8 +71,8 @@ def run_episode(sim: HexaPushSim, policy, task_id=None, shield=True) -> tuple[di
 
 
 def _worker(args):
-    seed, n, policy, out_dir, max_steps, shield = args
-    sim = HexaPushSim(SimConfig(max_steps=max_steps), seed=seed)
+    seed, n, policy, out_dir, max_steps, shield, spec = args
+    sim = HexaPushSim(SimConfig(max_steps=max_steps, spec=spec), seed=seed)
     rng = np.random.default_rng(seed + 10_000)
     rows = []
     for e in range(n):
@@ -99,11 +99,12 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="data/episodes/s1")
     ap.add_argument("--no-shield", action="store_true")
+    ap.add_argument("--spec", choices=list(SIM_SPECS), default=SIM_SPEC_VERSION)
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     per = [a.episodes // a.workers + (i < a.episodes % a.workers) for i in range(a.workers)]
-    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield) for i, n in enumerate(per) if n > 0]
+    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield, a.spec) for i, n in enumerate(per) if n > 0]
     t0 = time.time()
     if a.workers > 1:
         with Pool(a.workers) as p:

@@ -9,12 +9,19 @@ Dieser Ordner enthält ausschließlich die gemeinsam genutzte neutrale MuJoCo-Si
 | :--- | :--- | :--- |
 | `retina.py` | ProveNet | `extract_retina_v1` (Referenz für sim und robot) |
 | `safety_detector.py` | ProveNet | `compute_safety_bits_v1`, `apply_safety_shield_v1` |
-| `hexapush_sim.py` | NetResearch | S1-MuJoCo-Szene `HexaPushSim` (`sim_s1_v4`) |
+| `hexapush_sim.py` | NetResearch | S1-MuJoCo-Szene `HexaPushSim` (`sim_s1_v5`, alt `sim_s1_v4` über `SimConfig(spec=...)`) |
 | `policies.py` | NetResearch | Datenstrategien `Babble` (eigene Erfahrung) und `GtExpert` (Prüfstein, sieht nur `gt_*`) |
 | `generate.py` | NetResearch | Headless-Batch-Generator (NPZ nach SPEC 5, `source = sim_mujoco`) |
 | `safety_sweep.py` | NetResearch | Treffer-/Fehlalarmraten der Sicherheitsbits gegen die Wahrheit |
 
-## S1-Szene (`sim_s1_v4`)
+## S1-Szene (`sim_s1_v5 / v4`)
+
+- **`sim_s1_v5` (Standard seit 2026-12-04):** Eine Fortbewegungsaktion ist ein Gangzyklus von 1 s. Die Schrittweiten
+  hat ProveNet mit dem Nutzer am echten RaspClaws gemessen (`robot/measure_gait.py`, je Aktion 3 s, je ein Lauf, rechts
+  spiegelsymmetrisch): FORWARD 3,2 cm, BACKWARD 3,0 cm, TURN 13°, ARC 2 cm + 10°, jeweils × Schlupf × Rauschen.
+  **STRAFE_LEFT/RIGHT drehen** wie TURN, denn die Hardware hat keinen Seitwärtsgang (Adeept `protocol.py`). Kopf und
+  STOP 0,2 s. `timestamp_sec` zählt die echte Zeit. Generator: `--spec sim_s1_v4` für das alte Verhalten.
+- Für `sim_s1_v4` gilt der Rest dieses Abschnitts:
 
 - Tisch `1.50 × 0.80 m`, Banden `0.045 m`, 4 Dosen (`Ø 0.075 m`, `0.11 m`, freie Körper), Tor A (2×3-Schachbrett, `x = −0.75`), Tor B (Zielscheibe, `x = +0.75`), `0..5` neutrale Störobjekte, Raum mit zufälligen Wänden und Möbeln hinter dem Tisch.
 - Roboter: Rumpf über Gleit-/Giergelenke mit Positionsreglern geführt, damit Banden und Dosen ihn aufhalten. Die Beine sind nur sichtbar. Der Schieber besteht aus zwei Draht-Kapseln (Trichter `0.08 → 0.10 m`, `0.09 m` vor der Rumpfvorderkante, `0.032 m` hoch).

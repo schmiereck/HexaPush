@@ -29,8 +29,10 @@ from .safety_detector import (
     ACTION_LOOK_DOWN, ACTION_LOOK_HOME, ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_STOP, NUM_ACTIONS, SafetyTrackerV2,
 )
 
-SIM_SPEC_VERSION = "sim_s1_v4"
-DT_STEP = 0.20
+SIM_SPEC_VERSION = "sim_s1_v5"          # Standard; SimConfig(spec="sim_s1_v4") gibt das alte Verhalten
+SIM_SPECS = ("sim_s1_v4", "sim_s1_v5")
+DT_STEP = 0.20                          # v4: jede Aktion 0,2 s; v5: Kopf und STOP 0,2 s
+DT_LOCO_V5 = 1.00                       # v5: eine Fortbewegungsaktion = ein Gangzyklus von ~1 s (ProveNet 1ffd0e4)
 TABLE_X, TABLE_Y = 0.75, 0.40          # halbe Innenmasse
 CAN_R, CAN_H = 0.0375, 0.11
 CAN_RGB = ((0.80, 0.12, 0.10), (0.15, 0.62, 0.20), (0.12, 0.25, 0.80), (0.92, 0.80, 0.12))
@@ -41,6 +43,14 @@ GOALS_XY = np.array([[-TABLE_X, 0.0], [TABLE_X, 0.0]], dtype=np.float32)
 MOTION = {
     0: (0.0, 0.0, 0.0), 1: (0.04, 0.0, 0.0), 2: (-0.04, 0.0, 0.0), 3: (0.0, 0.0, 12.0), 4: (0.0, 0.0, -12.0),
     5: (0.035, 0.0, 8.0), 6: (0.035, 0.0, -8.0), 7: (0.0, 0.025, 0.0), 8: (0.0, -0.025, 0.0),
+}
+# sim_s1_v5: am echten RaspClaws gemessen (ProveNet + Nutzer 2026-12-04, robot/measure_gait.py, je Aktion 3 s gehalten,
+# je ein Lauf, rechts spiegelsymmetrisch angenommen): FORWARD 9,5 cm, BACKWARD 9 cm, TURN_LEFT 40 Grad,
+# ARC_LEFT 6 cm + ~30 Grad -> je 1-s-Zyklus. Die Hardware hat KEINEN Seitwaertsgang: Adeept protocol.py bildet
+# strafeLeft/Right auf die Drehung ab, daher ist STRAFE_* in v5 eine Drehung wie TURN_*.
+MOTION_V5 = {
+    0: (0.0, 0.0, 0.0), 1: (0.032, 0.0, 0.0), 2: (-0.030, 0.0, 0.0), 3: (0.0, 0.0, 13.0), 4: (0.0, 0.0, -13.0),
+    5: (0.020, 0.0, 10.0), 6: (0.020, 0.0, -10.0), 7: (0.0, 0.0, 13.0), 8: (0.0, 0.0, -13.0),
 }
 PAN_LIM, TILT_MIN, TILT_MAX = 60.0, -45.0, 30.0
 HOME_PAN, HOME_TILT = 0.0, 0.0            # SPEC v0.1.2: Home waagerecht
@@ -94,6 +104,7 @@ class SimConfig:
     geometry: Geometry = field(default_factory=Geometry)
     rand: Randomization = field(default_factory=Randomization)
     max_steps: int = 600
+    spec: str = SIM_SPEC_VERSION         # "sim_s1_v5" (gemessene Gangzyklen, 1 s) oder "sim_s1_v4" (SPEC, 0,2 s)
     goal_depth: float = 0.07             # Torzone: Dosenmitte <= so weit vor der Torbande ...
     width: int = 640
     height: int = 480
@@ -284,6 +295,7 @@ class HexaPushSim:
 
     def __init__(self, cfg: SimConfig | None = None, seed: int = 0):
         self.cfg = cfg or SimConfig()
+        assert self.cfg.spec in SIM_SPECS, self.cfg.spec
         self.rng = np.random.default_rng(seed)
         self.renderer = None
         self.model = None
@@ -316,6 +328,7 @@ class HexaPushSim:
         self.pitch = self.cfg.geometry.cam_pitch_deg + self.rng.uniform(-j, j)
         self.pan, self.tilt = HOME_PAN, HOME_TILT
         self.t = 0
+        self.time_sec = 0.0
         self.n_distractors = start["n_distractors"]
         self.tracker = SafetyTrackerV2()
         self.tracker.reset()
@@ -387,16 +400,19 @@ class HexaPushSim:
         bits, diag = self.tracker.update(fov, per, self.pan, self.tilt, prev_action_id=prev_action, frame_age_sec=0.0)
         return {"fovea_rgb": fov, "periph_rgb": per, "head_pan_deg": np.float32(self.pan),
                 "head_tilt_deg": np.float32(self.tilt), "task_id": self.task_id, "safety_bits": bits,
-                "safety_diag": diag, "safety_raw": int(diag["raw_safety_bits"]), "timestamp_sec": self.t * DT_STEP}
+                "safety_diag": diag, "safety_raw": int(diag["raw_safety_bits"]), "timestamp_sec": self.time_sec}
 
     # ---------------------------------------------------------------- Schritt
     def step(self, action: int):
         a = int(action)
         if not 0 <= a < NUM_ACTIONS:
             raise ValueError(f"action {a} not in 0..12")
+        v5 = self.cfg.spec == "sim_s1_v5"
         if a in MOTION:
-            self._move(*MOTION[a])
+            dt = DT_LOCO_V5 if (v5 and a != 0) else DT_STEP
+            self._move(*(MOTION_V5 if v5 else MOTION)[a], dt=dt)
         else:
+            dt = DT_STEP
             if a == ACTION_LOOK_LEFT:
                 self.pan = min(PAN_LIM, self.pan + PAN_STEP)
             elif a == ACTION_LOOK_RIGHT:
@@ -407,18 +423,19 @@ class HexaPushSim:
                 self.pan, self.tilt = HOME_PAN, HOME_TILT
             self._move(0.0, 0.0, 0.0)
         self.t += 1
+        self.time_sec += dt
         obs = self._observe(a)
         done, reason = self._termination()
         return obs, done, reason
 
-    def _move(self, fwd, left, yaw_deg):
+    def _move(self, fwd, left, yaw_deg, dt=DT_STEP):
         m, d, R = self.model, self.data, self.cfg.rand
         x, y, yaw = self.robot_pose()
         k = self.slip * (1 + self.rng.normal(0, R.step_noise)) if (fwd or left or yaw_deg) else 0.0
         c, s = math.cos(yaw), math.sin(yaw)
         goal = np.array([x + k * (c * fwd - s * left), y + k * (s * fwd + c * left), yaw + k * math.radians(yaw_deg)])
         start = np.array([x, y, yaw])
-        n = int(round(DT_STEP / m.opt.timestep))
+        n = int(round(dt / m.opt.timestep))
         ramp = int(n * 0.75)
         for i in range(n):
             d.ctrl[:3] = start + (goal - start) * min(1.0, (i + 1) / ramp)
