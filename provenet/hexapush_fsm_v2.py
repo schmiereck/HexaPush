@@ -136,30 +136,37 @@ CAPT_ELIGIBLE = (*CAPTURE, *CLOSE_MEM)
 NEAR_SIDE = False
 NEAR_SIDE_DISTS: tuple[int, ...] = ()
 SIDE_BACK = 0
+SIDE_GRACE = 0  # v5b: erste Fehlbilder im Seiten-Gedaechtnis -> weiter Bogen zur Seite
 PAN_ENTRY = 0
 ST_PAN_LEFT = ST_MEM_LEFT
 ST_PAN_RIGHT = ST_MEM_RIGHT
+SIDE_GRACE_MEM: tuple[int, ...] = ()
 SIDE_BACK_MEM: tuple[int, ...] = ()  # Seiten-Gedaechtnis in der Rueckwaertsphase (fangberechtigt)
 CAPT_MEM = tuple(CLOSE_MEM)
 
 
-def configure_near_side(on: bool = True, dists: tuple[int, ...] = (1,), back: int = 2) -> None:
-    """v5 an/aus (setzt FSM_VERSION auf v5, wenn an; vorher configure_lost_recovery aufrufen)."""
-    global NEAR_SIDE, NEAR_SIDE_DISTS, SIDE_BACK, PAN_ENTRY, ST_PAN_LEFT, ST_PAN_RIGHT
-    global SIDE_BACK_MEM, CAPT_MEM, CAPT_ELIGIBLE, FSM_VERSION
-    if on and not 1 <= back <= 6:
-        raise ValueError("back muss in 1..6 liegen")
+def configure_near_side(on: bool = True, dists: tuple[int, ...] = (1,), back: int = 2, grace: int = 0) -> None:
+    """v5 an/aus (setzt FSM_VERSION auf v5/v5b, wenn an; vorher configure_lost_recovery aufrufen).
+
+    Seiten-Gedaechtnis nach naher Sichtung, je Alter: `grace` x Bogen zur Seite, `back` x BACKWARD, dann Drehen.
+    """
+    global NEAR_SIDE, NEAR_SIDE_DISTS, SIDE_BACK, SIDE_GRACE, PAN_ENTRY, ST_PAN_LEFT, ST_PAN_RIGHT
+    global SIDE_BACK_MEM, SIDE_GRACE_MEM, CAPT_MEM, CAPT_ELIGIBLE, FSM_VERSION
+    if on and not (1 <= back and 0 <= grace and grace + back <= 6):
+        raise ValueError("back >= 1, grace >= 0, grace + back <= 6")
     NEAR_SIDE = bool(on)
     NEAR_SIDE_DISTS = tuple(sorted(set(dists))) if on else ()
     SIDE_BACK = back if on else 0
-    PAN_ENTRY = SIDE_BACK
+    SIDE_GRACE = grace if on else 0
+    PAN_ENTRY = SIDE_GRACE + SIDE_BACK
     ST_PAN_LEFT = ST_MEM_LEFT + PAN_ENTRY
     ST_PAN_RIGHT = ST_MEM_RIGHT + PAN_ENTRY
-    SIDE_BACK_MEM = tuple(b + a for b in (ST_MEM_LEFT, ST_MEM_RIGHT) for a in range(SIDE_BACK))
-    CAPT_MEM = (*CLOSE_MEM, *SIDE_BACK_MEM)
+    SIDE_GRACE_MEM = tuple(b + a for b in (ST_MEM_LEFT, ST_MEM_RIGHT) for a in range(SIDE_GRACE))
+    SIDE_BACK_MEM = tuple(b + a for b in (ST_MEM_LEFT, ST_MEM_RIGHT) for a in range(SIDE_GRACE, PAN_ENTRY))
+    CAPT_MEM = (*CLOSE_MEM, *SIDE_GRACE_MEM, *SIDE_BACK_MEM)
     CAPT_ELIGIBLE = (*CAPTURE, *CAPT_MEM)
     if on:
-        FSM_VERSION = "v5"
+        FSM_VERSION = "v5b" if SIDE_GRACE else "v5"
 SCAN_LEFT = range(0, 4)
 SCAN_LEFT_HOME = 4
 SCAN_RIGHT = range(5, 9)
@@ -261,7 +268,9 @@ def eval_fsm_v2_scalar(state: int, port_word: int) -> tuple[int, int]:
             act = CLOSE_PLAN[age]
         elif kind == MEM_AHEAD_FAR:
             act = FAR_PLAN[age]
-        elif age < SIDE_BACK:
+        elif age < SIDE_GRACE:
+            act = ACTION_ARC_LEFT if kind == MEM_LEFT else ACTION_ARC_RIGHT
+        elif age < PAN_ENTRY:
             act = ACTION_BACKWARD
         elif kind == MEM_LEFT:
             act = ACTION_TURN_LEFT
@@ -356,6 +365,14 @@ def action_rules() -> list[Rule]:
         *_plan_rules(MEM_AHEAD_FAR, FAR_PLAN, "far"),
         _rule(ACTION_TURN_RIGHT, "memory right", states=_kind_states(MEM_RIGHT), c_vis=0),
         *([_rule(ACTION_BACKWARD, "side memory: back up first", states=SIDE_BACK_MEM, c_vis=0)] if NEAR_SIDE else []),
+        *(
+            [
+                _rule(ACTION_ARC_LEFT, "side memory left, first miss: keep arcing", states=SIDE_GRACE_MEM[:SIDE_GRACE], c_vis=0),
+                _rule(ACTION_ARC_RIGHT, "side memory right, first miss: keep arcing", states=SIDE_GRACE_MEM[SIDE_GRACE:], c_vis=0),
+            ]
+            if SIDE_GRACE
+            else []
+        ),
         _rule(ACTION_LOOK_HOME, "memory, head turned", states=MEM, c_vis=0, pan_b=PAN_NZ),
         _rule(ACTION_BACKWARD, "memory at wall", states=MEM, c_vis=0, wall=1, cip=0),
         _rule(ACTION_TURN_RIGHT, "memory right at wall", states=_kind_states(MEM_RIGHT), c_vis=0, wall=1, cip=0),
@@ -558,7 +575,7 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
     timeout = all_(c_vis ^ 1, live, s6[5], s6[0], s6[1], s6[2])
     in_capt = all_(s6[5] ^ 1, s6[4], s6[3], s6[2])
     in_close = all_(s6[5], s6[4] ^ 1, s6[3] ^ 1)
-    for v in SIDE_BACK_MEM:
+    for v in (*SIDE_GRACE_MEM, *SIDE_BACK_MEM):
         in_close = mgr.or_(in_close, state_is(v))
     near_centred = all_(c_vis, pan_nz ^ 1, port[5] ^ 1)
     capt_ok = all_(cip, live, mgr.or_(mgr.or_(in_capt, in_close), near_centred))
@@ -632,8 +649,10 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
         sect3 = all_(port[1], port[2], port[3] ^ 1)
         sect4 = all_(port[1] ^ 1, port[2] ^ 1, port[3])
         back_ph = any_n(0, *(state_is(v) for v in SIDE_BACK_MEM))
-        left_turn = any_n(0, *(state_is(ST_MEM_LEFT + a) for a in range(SIDE_BACK, 8)))
-        right_turn = any_n(0, *(state_is(ST_MEM_RIGHT + a) for a in range(SIDE_BACK, 8)))
+        left_turn = any_n(0, *(state_is(ST_MEM_LEFT + a) for a in range(PAN_ENTRY, 8)))
+        right_turn = any_n(0, *(state_is(ST_MEM_RIGHT + a) for a in range(PAN_ENTRY, 8)))
+        left_grace = any_n(0, *(state_is(ST_MEM_LEFT + a) for a in range(SIDE_GRACE)))
+        right_grace = any_n(0, *(state_is(ST_MEM_RIGHT + a) for a in range(SIDE_GRACE)))
         quiet = all_(c_vis ^ 1, live, no_capt, pan_nz ^ 1, wall_free ^ 1)
         props["near_side_loss_backs_up_then_turns_to_side"] = all_(
             implies(all_(c_vis, live, no_capt, pan_nz ^ 1, d_in, sect4), mgr.bv_eq_const(nxt, ST_MEM_LEFT)),
@@ -641,6 +660,8 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
             implies(all_(back_ph, quiet), is_act(ACTION_BACKWARD)),
             implies(all_(left_turn, quiet), is_act(ACTION_TURN_LEFT)),
             implies(all_(right_turn, quiet), is_act(ACTION_TURN_RIGHT)),
+            implies(all_(left_grace, quiet), is_act(ACTION_ARC_LEFT)),
+            implies(all_(right_grace, quiet), is_act(ACTION_ARC_RIGHT)),
         )
     theorems = {}
     for name, p in props.items():
@@ -693,7 +714,7 @@ def build_and_export_fsm_v2(
         "fsm_version": FSM_VERSION,
         "lost_recovery": LOST_RECOVERY,
         "close_push": CLOSE_PUSH,
-        "near_side": {"on": NEAR_SIDE, "dists": list(NEAR_SIDE_DISTS), "back": SIDE_BACK, "pan_entry_age": PAN_ENTRY},
+        "near_side": {"on": NEAR_SIDE, "dists": list(NEAR_SIDE_DISTS), "back": SIDE_BACK, "grace": SIDE_GRACE, "pan_entry_age": PAN_ENTRY},
         "memory_plan": {"close": list(CLOSE_PLAN), "far": list(FAR_PLAN)},
         "scan_steps_per_side": len(SCAN_LEFT),
         "search_plan": {
@@ -727,12 +748,13 @@ def main() -> None:
     ap.add_argument("--near-side", action="store_true", help="v5: nahe Sichtung merkt Seite; Verlust -> zurueck, dann zur Seite drehen")
     ap.add_argument("--near-side-dists", default="1", help="Distanzklassen fuer --near-side, z. B. 1 oder 0,1")
     ap.add_argument("--side-back", type=int, default=2, help="BACKWARD-Schritte vor dem Drehen (v5)")
+    ap.add_argument("--side-grace", type=int, default=0, help="v5b: Fehlbilder mit weiterem Bogen zur Seite vor dem Zurueckgehen")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
     configure_scan(args.scan_steps)
     configure_lost_recovery(args.lost_recovery, args.close_push)
-    configure_near_side(args.near_side, tuple(int(x) for x in args.near_side_dists.split(",")), args.side_back)
+    configure_near_side(args.near_side, tuple(int(x) for x in args.near_side_dists.split(",")), args.side_back, args.side_grace)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_fsm_v2(
         args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc, check_scalar=not args.no_scalar_check
