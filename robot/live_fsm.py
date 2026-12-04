@@ -1,0 +1,303 @@
+"""Beaufsichtigter Live-Lauf auf dem echten RaspClaws: NetResearch-Encoder (code v0) + ProveNet-FSM-Tabelle.
+
+Pro Schritt (5 Hz):
+    Kamerabild -> Retina (fovea 48x48, periph 16x16) -> SafetyTrackerV2 (safety_bits)
+    -> NetResearch policy_server `hexa_code` -> code v0 (12 bit)
+    -> port = code | (safety_bits << 12) -> `next_state[state, port]`, `action[state, port]` aus der FSM-`.npz`
+    -> apply_safety_shield_v1 (nochmals, wie auf dem Roboter immer) -> Roboter.
+Lauf-/Drehaktionen werden mindestens `--hold` s (ein voller Gangzyklus auf dem RaspClaws, Move.py:
+60 Teilschritte >= 10 ms) gehalten, bevor die FSM neu entscheidet; ein Wechsel nach 0,2 s bricht den Zyklus ab
+(stop -> Beine absenken, gait_phase = 0), dann hebt der Roboter nur die Beine. Gleiche Folgeaktionen laufen
+ohne Unterbrechung weiter. Ein FSM-Schritt entspricht damit live einem Gangzyklus statt 0,2 s.
+Optional `--gru`: NetResearchs GRU-Planer schlaegt parallel eine Aktion vor (nur aufgezeichnet, nie ausgefuehrt).
+
+`--dry-run` faehrt NICHT: der Roboter steht, alles andere (Kamera, Code, FSM, Aufnahme) laeuft.
+Abbruch jederzeit mit ESC/x im Vorschaufenster oder Strg+C; danach immer stop_all + Standby.
+
+Aufruf (ProveNet-venv, dort sind cv2 + zmq):
+    C:\\Users\\thomas\\Projekte\\ProveNet\\.venv\\Scripts\\python.exe robot/live_fsm.py --dry-run
+    C:\\Users\\thomas\\Projekte\\ProveNet\\.venv\\Scripts\\python.exe robot/live_fsm.py --steps 30 --task 0 --gru
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from multiprocessing.connection import Client
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+import numpy as np
+
+HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
+if str(HEXAPUSH_ROOT) not in sys.path:
+    sys.path.insert(0, str(HEXAPUSH_ROOT))
+
+from robot.episode_io import EpisodeRecorder
+from robot.s0_runner import RaspClawsHardwareBridge
+from sim.retina import extract_retina_v1
+from sim.safety_detector import (
+    ACTION_ARC_LEFT,
+    ACTION_ARC_RIGHT,
+    ACTION_BACKWARD,
+    ACTION_FORWARD,
+    ACTION_NAMES,
+    ACTION_STOP,
+    ACTION_STRAFE_LEFT,
+    ACTION_STRAFE_RIGHT,
+    ACTION_TURN_LEFT,
+    ACTION_TURN_RIGHT,
+    SafetyTrackerV2,
+    apply_safety_shield_v1,
+)
+
+LOCOMOTION = frozenset(
+    {
+        ACTION_FORWARD,
+        ACTION_BACKWARD,
+        ACTION_TURN_LEFT,
+        ACTION_TURN_RIGHT,
+        ACTION_ARC_LEFT,
+        ACTION_ARC_RIGHT,
+        ACTION_STRAFE_LEFT,
+        ACTION_STRAFE_RIGHT,
+    }
+)
+
+NETRESEARCH_ROOT = Path(r"C:\Users\thomas\Projekte\NetResearch")
+AUTHKEY = b"netresearch-live"
+WINDOW = "HexaPush live FSM (ESC/x = Stop)"
+
+
+def _send(conn: Any, head: dict[str, Any], arrays: dict[str, np.ndarray] | None = None) -> None:
+    arrays = arrays or {}
+    head = dict(head, arrays=[[k, str(v.dtype), list(v.shape)] for k, v in arrays.items()])
+    conn.send_bytes(json.dumps(head).encode())
+    for v in arrays.values():
+        conn.send_bytes(np.ascontiguousarray(v).tobytes())
+
+
+def _recv(conn: Any) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    head = json.loads(conn.recv_bytes().decode())
+    arrays = {}
+    for name, dtype, shape in head.get("arrays", []):
+        arrays[name] = np.frombuffer(conn.recv_bytes(), dtype=dtype).reshape(shape)
+    return head, arrays
+
+
+def _call(conn: Any, head: dict[str, Any], arrays: dict[str, np.ndarray] | None = None) -> tuple[dict, dict]:
+    _send(conn, head, arrays)
+    h, a = _recv(conn)
+    if h.get("ok") is False or "error" in h:
+        raise RuntimeError(f"policy_server {head['op']}: {h}")
+    return h, a
+
+
+def connect_policy_server(port: int, start: bool, wait_sec: float = 90.0) -> tuple[Any, subprocess.Popen | None]:
+    proc = None
+    if start:
+        proc = subprocess.Popen(
+            [
+                str(NETRESEARCH_ROOT / ".venv" / "Scripts" / "python.exe"),
+                str(NETRESEARCH_ROOT / "scripts" / "policy_server.py"),
+                "--port",
+                str(port),
+            ]
+        )
+    deadline = time.monotonic() + wait_sec
+    while True:
+        try:
+            return Client(("127.0.0.1", port), authkey=AUTHKEY), proc
+        except (ConnectionRefusedError, OSError):
+            if time.monotonic() > deadline or (proc is not None and proc.poll() is not None):
+                raise
+            time.sleep(1.0)
+
+
+def _hud_frame(rgb: np.ndarray, lines: list[str]) -> np.ndarray:
+    import cv2
+
+    img = cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2BGR)
+    img = cv2.resize(img, (640, 480))
+    cv2.rectangle(img, (0, 0), (640, 22 + 18 * len(lines)), (0, 0, 0), -1)
+    for i, ln in enumerate(lines):
+        cv2.putText(img, ln, (8, 18 + 18 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (240, 240, 240), 1, cv2.LINE_AA)
+    return img
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--fsm-npz", type=Path, default=HEXAPUSH_ROOT / "exports" / "hexapush_fsm_v0.npz")
+    ap.add_argument("--task", type=int, default=0, help="task_id: Dose = task//2, Tor = task%%2 (0/1 = rote Dose)")
+    ap.add_argument("--steps", type=int, default=30)
+    ap.add_argument("--dt", type=float, default=0.20, help="Schrittdauer in s (5 Hz wie in der Sim)")
+    ap.add_argument("--hold", type=float, default=1.0, help="Mindesthaltezeit Lauf/Drehen in s (ein Gangzyklus)")
+    ap.add_argument("--dry-run", action="store_true", help="Roboter faehrt nicht (immer STOP)")
+    ap.add_argument("--gru", action="store_true", help="GRU-Vorschlag von NetResearch mit aufzeichnen")
+    ap.add_argument("--port", type=int, default=6071)
+    ap.add_argument("--start-server", action="store_true", help="policy_server selbst starten")
+    ap.add_argument("--host", type=str, default="192.168.2.126")
+    ap.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "data" / "episodes" / "live_fsm")
+    ap.add_argument("--no-gui", action="store_true")
+    args = ap.parse_args()
+
+    fsm = np.load(args.fsm_npz)
+    nxt_tab, act_tab = fsm["next_state"], fsm["action"]
+    state = int(fsm["initial_state"])
+
+    conn, srv = connect_policy_server(args.port, args.start_server)
+    _call(conn, {"op": "hexa_load", "encoder": "v4_aug", "mem": "mem_v4" if args.gru else None})
+    if args.gru:
+        _call(conn, {"op": "hexa_reset"})
+
+    mode = "dry" if args.dry_run else "live"
+    ep_id = f"live_fsm_{mode}_task{args.task}_{int(time.time())}"
+    rec = EpisodeRecorder(task_id=args.task, source=f"real_fsm_{mode}")
+    tracker = SafetyTrackerV2()
+    codes: list[int] = []
+    states: list[int] = []
+    proposed: list[int] = []
+    gru_acts: list[int] = []
+    frames_bgr: list[np.ndarray] = []
+
+    bridge = RaspClawsHardwareBridge(host=args.host)
+    prev_exec = ACTION_STOP
+    prev_exec_gru = 13
+    t0 = time.monotonic()
+    reason = "steps_done"
+    try:
+        for step in range(args.steps):
+            step_t0 = time.monotonic()
+            rgb, frame_age = bridge.capture_rgb()
+            fovea, periph = extract_retina_v1(rgb)
+            pan_deg, tilt_deg = bridge.head_angles_deg()
+            sb, _ = tracker.update(fovea, periph, pan_deg, tilt_deg, prev_action_id=prev_exec, frame_age_sec=frame_age)
+            sb = int(sb) & 0xF
+
+            arrs = {
+                "fov": fovea[None].astype(np.uint8),
+                "per": periph[None].astype(np.uint8),
+                "head": np.array([[pan_deg, tilt_deg]], np.float32),
+                "task": np.array([args.task], np.int64),
+            }
+            code = int(_call(conn, {"op": "hexa_code"}, arrs)[1]["code"][0]) & 0xFFF
+            gru = -1
+            if args.gru:
+                gru = int(_call(conn, {"op": "hexa_gru_act"}, dict(arrs, prev=np.array([prev_exec_gru], np.int64)))[1]["act"][0])
+
+            port = code | (sb << 12)
+            state_in = state
+            prop = int(act_tab[state_in, port])
+            state = int(nxt_tab[state_in, port])
+            act = apply_safety_shield_v1(prop, sb)
+            if args.dry_run:
+                act = ACTION_STOP
+
+            lines = [
+                f"{mode} step {step:02d}/{args.steps} t={time.monotonic() - t0:5.1f}s  task {args.task}  state {state_in:2d}->{state:2d}",
+                f"code 0x{code:03X} vis={code & 1} sect={(code >> 1) & 7} dist={(code >> 4) & 3} "
+                f"pan_b={(code >> 10) & 3}  safety 0b{sb:04b}",
+                f"fsm {ACTION_NAMES[prop]} -> exec {ACTION_NAMES[act]}"
+                + (f"   gru {ACTION_NAMES[gru] if 0 <= gru < 13 else gru}" if args.gru else ""),
+            ]
+            print(" | ".join(lines), flush=True)
+            hud = None
+            try:
+                hud = _hud_frame(rgb, lines)
+                frames_bgr.append(hud)
+            except Exception:
+                pass
+
+            quit_req = False
+            if not args.no_gui and hud is not None:
+                import cv2
+
+                cv2.imshow(WINDOW, hud)
+                if (cv2.waitKey(1) & 0xFF) in (27, ord("x")):
+                    quit_req = True
+            if quit_req:
+                act = ACTION_STOP
+                reason = "manual_stop"
+
+            last = quit_req or step + 1 == args.steps
+            rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
+            codes.append(code)
+            states.append(state_in)
+            proposed.append(prop)
+            gru_acts.append(gru)
+
+            bridge.apply_action(act)
+            prev_exec = act
+            prev_exec_gru = act
+            if quit_req:
+                break
+            period = args.hold if act in LOCOMOTION else args.dt
+            deadline = step_t0 + period
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if not args.no_gui:
+                    import cv2
+
+                    if (cv2.waitKey(max(1, min(50, int(rem * 1000)))) & 0xFF) in (27, ord("x")):
+                        bridge.apply_action(ACTION_STOP)
+                        raise KeyboardInterrupt
+                else:
+                    time.sleep(min(0.05, rem))
+    except KeyboardInterrupt:
+        reason = "keyboard_interrupt"
+    finally:
+        try:
+            bridge.apply_action(ACTION_STOP)
+        finally:
+            bridge.close()
+            if not args.no_gui:
+                try:
+                    import cv2
+
+                    cv2.destroyAllWindows()
+                except Exception:
+                    pass
+            try:
+                if srv is not None:
+                    _send(conn, {"op": "quit"})
+                conn.close()
+            except Exception:
+                pass
+
+    npz_path = rec.save(out_dir=args.out_dir, episode_id=ep_id, success=False, termination_reason=reason)
+    payload = dict(np.load(npz_path, allow_pickle=False))
+    payload.update(
+        code_v0=np.asarray(codes, np.uint16),
+        fsm_state=np.asarray(states, np.uint8),
+        fsm_proposed_action=np.asarray(proposed, np.uint8),
+        gru_proposed_action=np.asarray(gru_acts, np.int16),
+        port_word=(np.asarray(codes, np.uint32) | (np.asarray(rec._safety, np.uint32) << 12)).astype(np.uint16),
+        fsm_npz=np.asarray(str(args.fsm_npz)),
+        dry_run=np.asarray(bool(args.dry_run)),
+        hold_sec=np.asarray(float(args.hold)),
+        dt_sec=np.asarray(float(args.dt)),
+    )
+    np.savez_compressed(npz_path, **payload)
+    print(f"[live_fsm] episode -> {npz_path}")
+
+    if frames_bgr:
+        try:
+            import cv2
+
+            mp4 = npz_path.with_suffix(".mp4")
+            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), 2.0, (640, 480))
+            for f in frames_bgr:
+                vw.write(f)
+            vw.release()
+            print(f"[live_fsm] video   -> {mp4}")
+        except Exception as exc:  # Video ist Beiwerk
+            print(f"[live_fsm] video failed: {exc}")
+
+
+if __name__ == "__main__":
+    main()
