@@ -139,6 +139,7 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--dt", type=float, default=0.20, help="Schrittdauer in s (5 Hz wie in der Sim)")
     ap.add_argument("--hold", type=float, default=1.0, help="Mindesthaltezeit Lauf/Drehen in s (ein Gangzyklus)")
+    ap.add_argument("--encoder", default="v4head_aug", help="NetResearch-Encoder (v4_aug, v4head_aug)")
     ap.add_argument("--head-dt", type=float, default=0.5, help="Wartezeit nach Kopfaktionen in s (Servo + Kamera ruhig)")
     ap.add_argument("--dry-run", action="store_true", help="Roboter faehrt nicht (immer STOP)")
     ap.add_argument("--gru", action="store_true", help="GRU-Vorschlag von NetResearch mit aufzeichnen")
@@ -154,7 +155,7 @@ def main() -> None:
     state = int(fsm["initial_state"])
 
     conn, srv = connect_policy_server(args.port, args.start_server)
-    _call(conn, {"op": "hexa_load", "encoder": "v4_aug", "mem": "mem_v4" if args.gru else None})
+    _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None})
     if args.gru:
         _call(conn, {"op": "hexa_reset"})
 
@@ -291,6 +292,7 @@ def main() -> None:
         dry_run=np.asarray(bool(args.dry_run)),
         hold_sec=np.asarray(float(args.hold)),
         head_dt_sec=np.asarray(float(args.head_dt)),
+        encoder=np.asarray(args.encoder),
         dt_sec=np.asarray(float(args.dt)),
     )
     np.savez_compressed(npz_path, **payload)
