@@ -1,0 +1,630 @@
+"""Beweisbare Kurzzeitgedaechtnis-FSM v2 auf `code_v0` + `safety_v2`: Fang erkennen, kein Strafe, Nahphase.
+
+Grundlage: v1 (`hexapush_fsm_v1.py`, Kopfsuche) und die Live-Laeufe 3-6 vom 2026-12-04:
+- Lauf 6: erster echter Fang; danach lief v1 weiter, weil v0/v1 `can_in_pusher` nicht nutzen.
+- Messung: `STRAFE_*` ist auf der Hardware eine Drehung (Adeept_RaspClaws protocol.py); FORWARD ~3,2 cm/Zyklus.
+- Bei Kopf in der Mitte (Kamera-FOV ~+-27 Grad) sind nur die Sektoren 3/4 physikalisch moeglich; andere Sektoren
+  waren Fehlrichtungen der Bilderkennung im Nahbereich und liessen v1 hin und her drehen.
+
+Aenderungen gegenueber v1:
+1. Fang: `can_in_pusher` meldet JEDE Dose (Farbsaettigung), auch eine falsche. Darum zaehlt es nur als Fang,
+   wenn die Zieldose gerade nah vorn ist: im Gedaechtnis "nah vorn" (32..39), in den Fangzustaenden oder bei
+   einer Sichtung mit Kopf mittig und Entfernung 0/1; sonst Verhalten wie ohne Bit. Fang -> Fangzustaende 28..31: 4 Zyklen FORWARD (Dose sicher hineinschieben;
+   in der Simulation meldet das Bit schon kurz vor dem Schieber), dann bei weiter gemeldetem Fang STOP in 31
+   (gehalten). Aussetzer (weder Dose noch Bit) zaehlen ebenfalls weiter (FORWARD); nach 31 -> Gedaechtnis
+   "nah vorn" (32). Kopf gedreht: LOOK_HOME statt FORWARD/STOP.
+2. Kein STRAFE: anderer Dose im Weg -> ARC_LEFT.
+3. Sichtung bei Kopf in der Mitte: Sektor auf das FOV geklemmt (0..3 -> rechts vorn, 4..7 -> links vorn),
+   also nie Drehen auf der Stelle; Entfernung 0 (sehr nah) mit Sektor ausserhalb des FOV -> FORWARD.
+4. Gedaechtnis: "nah vorn" 6 Zyklen FORWARD (~19 cm, Lauf 4 fehlten 12 cm), "weit vorn" 4 Zyklen FORWARD.
+5. Suchplan mit 28 Zustaenden: Kopfscan wie v1, Koerperdrehung bis Zustand 23, Umsetzen 24..27.
+
+Wie v1: EINE geordnete Regelliste ist Quelle fuer Tabelle, Compiler (`Ring1D(4)`) und symbolische Spezifikation;
+`eval_fsm_v2_scalar` ist die unabhaengige lesbare Referenz (Pruefung ueber alle 4.194.304 Paare).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import sys
+import time
+from typing import Any, Iterable
+
+import numpy as np
+
+HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
+if str(HEXAPUSH_ROOT) not in sys.path:
+    sys.path.insert(0, str(HEXAPUSH_ROOT))
+
+from provenet.hexapush_fsm import (
+    _emit_cond_match_to_c1,
+    _emit_set_c0_const_if_c1,
+    _emit_set_c0_masked_state_if_c1,
+    _emit_set_low4_act_if_c1,
+    evaluate_fsm_provenet_batch,
+    export_hexapush_fsm_c99_and_verify,
+)
+from provenet.hexapush_fsm_v1 import (
+    HOLD,
+    LOCOMOTION,
+    MEM_AHEAD_CLOSE,
+    MEM_AHEAD_FAR,
+    MEM_LEFT,
+    MEM_MAX_AGE,
+    MEM_RIGHT,
+    PAN_NZ,
+    ST_MEM_LEFT,
+    ST_MEM_RIGHT,
+    Rule,
+    _emit_shield,
+    _kind_age_states,
+    _kind_states,
+    _rule,
+    _shield_tables,
+    expand_rule,
+)
+from provenet.hexapush_synth import _import_provenet_core
+from sim.safety_detector import (
+    ACTION_ARC_LEFT,
+    ACTION_ARC_RIGHT,
+    ACTION_BACKWARD,
+    ACTION_FORWARD,
+    ACTION_LOOK_DOWN,
+    ACTION_LOOK_HOME,
+    ACTION_LOOK_LEFT,
+    ACTION_LOOK_RIGHT,
+    ACTION_STOP,
+    ACTION_STRAFE_LEFT,
+    ACTION_STRAFE_RIGHT,
+    ACTION_TURN_LEFT,
+    ACTION_TURN_RIGHT,
+    BIT_CAMERA_STALE,
+    BIT_CAN_IN_PUSHER,
+    BIT_SERVO_LIMIT,
+    BIT_WALL_NEAR,
+    NUM_ACTIONS,
+    apply_safety_shield_v1,
+)
+
+FSM_NUM_STATES = 64
+FSM_INITIAL_STATE = 0
+ST_MEM_CLOSE = 32 | (MEM_AHEAD_CLOSE << 3)  # 32
+ST_MEM_FAR = 32 | (MEM_AHEAD_FAR << 3)  # 40
+
+CLOSE_FORWARD_AGES = range(0, 6)  # FORWARD x6, dann ARC_LEFT (6), ARC_RIGHT (7)
+FAR_FORWARD_AGES = range(0, 4)  # FORWARD x4, dann TURN_LEFT (4,5), TURN_RIGHT (6,7)
+
+# Suchplan (Zustaende 0..27) und Fang (28..31)
+RELOCATE = range(24, 28)  # FORWARD x4
+SEARCH_LAST = 27
+CAPTURE = range(28, 32)
+CAPT_BASE = 28
+CAPT_LAST = 31
+CLOSE_MEM = range(ST_MEM_CLOSE, ST_MEM_CLOSE + 8)
+CAPT_ELIGIBLE = (*CAPTURE, *CLOSE_MEM)
+SCAN_LEFT = range(0, 4)
+SCAN_LEFT_HOME = 4
+SCAN_RIGHT = range(5, 9)
+SCAN_RIGHT_HOME = 9
+BODY_TURN = range(10, 24)  # TURN_LEFT x14 (~180 Grad bei 13 Grad/Zyklus)
+BODY_PHASE = frozenset({0, *range(10, 28)})
+
+
+def configure_scan(scan_steps: int = 4) -> None:
+    """Kopf-Scan je Seite in 15-Grad-Schritten (4 = +-60, 2 = +-30); Koerperdrehung bis Zustand 23."""
+    global SCAN_LEFT, SCAN_LEFT_HOME, SCAN_RIGHT, SCAN_RIGHT_HOME, BODY_TURN, BODY_PHASE
+    n = int(scan_steps)
+    if not 1 <= n <= 4:
+        raise ValueError("scan_steps must be 1..4")
+    SCAN_LEFT = range(0, n)
+    SCAN_LEFT_HOME = n
+    SCAN_RIGHT = range(n + 1, 2 * n + 1)
+    SCAN_RIGHT_HOME = 2 * n + 1
+    BODY_TURN = range(2 * n + 2, RELOCATE.start)
+    BODY_PHASE = frozenset({0, *range(2 * n + 2, SEARCH_LAST + 1)})
+
+
+# =====================================================================================================
+# 1) Lesbare Referenz-Spezifikation
+# =====================================================================================================
+def eval_fsm_v2_scalar(state: int, port_word: int) -> tuple[int, int]:
+    """Referenz: `(next_state, action)` fuer `state in 0..63`, `port_word in 0..65535` (Aktion geschildet)."""
+    st = int(state) & 0x3F
+    pw = int(port_word) & 0xFFFF
+    sb = (pw >> 12) & 0xF
+    stale = bool((sb >> BIT_CAMERA_STALE) & 1)
+    cip = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
+    wall_free = bool((sb >> BIT_WALL_NEAR) & 1) and not cip
+
+    c_vis = pw & 1
+    sect = (pw >> 1) & 7
+    dist = (pw >> 4) & 3
+    obs = (pw >> 6) & 1
+    pan_b = (pw >> 10) & 3
+
+    mem_active = st >= 32
+    kind = (st >> 3) & 3
+    age = st & 7
+
+    def out(nxt: int, act: int) -> tuple[int, int]:
+        return nxt, apply_safety_shield_v1(act, sb)
+
+    if stale:
+        return st, ACTION_STOP
+
+    capt_ok = cip and (st in CAPTURE or st in CLOSE_MEM or (c_vis and pan_b == 0 and dist <= 1))
+    if capt_ok:  # Fang: 4 Zyklen nachschieben, dann in 31 stehen bleiben
+        if st == CAPT_LAST:
+            return out(CAPT_LAST, ACTION_LOOK_HOME if pan_b else ACTION_STOP)
+        nxt = st + 1 if st in CAPTURE else CAPT_BASE
+        return out(nxt, ACTION_LOOK_HOME if pan_b else ACTION_FORWARD)
+
+    if c_vis and pan_b != 0:  # wie v1
+        if pan_b == 1:
+            side = MEM_LEFT
+        elif pan_b == 2:
+            side = MEM_RIGHT
+        elif not mem_active and st <= SCAN_LEFT_HOME:
+            side = MEM_LEFT
+        elif not mem_active and st <= SCAN_RIGHT_HOME:
+            side = MEM_RIGHT
+        elif mem_active and kind in (MEM_LEFT, MEM_RIGHT):
+            side = kind
+        else:
+            side = MEM_LEFT if sect >= 4 else MEM_RIGHT
+        return out(32 | (side << 3), ACTION_LOOK_HOME)
+
+    if c_vis:  # Kopf in der Mitte: Sektor aufs FOV geklemmt
+        nxt = ST_MEM_CLOSE if dist <= 1 else ST_MEM_FAR
+        if wall_free:
+            act = ACTION_BACKWARD
+        elif dist == 0 and sect not in (3, 4):
+            act = ACTION_FORWARD
+        elif obs and dist >= 1:
+            act = ACTION_ARC_LEFT
+        elif sect <= 3:
+            act = ACTION_ARC_RIGHT
+        else:
+            act = ACTION_ARC_LEFT
+        return out(nxt, act)
+
+    if st in CAPTURE:  # Aussetzer im Fang: weiter vorwaerts und zaehlen; nach 31 -> 32 (nah vorn)
+        return out(st + 1, ACTION_LOOK_HOME if pan_b else ACTION_FORWARD)
+
+    if mem_active:
+        nxt = 0 if age >= MEM_MAX_AGE else st + 1
+        if wall_free:
+            act = ACTION_TURN_RIGHT if kind == MEM_RIGHT else ACTION_BACKWARD
+        elif pan_b != 0:
+            act = ACTION_LOOK_HOME
+        elif kind == MEM_AHEAD_CLOSE:
+            act = ACTION_FORWARD if age in CLOSE_FORWARD_AGES else (ACTION_ARC_LEFT if age == 6 else ACTION_ARC_RIGHT)
+        elif kind == MEM_AHEAD_FAR:
+            act = ACTION_FORWARD if age in FAR_FORWARD_AGES else (ACTION_TURN_LEFT if age <= 5 else ACTION_TURN_RIGHT)
+        elif kind == MEM_LEFT:
+            act = ACTION_TURN_LEFT
+        else:
+            act = ACTION_TURN_RIGHT
+        return out(nxt, act)
+
+    # Suche (0..27)
+    if st in BODY_PHASE and pan_b != 0:
+        return out(st, ACTION_LOOK_HOME)
+    nxt = 0 if st == SEARCH_LAST else st + 1
+    if st in SCAN_LEFT:
+        act = ACTION_LOOK_LEFT
+    elif st in SCAN_RIGHT:
+        act = ACTION_LOOK_RIGHT
+    elif st in (SCAN_LEFT_HOME, SCAN_RIGHT_HOME):
+        act = ACTION_LOOK_HOME
+    elif st in BODY_TURN:
+        act = ACTION_TURN_LEFT
+    elif wall_free:  # Umsetzen an der Bande: zurueck und Suche neu starten
+        act, nxt = ACTION_BACKWARD, 0
+    else:
+        act = ACTION_FORWARD
+    return out(nxt, act)
+
+
+# =====================================================================================================
+# 2) Regelliste
+# =====================================================================================================
+MEM = range(32, 64)
+
+
+def next_state_rules() -> list[Rule]:
+    """Prioritaet niedrig -> hoch. Default (ohne Regel): `state + 1` (Fangzaehler 31 -> 32 inklusive)."""
+    return [
+        _rule(0, "search wrap 27 -> 0", states=[SEARCH_LAST]),
+        _rule(0, "memory timeout age 7 -> 0", states=[32 | (k << 3) | 7 for k in range(4)]),
+        _rule(0, "relocate at wall -> restart search", states=RELOCATE, c_vis=0, wall=1, cip=0),
+        _rule(HOLD, "body phase with turned head: hold", states=BODY_PHASE, c_vis=0, pan_b=PAN_NZ),
+        _rule(ST_MEM_CLOSE, "sight centre close/very close", c_vis=1, pan_b=0, dist=(0, 1)),
+        _rule(ST_MEM_FAR, "sight centre far", c_vis=1, pan_b=0, dist=(2, 3)),
+        _rule(ST_MEM_LEFT, "sight panned left", c_vis=1, pan_b=1),
+        _rule(ST_MEM_RIGHT, "sight panned right", c_vis=1, pan_b=2),
+        _rule(ST_MEM_LEFT, "sight at pan limit, fallback sect>=4", c_vis=1, pan_b=3, sect=(4, 5, 6, 7)),
+        _rule(ST_MEM_RIGHT, "sight at pan limit, fallback sect<=3", c_vis=1, pan_b=3, sect=(0, 1, 2, 3)),
+        _rule(ST_MEM_LEFT, "sight at pan limit during left scan", states=range(0, SCAN_LEFT_HOME + 1), c_vis=1, pan_b=3),
+        _rule(ST_MEM_RIGHT, "sight at pan limit during right scan",
+              states=range(SCAN_LEFT_HOME + 1, SCAN_RIGHT_HOME + 1), c_vis=1, pan_b=3),
+        _rule(ST_MEM_LEFT, "sight at pan limit, memory left", states=_kind_states(MEM_LEFT), c_vis=1, pan_b=3),
+        _rule(ST_MEM_RIGHT, "sight at pan limit, memory right", states=_kind_states(MEM_RIGHT), c_vis=1, pan_b=3),
+        _rule(CAPT_BASE, "can in pusher after close memory: capture", states=CLOSE_MEM, cip=1),
+        _rule(CAPT_BASE, "can in pusher with close centred sighting: capture", cip=1, c_vis=1, pan_b=0, dist=(0, 1)),
+        _rule(29, "capture push 1", states=[28], cip=1),
+        _rule(30, "capture push 2", states=[29], cip=1),
+        _rule(31, "capture push 3", states=[30], cip=1),
+        _rule(HOLD, "captured: hold", states=[CAPT_LAST], cip=1),
+        _rule(HOLD, "camera stale: hold", stale=1),
+    ]
+
+
+def action_rules() -> list[Rule]:
+    """Prioritaet niedrig -> hoch, ungeschildet. Default (ohne Regel): TURN_LEFT."""
+    return [
+        # Suche
+        _rule(ACTION_LOOK_LEFT, "scan left", states=SCAN_LEFT, c_vis=0),
+        _rule(ACTION_LOOK_HOME, "scan home", states=(SCAN_LEFT_HOME, SCAN_RIGHT_HOME), c_vis=0),
+        _rule(ACTION_LOOK_RIGHT, "scan right", states=SCAN_RIGHT, c_vis=0),
+        _rule(ACTION_FORWARD, "relocate", states=RELOCATE, c_vis=0),
+        _rule(ACTION_BACKWARD, "relocate at wall", states=RELOCATE, c_vis=0, wall=1, cip=0),
+        _rule(ACTION_LOOK_HOME, "body phase with turned head", states=BODY_PHASE, c_vis=0, pan_b=PAN_NZ),
+        # Fang-Aussetzer
+        _rule(ACTION_FORWARD, "capture dropout: push on", states=CAPTURE, c_vis=0),
+        _rule(ACTION_LOOK_HOME, "capture dropout, head turned", states=CAPTURE, c_vis=0, pan_b=PAN_NZ),
+        # Gedaechtnis, nicht sichtbar
+        _rule(ACTION_FORWARD, "close forward", states=_kind_age_states(MEM_AHEAD_CLOSE, CLOSE_FORWARD_AGES), c_vis=0),
+        _rule(ACTION_ARC_LEFT, "close age 6", states=_kind_age_states(MEM_AHEAD_CLOSE, (6,)), c_vis=0),
+        _rule(ACTION_ARC_RIGHT, "close age 7", states=_kind_age_states(MEM_AHEAD_CLOSE, (7,)), c_vis=0),
+        _rule(ACTION_FORWARD, "far forward", states=_kind_age_states(MEM_AHEAD_FAR, FAR_FORWARD_AGES), c_vis=0),
+        _rule(ACTION_TURN_RIGHT, "far age 6..7", states=_kind_age_states(MEM_AHEAD_FAR, (6, 7)), c_vis=0),
+        _rule(ACTION_TURN_RIGHT, "memory right", states=_kind_states(MEM_RIGHT), c_vis=0),
+        _rule(ACTION_LOOK_HOME, "memory, head turned", states=MEM, c_vis=0, pan_b=PAN_NZ),
+        _rule(ACTION_BACKWARD, "memory at wall", states=MEM, c_vis=0, wall=1, cip=0),
+        _rule(ACTION_TURN_RIGHT, "memory right at wall", states=_kind_states(MEM_RIGHT), c_vis=0, wall=1, cip=0),
+        # Sichtung, Kopf in der Mitte (Sektor geklemmt)
+        _rule(ACTION_ARC_RIGHT, "sight ahead right (sect 0..3)", c_vis=1, pan_b=0, sect=(0, 1, 2, 3)),
+        _rule(ACTION_ARC_LEFT, "sight ahead left (sect 4..7)", c_vis=1, pan_b=0, sect=(4, 5, 6, 7)),
+        _rule(ACTION_ARC_LEFT, "other can in path: arc around", c_vis=1, pan_b=0, obs=1, dist=(1, 2, 3)),
+        _rule(ACTION_FORWARD, "very close, off-FOV sector: straight on", c_vis=1, pan_b=0, dist=0, sect=(0, 1, 2, 5, 6, 7)),
+        _rule(ACTION_BACKWARD, "sight at wall", c_vis=1, pan_b=0, wall=1, cip=0),
+        # Sichtung, Kopf gedreht
+        _rule(ACTION_LOOK_HOME, "sight with head turned: re-centre", c_vis=1, pan_b=PAN_NZ),
+        # Fang
+        _rule(ACTION_FORWARD, "can in pusher after close memory: push in", states=CAPT_ELIGIBLE, cip=1),
+        _rule(ACTION_FORWARD, "can in pusher with close centred sighting: push in", cip=1, c_vis=1, pan_b=0, dist=(0, 1)),
+        _rule(ACTION_STOP, "captured: stop", states=[CAPT_LAST], cip=1),
+        _rule(ACTION_LOOK_HOME, "can in pusher, head turned", states=CAPT_ELIGIBLE, cip=1, pan_b=PAN_NZ),
+    ]
+
+
+def _expanded(rules: list[Rule]) -> list[tuple[int, int, int, int, int]]:
+    return [(cm, cp, sm, sp, r.value) for r in rules for cm, cp, sm, sp in expand_rule(r)]
+
+
+def build_fsm_v2_tables() -> tuple[np.ndarray, np.ndarray]:
+    ports = np.arange(65536, dtype=np.int32)[None, :]
+    states = np.arange(64, dtype=np.int32)[:, None]
+    nxt = np.broadcast_to(states + 1, (64, 65536)).copy()
+    for cm, cp, sm, sp, val in _expanded(next_state_rules()):
+        hit = ((ports & cm) == cp) & ((states & sm) == sp)
+        nxt = np.where(hit, states if val == HOLD else val, nxt)
+    act = np.full((64, 65536), ACTION_TURN_LEFT, dtype=np.int32)
+    for cm, cp, sm, sp, val in _expanded(action_rules()):
+        hit = ((ports & cm) == cp) & ((states & sm) == sp)
+        act = np.where(hit, val, act)
+    act = _shield_tables(act, np.broadcast_to(ports, (64, 65536)))
+    if int(nxt.max()) >= 64:
+        raise AssertionError("next_state >= 64 in rule table")
+    return nxt.astype(np.uint8), act.astype(np.uint8)
+
+
+def check_rules_against_scalar(nxt: np.ndarray, act: np.ndarray, states: Iterable[int] = range(64)) -> int:
+    bad = 0
+    for s in states:
+        row_n = nxt[s]
+        row_a = act[s]
+        for pw in range(65536):
+            n, a = eval_fsm_v2_scalar(s, pw)
+            if n != row_n[pw] or a != row_a[pw]:
+                bad += 1
+    return bad
+
+
+# =====================================================================================================
+# 3) Compiler nach Ring1D(4)
+# =====================================================================================================
+def compile_fsm_v2(provenet_root: Path | None = None) -> tuple[np.ndarray, int, dict[str, Any]]:
+    pn = _import_provenet_core(provenet_root)
+    Op, Src, enc = pn["Op"], pn["Src"], pn["encode_instruction"]
+    b = pn["_Ring4Builder"]()
+    b.tick(w2=enc(Op.SET_ONE))
+
+    b.emit_build_const_c1_using_c2_one(0x003F)
+    b.tick(w2=enc(Op.OR, Src.N1, 0, Src.N1, 0))
+    b.tick(w3=enc(Op.AND, Src.DOWN, 0, Src.N1, 0), w2=enc(Op.SET_ONE))
+    b.tick(w0=enc(Op.OR, Src.N1, 0, Src.N1, 0))
+    b.tick(w1=enc(Op.SET_ONE))
+    b.tick(w0=enc(Op.ADD, Src.O, 0, Src.N0, 0))
+    n_next = 0
+    for cm, cp, sm, sp, val in _expanded(next_state_rules()):
+        _emit_cond_match_to_c1(b, Op, Src, enc, cm, cp, sm, sp)
+        if val == HOLD:
+            _emit_set_c0_masked_state_if_c1(b, Op, Src, enc)
+        else:
+            _emit_set_c0_const_if_c1(b, Op, Src, enc, val)
+        n_next += 1
+    for _ in range(4):
+        b.tick(w0=enc(Op.ADD, Src.O, 0, Src.O, 0))
+
+    b.emit_build_const_c1_using_c2_one(ACTION_TURN_LEFT)
+    b.tick(w0=enc(Op.OR, Src.O, 0, Src.N0, 0))
+    n_act = 0
+    for cm, cp, sm, sp, val in _expanded(action_rules()):
+        _emit_cond_match_to_c1(b, Op, Src, enc, cm, cp, sm, sp)
+        _emit_set_low4_act_if_c1(b, Op, Src, enc, val)
+        n_act += 1
+
+    _emit_shield(b, Op, Src, enc)
+
+    ticks = len(b.rows)
+    genome = np.asarray(b.rows, dtype=np.uint16).T[:, None, :].copy()
+
+    exp_nxt, exp_act = build_fsm_v2_tables()
+    rng = np.random.default_rng(42)
+    ports = np.concatenate(
+        [np.array([0x0000, 0x0001, 0x0401, 0x0801, 0x0C01, 0x0C09, 0x0400, 0x1000, 0x2000, 0x4000, 0x4401,
+                   0x5007, 0x8401, 0xFFFF]),
+         rng.integers(0, 65536, size=114)]
+    ).astype(np.int32)
+    st_g, pw_g = np.meshgrid(np.arange(64, dtype=np.int32), ports, indexing="ij")
+    got_n, got_a = evaluate_fsm_provenet_batch(genome, ticks, st_g.ravel(), pw_g.ravel(), provenet_root=provenet_root)
+    mism = int(np.count_nonzero((got_n != exp_nxt[st_g.ravel(), pw_g.ravel()]) | (got_a != exp_act[st_g.ravel(), pw_g.ravel()])))
+    if mism:
+        raise AssertionError(f"FSM v2 compiler mismatch on {mism}/{st_g.size} sampled pairs")
+    active = int(np.count_nonzero(genome[:, :, :ticks]))
+    return genome, ticks, {
+        "num_states": FSM_NUM_STATES,
+        "ticks": int(ticks),
+        "next_state_rules_expanded": n_next,
+        "action_rules_expanded": n_act,
+        "active_words": active,
+        "provenet_rom_bytes": float(1.5 * active),
+        "sample_pairs_checked": int(st_g.size),
+        "sample_mismatches": mism,
+    }
+
+
+# =====================================================================================================
+# 4) Formale Beweise
+# =====================================================================================================
+def _bv_from_rules(mgr: Any, state_bv: Any, port_bv: Any) -> Any:
+    def lit(bv: Any, mask: int, pat: int) -> int:
+        acc = 1
+        for i in range(16):
+            if (mask >> i) & 1:
+                acc = mgr.and_(acc, bv[i] if (pat >> i) & 1 else bv[i] ^ 1)
+        return acc
+
+    st6 = (*state_bv[:6], *([0] * 10))
+    nxt = mgr.bv_add(st6, mgr.bv_const(1))
+    for cm, cp, sm, sp, val in _expanded(next_state_rules()):
+        cond = mgr.and_(lit(port_bv, cm, cp), lit(st6, sm, sp))
+        nxt = mgr.bv_mux(cond, st6 if val == HOLD else mgr.bv_const(val), nxt)
+    act = mgr.bv_const(ACTION_TURN_LEFT)
+    for cm, cp, sm, sp, val in _expanded(action_rules()):
+        cond = mgr.and_(lit(port_bv, cm, cp), lit(st6, sm, sp))
+        act = mgr.bv_mux(cond, mgr.bv_const(val), act)
+
+    wall_free = mgr.and_(port_bv[12 + BIT_WALL_NEAR], port_bv[12 + BIT_CAN_IN_PUSHER] ^ 1)
+    servo = port_bv[12 + BIT_SERVO_LIMIT]
+    stale = port_bv[12 + BIT_CAMERA_STALE]
+    zero = mgr.bv_const(ACTION_STOP)
+    for fa in (ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN):
+        act = mgr.bv_mux(mgr.and_(servo, mgr.bv_eq_const(act, fa)), zero, act)
+    for fa in (ACTION_FORWARD, ACTION_ARC_LEFT, ACTION_ARC_RIGHT):
+        act = mgr.bv_mux(mgr.and_(wall_free, mgr.bv_eq_const(act, fa)), zero, act)
+    act = mgr.bv_mux(stale, zero, act)
+    return (act[0], act[1], act[2], act[3], *nxt[:12])
+
+
+def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | None = None) -> dict[str, Any]:
+    """15 Theoreme ueber alle `64 x 65.536` `(state, port)`-Paare direkt am kompilierten Genom."""
+    pn = _import_provenet_core(provenet_root)
+    mgr = pn["AIGManager"]()
+    prove = pn["prove_always_true"]
+    port = mgr.new_bv16("port")
+    s6 = tuple(mgr.new_var(f"state_b{i}") for i in range(6))
+    state = (*s6, *([0] * 10))
+    tr = pn["unroll_stack_symbolic"](
+        mgr, pn["Ring1D"](4), genome, num_layers=1, ticks=ticks,
+        i_down_per_tick=[[port, port, port, state] for _ in range(ticks)],
+        o_init_mode="zero", coupling_mode="opcode", isa_bits=12,
+    )
+    o0 = tr.o_layers[0][0]
+    act = (*o0[0:4], *([0] * 12))
+    nxt = (*o0[4:16], *([0] * 4))
+
+    def is_act(a: int) -> int:
+        return mgr.bv_eq_const(act, a)
+
+    def none_of(acts: Iterable[int]) -> int:
+        acc = 1
+        for a in acts:
+            acc = mgr.and_(acc, is_act(a) ^ 1)
+        return acc
+
+    def implies(p: int, q: int) -> int:
+        return mgr.or_(p ^ 1, q)
+
+    def all_(*xs: int) -> int:
+        acc = 1
+        for x in xs:
+            acc = mgr.and_(acc, x)
+        return acc
+
+    def state_is(v: int) -> int:
+        return mgr.bv_eq_const((*s6, *([0] * 10)), v)
+
+    c_vis = port[0]
+    stale = port[12 + BIT_CAMERA_STALE]
+    cip = port[12 + BIT_CAN_IN_PUSHER]
+    wall = port[12 + BIT_WALL_NEAR]
+    wall_free = mgr.and_(wall, cip ^ 1)
+    pan_nz = mgr.or_(port[10], port[11])
+    pan_left = mgr.and_(port[10], port[11] ^ 1)
+    pan_right = mgr.and_(port[10] ^ 1, port[11])
+    dist0 = mgr.and_(port[4] ^ 1, port[5] ^ 1)
+    sect34 = mgr.or_(all_(port[1], port[2], port[3] ^ 1), all_(port[1] ^ 1, port[2] ^ 1, port[3]))
+    live = stale ^ 1
+    no_cip = cip ^ 1
+    timeout = all_(c_vis ^ 1, live, s6[5], s6[0], s6[1], s6[2])
+    in_capt = all_(s6[5] ^ 1, s6[4], s6[3], s6[2])
+    in_close = all_(s6[5], s6[4] ^ 1, s6[3] ^ 1)
+    near_centred = all_(c_vis, pan_nz ^ 1, port[5] ^ 1)
+    capt_ok = all_(cip, live, mgr.or_(mgr.or_(in_capt, in_close), near_centred))
+    no_capt = capt_ok ^ 1
+    loco = 0
+    for a in LOCOMOTION:
+        loco = mgr.or_(loco, is_act(a))
+
+    props = {
+        "valid_action_range": mgr.bv_ult(act, mgr.bv_const(NUM_ACTIONS)),
+        "camera_stale_stop": implies(stale, is_act(ACTION_STOP)),
+        "wall_near_guard": implies(wall_free, none_of((ACTION_FORWARD, ACTION_ARC_LEFT, ACTION_ARC_RIGHT))),
+        "servo_limit_guard": implies(port[12 + BIT_SERVO_LIMIT], none_of((ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN))),
+        "state_closed_and_bounded": mgr.bv_ult(nxt, mgr.bv_const(FSM_NUM_STATES)),
+        "never_strafes": none_of((ACTION_STRAFE_LEFT, ACTION_STRAFE_RIGHT)),
+        "capture_only_when_target_close_then_pushes_stops_latches": all_(
+            implies(all_(capt_ok, in_capt ^ 1), mgr.bv_eq_const(nxt, CAPT_BASE)),
+            implies(all_(capt_ok, pan_nz ^ 1, state_is(CAPT_LAST) ^ 1), is_act(ACTION_FORWARD)),
+            implies(all_(capt_ok, state_is(CAPT_LAST)), mgr.bv_eq_const(nxt, CAPT_LAST)),
+            implies(all_(capt_ok, pan_nz ^ 1, state_is(CAPT_LAST)), is_act(ACTION_STOP)),
+            implies(all_(capt_ok, pan_nz), is_act(ACTION_LOOK_HOME)),
+            implies(all_(live, in_capt ^ 1, mgr.bv_ult(nxt, mgr.bv_const(32)), nxt[4], nxt[3], nxt[2]), capt_ok),
+        ),
+        "capture_dropout_pushes_then_approaches": all_(
+            implies(all_(in_capt, c_vis ^ 1, live, no_cip, wall ^ 1, pan_nz ^ 1), is_act(ACTION_FORWARD)),
+            implies(all_(state_is(CAPTURE.stop - 1), c_vis ^ 1, live, no_cip), mgr.bv_eq_const(nxt, ST_MEM_CLOSE)),
+        ),
+        "sight_refreshes_memory": implies(
+            all_(c_vis, live, no_capt), all_(nxt[5], nxt[0] ^ 1, nxt[1] ^ 1, nxt[2] ^ 1)
+        ),
+        "memory_resets_after_N": implies(all_(timeout, no_capt), mgr.bv_eq_const(nxt, 0)),
+        "centred_sighting_never_turns_in_place": implies(
+            all_(c_vis, live, pan_nz ^ 1), none_of((ACTION_TURN_LEFT, ACTION_TURN_RIGHT))
+        ),
+        "very_close_offaxis_sighting_drives_forward": implies(
+            all_(c_vis, live, no_cip, wall ^ 1, pan_nz ^ 1, dist0, sect34 ^ 1), is_act(ACTION_FORWARD)
+        ),
+        "search_walks_only_with_head_centred": implies(all_(c_vis ^ 1, s6[5] ^ 1, loco), pan_nz ^ 1),
+        "panned_sighting_recentres_and_remembers_side": all_(
+            implies(all_(c_vis, live, no_capt, pan_nz), is_act(ACTION_LOOK_HOME)),
+            implies(all_(c_vis, live, no_capt, pan_left), mgr.bv_eq_const(nxt, ST_MEM_LEFT)),
+            implies(all_(c_vis, live, no_capt, pan_right), mgr.bv_eq_const(nxt, ST_MEM_RIGHT)),
+        ),
+        "exact_rule_spec_4194304": mgr.bv_eq(o0, _bv_from_rules(mgr, state, port)),
+    }
+    theorems = {}
+    for name, p in props.items():
+        r = prove(mgr, p)
+        theorems[name] = {"status": r.status, "tier": r.tier, "vars": r.cone_vars, "gates": r.cone_gates, "time_sec": r.time_sec}
+    return {
+        "all_proved": all(t["status"] == "PROVED" for t in theorems.values()),
+        "total_state_port_pairs_proved": FSM_NUM_STATES * 65536,
+        "theorems": theorems,
+    }
+
+
+# =====================================================================================================
+# 5) Bauen + Export
+# =====================================================================================================
+def build_and_export_fsm_v2(
+    out_dir: Path,
+    name: str = "hexapush_fsm_v2",
+    export_c99: bool = True,
+    check_scalar: bool = True,
+    provenet_root: Path | None = None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    nxt, act = build_fsm_v2_tables()
+    scalar_mismatches = check_rules_against_scalar(nxt, act) if check_scalar else None
+    if scalar_mismatches:
+        raise AssertionError(f"rule table differs from eval_fsm_v2_scalar on {scalar_mismatches} pairs")
+    genome, ticks, comp = compile_fsm_v2(provenet_root)
+    formal = verify_fsm_v2_formal(genome, ticks, provenet_root)
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    npz_path = out / f"{name}.npz"
+    np.savez_compressed(
+        npz_path, next_state=nxt, action=act, initial_state=np.uint8(FSM_INITIAL_STATE),
+        num_states=np.uint8(FSM_NUM_STATES), code_version=np.asarray("code_v0"), name=np.asarray(name),
+    )
+    genome_path = out / f"{name}_genome.npy"
+    np.save(genome_path, genome)
+    c_path = None
+    c99 = None
+    if export_c99:
+        c_path = out / f"{name}.c"
+        c99 = export_hexapush_fsm_c99_and_verify(
+            genome=genome, ticks=ticks, nxt_table=nxt, act_table=act, out_c_path=c_path,
+            func_name="hexapush_provenet_fsm_v2", provenet_root=provenet_root,
+        )
+    cert = {
+        "name": name,
+        "scan_steps_per_side": len(SCAN_LEFT),
+        "search_plan": {
+            "look_left": list(SCAN_LEFT), "look_home": [SCAN_LEFT_HOME, SCAN_RIGHT_HOME],
+            "look_right": list(SCAN_RIGHT), "turn_left": [BODY_TURN.start, BODY_TURN.stop - 1],
+            "forward_relocate": [RELOCATE.start, RELOCATE.stop - 1], "capture": [CAPTURE.start, CAPTURE.stop - 1],
+        },
+        "code_version": "code_v0",
+        "num_states": FSM_NUM_STATES,
+        "initial_state": FSM_INITIAL_STATE,
+        "mem_max_age": MEM_MAX_AGE,
+        "rules_vs_scalar_mismatches_4194304": scalar_mismatches,
+        "compile": comp,
+        "formal_verification": formal,
+        "c99": c99,
+        "paths": {"npz": str(npz_path), "genome_npy": str(genome_path), "c": str(c_path) if c_path else None},
+        "total_time_sec": float(time.perf_counter() - t0),
+    }
+    cert_path = out / f"{name}_cert.json"
+    cert_path.write_text(json.dumps(cert, indent=2), encoding="utf-8")
+    return {**cert, "genome": genome, "next_state": nxt, "action": act, "cert_path": str(cert_path)}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="HexaPush FSM v2 (Fang, kein Strafe, Nahphase) bauen, beweisen, exportieren")
+    ap.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "exports")
+    ap.add_argument("--name", default="hexapush_fsm_v2")
+    ap.add_argument("--scan-steps", type=int, default=4, help="Kopf-Scan je Seite: 4 = +-60 Grad, 2 = +-30 Grad")
+    ap.add_argument("--no-c99", action="store_true")
+    ap.add_argument("--no-scalar-check", action="store_true")
+    args = ap.parse_args()
+    configure_scan(args.scan_steps)
+    has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
+    res = build_and_export_fsm_v2(
+        args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc, check_scalar=not args.no_scalar_check
+    )
+    comp, formal = res["compile"], res["formal_verification"]
+    print(
+        f"[fsm v2] ticks={comp['ticks']} rules next/act={comp['next_state_rules_expanded']}/{comp['action_rules_expanded']} "
+        f"rom_B={comp['provenet_rom_bytes']:.1f} scalar_mismatches={res['rules_vs_scalar_mismatches_4194304']} "
+        f"proved={sum(t['status'] == 'PROVED' for t in formal['theorems'].values())}/{len(formal['theorems'])}"
+    )
+    for k, t in formal["theorems"].items():
+        print(f"  {t['status']:8s} {k}")
+    if res["c99"] is not None:
+        c = res["c99"]
+        print(f"[c99] mismatches={c['mismatches']}/{c['vectors_checked']} ns_per_call={c['ns_per_call']:.0f} obj={c['obj_size']}")
+    print(f"[export] {res['paths']['npz']}")
+
+
+if __name__ == "__main__":
+    main()

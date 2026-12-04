@@ -251,3 +251,51 @@ def test_hexapush_fsm_v1_head_scan_rules_compile_formal_11_of_11() -> None:
     assert comp["sample_mismatches"] == 0
     formal = v1.verify_fsm_v1_formal(genome, ticks)
     assert formal["all_proved"] is True and len(formal["theorems"]) == 11
+
+
+def test_hexapush_fsm_v2_capture_no_strafe_compile_formal_15_of_15() -> None:
+    """FSM v2: Regeltabelle == Referenz (Stichprobe), Suchablauf, Fang/Aussetzer, kein STRAFE, 15/15 Beweise."""
+    import provenet.hexapush_fsm_v2 as v2
+
+    v2.configure_scan(4)
+    nxt, act = v2.build_fsm_v2_tables()
+    rng = np.random.default_rng(12)
+    for s, pw in zip(rng.integers(0, 64, 20000), rng.integers(0, 65536, 20000)):
+        assert v2.eval_fsm_v2_scalar(int(s), int(pw)) == (int(nxt[s, pw]), int(act[s, pw]))
+    assert not np.isin(act, (7, 8)).any()  # kein STRAFE
+
+    # Suchablauf ohne Sichtung: Scan +-60, 14x TURN_LEFT, 4x FORWARD, zurueck nach 0
+    pan, state, seq = 0, 0, []
+    for _ in range(28):
+        pan_b = 0 if pan == 0 else (3 if abs(pan) >= 60 else (1 if pan > 0 else 2))
+        a = int(act[state, pan_b << 10])
+        seq.append(a)
+        state = int(nxt[state, pan_b << 10])
+        pan = {ACTION_LOOK_LEFT: min(60, pan + 15), ACTION_LOOK_RIGHT: max(-60, pan - 15), ACTION_LOOK_HOME: 0}.get(a, pan)
+    assert seq[:10] == [ACTION_LOOK_LEFT] * 4 + [ACTION_LOOK_HOME] + [ACTION_LOOK_RIGHT] * 4 + [ACTION_LOOK_HOME]
+    assert seq[10:24] == [3] * 14 and seq[24:28] == [ACTION_FORWARD] * 4 and state == 0
+
+    # Fang: 4x FORWARD nachschieben, dann STOP in 31 (gehalten); Aussetzer schieben weiter, danach 32 + FORWARD
+    cip = 1 << 14
+    assert all(int(nxt[s, cip]) == v2.CAPT_BASE and int(act[s, cip]) == ACTION_FORWARD for s in v2.CLOSE_MEM)
+    # Bit ohne nahe Zieldose (Suche, Gedaechtnis weit/seitlich) ist kein Fang (falsche Dose)
+    assert all(int(nxt[s, cip]) not in v2.CAPTURE for s in (*range(0, 28), *range(40, 64)))
+    state, seq = 32, []
+    for _ in range(6):
+        seq.append(int(act[state, cip]))
+        state = int(nxt[state, cip])
+    assert seq == [ACTION_FORWARD] * 4 + [0, 0] and state == v2.CAPT_LAST
+    state, seq = v2.CAPT_BASE, []
+    for _ in range(5):
+        seq.append(int(act[state, 0]))
+        state = int(nxt[state, 0])
+    assert seq == [ACTION_FORWARD] * 5
+    # sehr nah, Kopf mittig, Fehlrichtung Sektor 1 -> FORWARD, Sektor 3 -> ARC_RIGHT; Sektor 6 bei dist 2 -> ARC_LEFT
+    assert int(act[40, 1 | (1 << 1)]) == ACTION_FORWARD
+    assert int(act[40, 1 | (3 << 1)]) == 6
+    assert int(act[40, 1 | (6 << 1) | (2 << 4)]) == 5
+
+    genome, ticks, comp = v2.compile_fsm_v2()
+    assert comp["sample_mismatches"] == 0
+    formal = v2.verify_fsm_v2_formal(genome, ticks)
+    assert formal["all_proved"] is True and len(formal["theorems"]) == 15
