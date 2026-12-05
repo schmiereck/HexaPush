@@ -183,6 +183,28 @@ def configure_near_side(on: bool = True, dists: tuple[int, ...] = (1,), back: in
     CAPT_ELIGIBLE = (*CAPTURE, *CAPT_MEM)
     if on:
         FSM_VERSION = ("v5b" if SIDE_GRACE else "v5") + ("d" if LOOK_DOWN_FIRST else "")
+CLOSE_STUCK = 0  # v8: Anzahl naher Sichtungen (dist 0) ohne Fang, danach Rueckzug
+
+
+def configure_close_stuck(k: int = 0) -> None:
+    """v8 (Live 31): Dose nah sichtbar, aber nicht im Schieber (am Bein, an der Bande): die Kamera trennt nur links/rechts.
+
+    Nahe Sichtungen (dist 0, Kopf Mitte) zaehlen im Nah-Gedaechtnis hoch (32 -> 32+k); die (k+1)-te in Folge loest
+    BACKWARD aus und springt in die Rueckwaertsphase des Seiten-Gedaechtnisses (Seite aus dem Sektor), die bei
+    weiter naher Sichtung nicht abgebrochen wird. Danach Drehen zur Seite bzw. normale Annaeherung aus Abstand.
+    """
+    global CLOSE_STUCK, FSM_VERSION
+    if k and not (NEAR_SIDE and 0 not in NEAR_SIDE_DISTS and 1 <= k <= 6):
+        raise ValueError("close_stuck braucht --near-side ohne Distanz 0 und k in 1..6")
+    CLOSE_STUCK = int(k)
+    if k:
+        FSM_VERSION = f"v8k{k}" + ("d" if LOOK_DOWN_FIRST else "")
+
+
+def _stuck_target(sect: int) -> int:
+    return (ST_MEM_LEFT if sect >= 4 else ST_MEM_RIGHT) + SIDE_GRACE
+
+
 SCAN_LEFT = range(0, 4)
 SCAN_LEFT_HOME = 4
 SCAN_RIGHT = range(5, 9)
@@ -255,10 +277,20 @@ def eval_fsm_v2_scalar(state: int, port_word: int) -> tuple[int, int]:
             side = MEM_LEFT if sect >= 4 else MEM_RIGHT
         return out(32 | (side << 3) | PAN_ENTRY, ACTION_LOOK_HOME)
 
+    if c_vis and CLOSE_STUCK and dist == 0 and not wall_free:  # v8: nah, aber nicht im Schieber
+        if st in SIDE_BACK_MEM:
+            return out(st + 1, ACTION_BACKWARD)
+        if st == ST_MEM_CLOSE + CLOSE_STUCK:
+            return out(_stuck_target(sect), ACTION_BACKWARD)
+    stuck_count = bool(c_vis and pan_b == 0 and CLOSE_STUCK and dist == 0 and not wall_free
+                       and ST_MEM_CLOSE <= st < ST_MEM_CLOSE + CLOSE_STUCK)
+
     if c_vis:  # Kopf in der Mitte: Sektor aufs FOV geklemmt
         nxt = ST_MEM_CLOSE if dist <= 1 else ST_MEM_FAR
         if dist in NEAR_SIDE_DISTS and sect in (3, 4):
             nxt = ST_MEM_LEFT if sect == 4 else ST_MEM_RIGHT
+        if stuck_count:  # v8: zaehlen statt auf 32 zuruecksetzen
+            nxt = st + 1
         if wall_free:
             act = ACTION_BACKWARD
         elif dist == 0 and sect not in (3, 4):
@@ -345,6 +377,20 @@ def next_state_rules() -> list[Rule]:
               states=range(SCAN_LEFT_HOME + 1, SCAN_RIGHT_HOME + 1), c_vis=1, pan_b=3),
         _rule(ST_PAN_LEFT, "sight at pan limit, memory left", states=_kind_states(MEM_LEFT), c_vis=1, pan_b=3),
         _rule(ST_PAN_RIGHT, "sight at pan limit, memory right", states=_kind_states(MEM_RIGHT), c_vis=1, pan_b=3),
+        *(
+            [
+                *(_rule(ST_MEM_CLOSE + a + 1, f"v8 close sighting #{a + 2} without capture: count", states=[ST_MEM_CLOSE + a],
+                        c_vis=1, pan_b=0, dist=0, wall=0) for a in range(CLOSE_STUCK)),
+                _rule(_stuck_target(4), "v8 close and stuck (left): back off", states=[ST_MEM_CLOSE + CLOSE_STUCK],
+                      c_vis=1, pan_b=0, dist=0, wall=0, sect=(4, 5, 6, 7)),
+                _rule(_stuck_target(3), "v8 close and stuck (right): back off", states=[ST_MEM_CLOSE + CLOSE_STUCK],
+                      c_vis=1, pan_b=0, dist=0, wall=0, sect=(0, 1, 2, 3)),
+                *(_rule(v + 1, "v8 backing off, still close: keep backing", states=[v], c_vis=1, pan_b=0, dist=0, wall=0)
+                  for v in SIDE_BACK_MEM),
+            ]
+            if CLOSE_STUCK
+            else []
+        ),
         _rule(CAPT_BASE, "can in pusher after close memory: capture", states=CAPT_MEM, cip=1),
         _rule(CAPT_BASE, "can in pusher with close centred sighting: capture", cip=1, c_vis=1, pan_b=0, dist=(0, 1)),
         _rule(29, "capture push 1", states=[28], cip=1),
@@ -398,6 +444,12 @@ def action_rules() -> list[Rule]:
         _rule(ACTION_ARC_LEFT, "other can in path: arc around", c_vis=1, pan_b=0, obs=1, dist=(1, 2, 3)),
         _rule(ACTION_FORWARD, "very close, off-FOV sector: straight on", c_vis=1, pan_b=0, dist=0, sect=(0, 1, 2, 5, 6, 7)),
         _rule(ACTION_BACKWARD, "sight at wall", c_vis=1, pan_b=0, wall=1, cip=0),
+        *(
+            [_rule(ACTION_BACKWARD, "v8 close and stuck / backing off: back", states=[ST_MEM_CLOSE + CLOSE_STUCK, *SIDE_BACK_MEM],
+                   c_vis=1, pan_b=0, dist=0, wall=0)]
+            if CLOSE_STUCK
+            else []
+        ),
         # Sichtung, Kopf gedreht
         _rule(ACTION_LOOK_HOME, "sight with head turned: re-centre", c_vis=1, pan_b=PAN_NZ),
         # Fang
@@ -613,6 +665,17 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
     near_centred = all_(c_vis, pan_nz ^ 1, port[5] ^ 1)
     capt_ok = all_(cip, live, mgr.or_(mgr.or_(in_capt, in_close), near_centred))
     no_capt = capt_ok ^ 1
+    def any_s(vals: Iterable[int]) -> int:
+        acc = 0
+        for v in vals:
+            acc = mgr.or_(acc, state_is(v))
+        return acc
+
+    # v8: Ausnahmen (nur bei dist 0, Kopf Mitte, keine Wand): Zaehlen im Nah-Gedaechtnis und Rueckzug
+    stuck_pre = all_(c_vis, live, no_capt, pan_nz ^ 1, dist0, wall ^ 1)
+    stuck_cnt = any_s(range(ST_MEM_CLOSE, ST_MEM_CLOSE + CLOSE_STUCK)) if CLOSE_STUCK else 0
+    stuck_back = all_(stuck_pre, any_s((ST_MEM_CLOSE + CLOSE_STUCK, *SIDE_BACK_MEM))) if CLOSE_STUCK else 0
+    stuck_case = mgr.or_(all_(stuck_pre, stuck_cnt), stuck_back)
     loco = 0
     for a in LOCOMOTION:
         loco = mgr.or_(loco, is_act(a))
@@ -637,7 +700,7 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
             implies(all_(state_is(CAPTURE.stop - 1), c_vis ^ 1, live, no_cip), mgr.bv_eq_const(nxt, ST_MEM_CLOSE)),
         ),
         "sight_refreshes_memory": all_(
-            implies(all_(c_vis, live, no_capt, pan_nz ^ 1), all_(nxt[5], nxt[0] ^ 1, nxt[1] ^ 1, nxt[2] ^ 1)),
+            implies(all_(c_vis, live, no_capt, pan_nz ^ 1, stuck_case ^ 1), all_(nxt[5], nxt[0] ^ 1, nxt[1] ^ 1, nxt[2] ^ 1)),
             implies(
                 all_(c_vis, live, no_capt, pan_nz),
                 all_(nxt[5], *(nxt[i] if (PAN_ENTRY >> i) & 1 else nxt[i] ^ 1 for i in range(3))),
@@ -648,7 +711,7 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
             all_(c_vis, live, pan_nz ^ 1), none_of((ACTION_TURN_LEFT, ACTION_TURN_RIGHT))
         ),
         "very_close_offaxis_sighting_drives_forward": implies(
-            all_(c_vis, live, no_cip, wall ^ 1, pan_nz ^ 1, dist0, sect34 ^ 1), is_act(ACTION_FORWARD)
+            all_(c_vis, live, no_cip, wall ^ 1, pan_nz ^ 1, dist0, sect34 ^ 1, stuck_back ^ 1), is_act(ACTION_FORWARD)
         ),
         "search_walks_only_with_head_centred": implies(all_(c_vis ^ 1, s6[5] ^ 1, loco), pan_nz ^ 1),
         "panned_sighting_recentres_and_remembers_side": all_(
@@ -699,6 +762,16 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
             implies(all_(right_turn, quiet), is_act(ACTION_TURN_RIGHT)),
             implies(all_(left_grace, quiet), is_act(ACTION_ARC_LEFT)),
             implies(all_(right_grace, quiet), is_act(ACTION_ARC_RIGHT)),
+        )
+    if CLOSE_STUCK:
+        sect_l = port[3]  # Sektor 4..7
+        props["close_stuck_counts_then_backs_off"] = all_(
+            *(implies(all_(stuck_pre, state_is(ST_MEM_CLOSE + a)), mgr.bv_eq_const(nxt, ST_MEM_CLOSE + a + 1))
+              for a in range(CLOSE_STUCK)),
+            implies(all_(stuck_pre, state_is(ST_MEM_CLOSE + CLOSE_STUCK), sect_l), mgr.bv_eq_const(nxt, _stuck_target(4))),
+            implies(all_(stuck_pre, state_is(ST_MEM_CLOSE + CLOSE_STUCK), sect_l ^ 1), mgr.bv_eq_const(nxt, _stuck_target(3))),
+            implies(stuck_back, is_act(ACTION_BACKWARD)),
+            *(implies(all_(stuck_pre, state_is(v)), mgr.bv_eq_const(nxt, v + 1)) for v in SIDE_BACK_MEM),
         )
     theorems = {}
     for name, p in props.items():
@@ -752,6 +825,7 @@ def build_and_export_fsm_v2(
         "lost_recovery": LOST_RECOVERY,
         "close_push": CLOSE_PUSH,
         "look_down_first": LOOK_DOWN_FIRST,
+        "close_stuck": CLOSE_STUCK,
         "capture_push": 32 - CAPT_BASE,
         "near_side": {"on": NEAR_SIDE, "dists": list(NEAR_SIDE_DISTS), "back": SIDE_BACK, "grace": SIDE_GRACE, "pan_entry_age": PAN_ENTRY},
         "memory_plan": {"close": list(CLOSE_PLAN), "far": list(FAR_PLAN)},
@@ -790,6 +864,7 @@ def main() -> None:
     ap.add_argument("--side-grace", type=int, default=0, help="v5b: Fehlbilder mit weiterem Bogen zur Seite vor dem Zurueckgehen")
     ap.add_argument("--capture-push", type=int, default=4, help="FORWARD-Schritte nach 'Dose im Schieber' (1..4)")
     ap.add_argument("--look-down", action="store_true", help="v6: Dose nah verloren -> zuerst LOOK_DOWN, dann schieben")
+    ap.add_argument("--close-stuck", type=int, default=0, help="v8: nach k+1 nahen Sichtungen ohne Fang zurueck (0 = aus)")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
@@ -797,6 +872,7 @@ def main() -> None:
     configure_lost_recovery(args.lost_recovery, args.close_push, args.look_down)
     configure_capture_push(args.capture_push)
     configure_near_side(args.near_side, tuple(int(x) for x in args.near_side_dists.split(",")), args.side_back, args.side_grace)
+    configure_close_stuck(args.close_stuck)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_fsm_v2(
         args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc, check_scalar=not args.no_scalar_check
