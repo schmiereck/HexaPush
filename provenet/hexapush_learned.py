@@ -260,37 +260,84 @@ def teacher_traces(teacher_npz: Path, trace_files: list[Path], player_key: str |
     return np.array(S), np.array(W), np.array(A), np.array(N)
 
 
+def _sqdist(x: np.ndarray, c: np.ndarray) -> np.ndarray:
+    return np.maximum((x * x).sum(1)[:, None] - 2 * x @ c.T + (c * c).sum(1)[None], 0)
+
+
 def kmeans(x: np.ndarray, k: int, iters: int = 50, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
     """Einfaches k-means (k-means++ Start) in numpy; Rueckgabe Zentren [k, H] und Zuordnung [N]."""
     rng = np.random.default_rng(seed)
     x = x.astype(np.float32)
     c = [x[rng.integers(len(x))]]
     for _ in range(1, k):
-        d = np.min(((x[:, None, :] - np.stack(c)[None]) ** 2).sum(-1), axis=1)
+        d = _sqdist(x, np.stack(c)).min(1)
         c.append(x[rng.choice(len(x), p=d / d.sum())] if d.sum() > 0 else x[rng.integers(len(x))])
     c = np.stack(c)
     for _ in range(iters):
-        lab = np.argmin(((x[:, None, :] - c[None]) ** 2).sum(-1), axis=1)
+        lab = _sqdist(x, c).argmin(1)
         new = np.stack([x[lab == j].mean(0) if (lab == j).any() else c[j] for j in range(k)])
         if np.allclose(new, c):
             break
         c = new
-    return c, np.argmin(((x[:, None, :] - c[None]) ** 2).sum(-1), axis=1)
+    return c, _sqdist(x, c).argmin(1)
 
 
-def gru_traces(trace_files: list[Path], n_states: int = 64, init_state_zero: bool = True, seed: int = 0):
+class GRUBatch:
+    """Batch-Schritt des NetResearch-L1-GRU (Gewichte `w_*` aus pol_*.npz): (h, word, prev) -> (action, h')."""
+
+    def __init__(self, path: Path):
+        d = np.load(path)
+        self.w = {k[2:]: d[k].astype(np.float32) for k in d.files if k.startswith("w_")}
+        self.H = self.w["gru.weight_hh"].shape[1]
+
+    def step(self, h: np.ndarray, word: np.ndarray, prev: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        w, H = self.w, self.H
+        x = np.zeros((len(word), 30), np.float32)
+        x[:, :16] = (word[:, None] >> np.arange(16)) & 1
+        x[np.arange(len(word)), 16 + prev] = 1.0
+        x = np.tanh(x @ w["inp.weight"].T + w["inp.bias"])
+        gi = x @ w["gru.weight_ih"].T + w["gru.bias_ih"]
+        gh = h @ w["gru.weight_hh"].T + w["gru.bias_hh"]
+        r = 1 / (1 + np.exp(-(gi[:, :H] + gh[:, :H])))
+        z = 1 / (1 + np.exp(-(gi[:, H:2 * H] + gh[:, H:2 * H])))
+        n = np.tanh(gi[:, 2 * H:] + r * gh[:, 2 * H:])
+        hn = (1 - z) * n + z * h
+        lg = hn @ w["out.weight"].T + w["out.bias"]
+        lg[:, [7, 8]] = -1e9
+        return lg.argmax(1), hn
+
+
+def behaviour_signature(pol: GRUBatch, H: np.ndarray, words: np.ndarray, prevs: np.ndarray, n_probe: int = 64) -> np.ndarray:
+    """Aktionen des GRU je Gedaechtnis h auf den haeufigsten (word, prev)-Eingaben, one-hot [N, n_probe*13]."""
+    pairs, cnt = np.unique(words.astype(np.int64) * 16 + prevs, return_counts=True)
+    top = pairs[np.argsort(-cnt)[:n_probe]]
+    sig = np.zeros((len(H), len(top) * 13), np.float32)
+    for j, pr in enumerate(top):
+        a, _ = pol.step(H, np.full(len(H), pr // 16), np.full(len(H), pr % 16))
+        sig[np.arange(len(H)), j * 13 + a] = 1.0
+    return sig
+
+
+def gru_traces(trace_files: list[Path], n_states: int = 64, init_state_zero: bool = True, seed: int = 0,
+               policy: Path | None = None, sig_weight: float = 1.0, centroid_targets: bool = False):
     """GRU-Spuren (NetResearch L1 Export: episode, t, word, action, h, h_next) -> diskrete Zustaende per k-means.
 
     Zustand 0 ist fuer den Startzustand h0 reserviert (FSM-Startzustand 0); die uebrigen 63 Cluster ueber alle h.
     """
-    E, W, A, H, HN = [], [], [], [], []
+    E, W, A, H, HN, P = [], [], [], [], [], []
     for f in trace_files:
         z = np.load(f)
         E.append(z["episode"]), W.append(z["word"]), A.append(z["action"]), H.append(z["h"]), HN.append(z["h_next"])
-    W, A = np.concatenate(W), np.concatenate(A)
+        P.append(z["prev"] if "prev" in z.files else np.zeros(len(z["word"]), np.int64))
+    W, A, P = np.concatenate(W), np.concatenate(A), np.concatenate(P).astype(np.int64)
     H, HN = np.concatenate(H).astype(np.float32), np.concatenate(HN).astype(np.float32)
     h0 = H[0] * 0 if init_state_zero else H[0]
     k = n_states - 1
+    if policy is not None:  # Verhaltens-Signatur: Zustaende trennen, die auf gleiche Eingaben verschieden handeln
+        pol = GRUBatch(policy)
+        scale = sig_weight * float(np.sqrt((H ** 2).sum(-1).mean()) / np.sqrt(64))
+        feat = lambda x: np.concatenate([x, scale * behaviour_signature(pol, x, W, P)], 1)  # noqa: E731
+        H, HN, h0 = feat(H), feat(HN), feat(h0[None])[0]
     sub = np.random.default_rng(seed).choice(len(H), size=min(len(H), 20000), replace=False)
     cent, _ = kmeans(H[sub], k, seed=seed)
     cent = np.concatenate([h0[None], cent])
@@ -298,10 +345,14 @@ def gru_traces(trace_files: list[Path], n_states: int = 64, init_state_zero: boo
     def assign(x: np.ndarray) -> np.ndarray:
         out = np.empty(len(x), np.int64)
         for i in range(0, len(x), 8192):
-            out[i:i + 8192] = np.argmin(((x[i:i + 8192, None, :] - cent[None]) ** 2).sum(-1), axis=1)
+            out[i:i + 8192] = _sqdist(x[i:i + 8192], cent).argmin(1)
         return out
 
     S, N = assign(H), assign(HN)
+    if policy is not None and centroid_targets:  # Ziele vom GRU auf dem Zentrum statt vom echten h (konsistente Abstraktion)
+        cH = cent[S][:, :pol.H]
+        A, hn = pol.step(cH, W.astype(np.int64), P)
+        N = assign(feat(hn))
     resid = float(np.mean(((H - cent[S]) ** 2).sum(-1)) / max(np.mean((H ** 2).sum(-1)), 1e-9))
     return S, W, A, N, {"n_states": n_states, "steps": int(len(W)), "relative_quantisation_error": round(resid, 4)}
 
@@ -321,11 +372,16 @@ def main() -> None:
     g.add_argument("--name", required=True)
     g.add_argument("--max-leaves-act", type=int, default=128)
     g.add_argument("--max-leaves-ns", type=int, default=256)
+    g.add_argument("--policy", type=Path, default=None, help="GRU-Gewichte: Clustering mit Verhaltens-Signatur")
+    g.add_argument("--sig-weight", type=float, default=1.0)
+    g.add_argument("--centroid-targets", action="store_true", help="Aktion/Folgezustand aus GRU(Zentrum, word, prev)")
     g.add_argument("--code-version", default="code_v0")
     g.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "exports")
     a = ap.parse_args()
     if a.cmd == "distill-gru":
-        S, W, A, N, qinfo = gru_traces(a.traces)
+        S, W, A, N, qinfo = gru_traces(a.traces, policy=a.policy, sig_weight=a.sig_weight, centroid_targets=a.centroid_targets)
+        qinfo["centroid_targets"] = a.centroid_targets
+        qinfo["policy"], qinfo["sig_weight"] = str(a.policy), a.sig_weight
         res = distill(S, W, A, N, a.max_leaves_act, a.max_leaves_ns)
         print(json.dumps({**res["info"], "quantisation": qinfo}))
         cert = build_export(res, a.out_dir, a.name, {"source": "distill-gru", "traces": [str(t) for t in a.traces],
