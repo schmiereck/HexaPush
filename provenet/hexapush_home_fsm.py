@@ -1,0 +1,423 @@
+"""HexaPush Heim-FSM h1 (Nutzer-Idee 2026-12-04): nach einer Episode selbst zur Startpose zwischen den Toren.
+
+Eingang: Heim-Code h0 von NetResearch (`netresearch/hexa_home.py`), nur in der Heim-Phase gelesen:
+    bit 0 Tor A sichtbar (A = Aufgaben-Tor der Episode), bits 1-3 A-Sektor (sector8, Koerperrahmen),
+    bits 4-5 A-Distanz (0 <0.40 m, 1 <0.60, 2 <0.90, 3 weiter), bit 6 Tor B sichtbar, bits 7-9 B-Sektor,
+    bits 10-11 B-Distanz; Port-Wort = h0 | safety << 12 (wall_near, camera_stale, can_in_pusher, servo_limit).
+Ziel: Mitte (0, 0) zwischen den Toren (+-0.75 m), Blick auf Tor B.
+
+Ablauf (Kopf bleibt in der Mitte; h0 kennt keinen Kopfwinkel, daher nur LOOK_HOME am Anfang):
+    0          LOOK_HOME
+    1 / 10     Tor A suchen (links / nach Ausweichen rechts drehen)
+    2..4       auf Tor A zu (Bogen zur Seite), 2 Fehlbilder geradeaus; A naeher als 0.40 m -> Wende
+    6..9       Ausweichen (an Bande/Dose): zurueck, 2x links, 2x vor, dann Tor A rechtsdrehend suchen
+    12 / 21    Tor B suchen (links / nach Ausweichen rechts)
+    13..15     auf Tor B zu, solange B weiter als 0.90 m; B in 0.60..0.90 -> Zaehlphase
+    17..20     Ausweichen wie oben, dann Tor B rechtsdrehend suchen
+    24..       Zaehlphase: N_MID Schritte weiter auf B zu (Eintritt bei ~0.90 m = 15 cm vor der Mitte)
+    34, 35..   zu nah an B: zurueck bis 0.60..0.90, dann N_MID Schritte zurueck
+    48..51     fertig: STOP; B 3 Bilder weg -> links drehen, bis B wieder sichtbar
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import sys
+import time
+from typing import Any, Iterable
+
+import numpy as np
+
+HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
+if str(HEXAPUSH_ROOT) not in sys.path:
+    sys.path.insert(0, str(HEXAPUSH_ROOT))
+
+from provenet.hexapush_fsm import export_hexapush_fsm_c99_and_verify
+from provenet.hexapush_fsm_v1 import HOLD, Rule, _rule
+from provenet.hexapush_fsm_v2 import _bv_from_rules, build_fsm_v2_tables, compile_fsm_v2
+from provenet.hexapush_synth import _import_provenet_core
+from sim.safety_detector import (
+    ACTION_ARC_LEFT,
+    ACTION_ARC_RIGHT,
+    ACTION_BACKWARD,
+    ACTION_FORWARD,
+    ACTION_LOOK_DOWN,
+    ACTION_LOOK_HOME,
+    ACTION_LOOK_LEFT,
+    ACTION_LOOK_RIGHT,
+    ACTION_STOP,
+    ACTION_STRAFE_LEFT,
+    ACTION_STRAFE_RIGHT,
+    ACTION_TURN_LEFT,
+    ACTION_TURN_RIGHT,
+    BIT_CAMERA_STALE,
+    BIT_CAN_IN_PUSHER,
+    BIT_WALL_NEAR,
+    apply_safety_shield_v1,
+)
+
+FSM_NAME = "home_h1"
+INIT = 0
+FIND_A, FIND_A_R = 1, 10
+APP_A = (2, 3, 4)
+ESC_A = (6, 7, 8, 9)
+TURN_B, FIND_B_R = 12, 21
+APP_B = (13, 14, 15)
+ESC_B = (17, 18, 19, 20)
+COUNT_BASE = 24
+BACKUP = 34
+BCOUNT_BASE = 35
+DONE, DONE_SEARCH = 48, 51
+DONE_ST = (48, 49, 50)
+
+N_MID = 5
+COUNT: tuple[int, ...] = ()
+BCOUNT: tuple[int, ...] = ()
+USED: tuple[int, ...] = ()
+UNUSED: tuple[int, ...] = ()
+
+
+def configure(n_mid: int = 5) -> None:
+    global N_MID, COUNT, BCOUNT, USED, UNUSED
+    if not 1 <= n_mid <= 10:
+        raise ValueError("n_mid in 1..10")
+    N_MID = n_mid
+    COUNT = tuple(range(COUNT_BASE, COUNT_BASE + n_mid))
+    BCOUNT = tuple(range(BCOUNT_BASE, BCOUNT_BASE + n_mid))
+    USED = tuple(sorted({INIT, FIND_A, FIND_A_R, *APP_A, *ESC_A, TURN_B, FIND_B_R, *APP_B, *ESC_B,
+                         *COUNT, BACKUP, *BCOUNT, *DONE_ST, DONE_SEARCH}))
+    UNUSED = tuple(s for s in range(64) if s not in USED)
+
+
+configure(5)
+
+A_SEEKERS = (FIND_A, FIND_A_R, *APP_A)
+B_SEEKERS = (TURN_B, FIND_B_R, *APP_B)
+
+
+# =====================================================================================================
+# 1) Lesbare Referenz
+# =====================================================================================================
+def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
+    st = int(state) & 0x3F
+    pw = int(port_word) & 0xFFFF
+    sb = (pw >> 12) & 0xF
+    stale = bool((sb >> BIT_CAMERA_STALE) & 1)
+    cip = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
+    wall_free = bool((sb >> BIT_WALL_NEAR) & 1) and not cip
+    a_vis, a_sect, a_dist = pw & 1, (pw >> 1) & 7, (pw >> 4) & 3
+    b_vis, b_sect, b_dist = (pw >> 6) & 1, (pw >> 7) & 7, (pw >> 10) & 3
+
+    def out(n: int, a: int) -> tuple[int, int]:
+        return n, apply_safety_shield_v1(a, sb)
+
+    def arc(sect: int) -> int:
+        return ACTION_ARC_LEFT if sect >= 4 else ACTION_ARC_RIGHT
+
+    if stale:
+        return st, ACTION_STOP
+    if st in UNUSED:
+        return out(0, ACTION_STOP)
+    if st == INIT:
+        return out(FIND_A, ACTION_LOOK_HOME)
+
+    if st in A_SEEKERS:
+        if st in APP_A and wall_free:
+            if a_vis and a_dist <= 1:
+                return out(TURN_B, ACTION_TURN_LEFT)
+            return out(ESC_A[0], ACTION_BACKWARD)
+        if a_vis:
+            if a_dist == 0:
+                return out(TURN_B, ACTION_TURN_LEFT)
+            return out(APP_A[0], arc(a_sect))
+        if st == FIND_A:
+            return out(FIND_A, ACTION_TURN_LEFT)
+        if st == FIND_A_R:
+            return out(FIND_A_R, ACTION_TURN_RIGHT)
+        if st == APP_A[-1]:
+            return out(FIND_A, ACTION_TURN_LEFT)
+        return out(st + 1, ACTION_FORWARD)
+
+    if st in ESC_A or st in ESC_B:
+        seq = ESC_A if st in ESC_A else ESC_B
+        i = seq.index(st)
+        nxt = FIND_A_R if (st == ESC_A[-1]) else FIND_B_R if (st == ESC_B[-1]) else st + 1
+        return out(nxt, ACTION_TURN_LEFT if i < 2 else ACTION_FORWARD)
+
+    if st in B_SEEKERS:
+        if st in APP_B and wall_free:
+            if b_vis and b_dist <= 2:
+                return out(DONE, ACTION_STOP)
+            return out(ESC_B[0], ACTION_BACKWARD)
+        if b_vis:
+            if b_dist == 3:
+                return out(APP_B[0], arc(b_sect))
+            if b_dist == 2:
+                return out(COUNT[0], arc(b_sect))
+            return out(BACKUP, ACTION_BACKWARD)
+        if st == TURN_B:
+            return out(TURN_B, ACTION_TURN_LEFT)
+        if st == FIND_B_R:
+            return out(FIND_B_R, ACTION_TURN_RIGHT)
+        if st == APP_B[-1]:
+            return out(TURN_B, ACTION_TURN_LEFT)
+        return out(st + 1, ACTION_FORWARD)
+
+    if st in COUNT:
+        if wall_free or (b_vis and b_dist <= 1):
+            return out(DONE, ACTION_STOP)
+        nxt = DONE if st == COUNT[-1] else st + 1
+        return out(nxt, arc(b_sect) if b_vis else ACTION_FORWARD)
+
+    if st == BACKUP:
+        if not b_vis:
+            return out(TURN_B, ACTION_TURN_LEFT)
+        if b_dist <= 1:
+            return out(BACKUP, ACTION_BACKWARD)
+        if b_dist == 2:
+            return out(BCOUNT[0], ACTION_BACKWARD)
+        return out(APP_B[0], arc(b_sect))
+
+    if st in BCOUNT:
+        return out(DONE if st == BCOUNT[-1] else st + 1, ACTION_BACKWARD)
+
+    # fertig
+    if b_vis:
+        return out(DONE, ACTION_STOP)
+    if st == DONE_SEARCH:
+        return out(DONE_SEARCH, ACTION_TURN_LEFT)
+    return out(st + 1, ACTION_STOP)
+
+
+# =====================================================================================================
+# 2) Regelliste (Prioritaet niedrig -> hoch; Default naechster Zustand state+1, Default-Aktion TURN_LEFT)
+# =====================================================================================================
+def next_state_rules() -> list[Rule]:
+    W = dict(wall=1, cip=0)
+    return [
+        _rule(0, "unused states -> restart", states=UNUSED),
+        # Tor A
+        _rule(HOLD, "search A: hold", states=(FIND_A, FIND_A_R), a_vis=0),
+        _rule(FIND_A, "approach A: 3rd miss -> search", states=[APP_A[-1]], a_vis=0),
+        _rule(APP_A[0], "A seen -> approach", states=A_SEEKERS, a_vis=1),
+        _rule(TURN_B, "A closer than 0.40 m -> turn to B", states=A_SEEKERS, a_vis=1, a_dist=0),
+        _rule(ESC_A[0], "approach A blocked -> evade", states=APP_A, **W),
+        _rule(TURN_B, "blocked near A -> turn to B", states=APP_A, a_vis=1, a_dist=(0, 1), **W),
+        _rule(FIND_A_R, "evade A done -> search A turning right", states=[ESC_A[-1]]),
+        # Tor B
+        _rule(HOLD, "search B: hold", states=(TURN_B, FIND_B_R), b_vis=0),
+        _rule(TURN_B, "approach B: 3rd miss -> search", states=[APP_B[-1]], b_vis=0),
+        _rule(APP_B[0], "B far -> approach", states=B_SEEKERS, b_vis=1, b_dist=3),
+        _rule(COUNT[0], "B at 0.60..0.90 m -> count", states=B_SEEKERS, b_vis=1, b_dist=2),
+        _rule(BACKUP, "B too close -> back up", states=B_SEEKERS, b_vis=1, b_dist=(0, 1)),
+        _rule(ESC_B[0], "approach B blocked -> evade", states=APP_B, **W),
+        _rule(DONE, "blocked with B within 0.90 m -> done", states=APP_B, b_vis=1, b_dist=(0, 1, 2), **W),
+        _rule(FIND_B_R, "evade B done -> search B turning right", states=[ESC_B[-1]]),
+        # Zaehlen
+        _rule(DONE, "count done", states=[COUNT[-1]]),
+        _rule(DONE, "count: B within 0.60 m -> done", states=COUNT, b_vis=1, b_dist=(0, 1)),
+        _rule(DONE, "count blocked -> done", states=COUNT, **W),
+        _rule(TURN_B, "back-up: B lost -> search", states=[BACKUP], b_vis=0),
+        _rule(HOLD, "back-up: B still close", states=[BACKUP], b_vis=1, b_dist=(0, 1)),
+        _rule(BCOUNT[0], "back-up: B at 0.60..0.90 m -> count back", states=[BACKUP], b_vis=1, b_dist=2),
+        _rule(APP_B[0], "back-up: B far -> approach", states=[BACKUP], b_vis=1, b_dist=3),
+        _rule(DONE, "back count done", states=[BCOUNT[-1]]),
+        # fertig
+        _rule(HOLD, "done search: hold", states=[DONE_SEARCH], b_vis=0),
+        _rule(DONE, "done: B visible", states=(*DONE_ST, DONE_SEARCH), b_vis=1),
+        _rule(FIND_A, "init", states=[INIT]),
+        _rule(HOLD, "camera stale: hold", stale=1),
+    ]
+
+
+def action_rules() -> list[Rule]:
+    W = dict(wall=1, cip=0)
+    return [
+        _rule(ACTION_STOP, "unused states", states=UNUSED),
+        _rule(ACTION_LOOK_HOME, "init: head home", states=[INIT]),
+        # Tor A
+        _rule(ACTION_TURN_RIGHT, "search A turning right", states=[FIND_A_R], a_vis=0),
+        _rule(ACTION_FORWARD, "approach A: miss, keep walking", states=APP_A[:-1], a_vis=0),
+        _rule(ACTION_ARC_RIGHT, "A ahead right", states=A_SEEKERS, a_vis=1, a_sect=(0, 1, 2, 3)),
+        _rule(ACTION_ARC_LEFT, "A ahead left", states=A_SEEKERS, a_vis=1, a_sect=(4, 5, 6, 7)),
+        _rule(ACTION_TURN_LEFT, "A close -> turn to B", states=A_SEEKERS, a_vis=1, a_dist=0),
+        _rule(ACTION_BACKWARD, "approach A blocked -> evade", states=APP_A, **W),
+        _rule(ACTION_TURN_LEFT, "blocked near A -> turn to B", states=APP_A, a_vis=1, a_dist=(0, 1), **W),
+        _rule(ACTION_FORWARD, "evade: walk", states=ESC_A[2:]),
+        # Tor B
+        _rule(ACTION_TURN_RIGHT, "search B turning right", states=[FIND_B_R], b_vis=0),
+        _rule(ACTION_FORWARD, "approach B: miss, keep walking", states=APP_B[:-1], b_vis=0),
+        _rule(ACTION_ARC_RIGHT, "B ahead right", states=B_SEEKERS, b_vis=1, b_sect=(0, 1, 2, 3)),
+        _rule(ACTION_ARC_LEFT, "B ahead left", states=B_SEEKERS, b_vis=1, b_sect=(4, 5, 6, 7)),
+        _rule(ACTION_BACKWARD, "B too close", states=B_SEEKERS, b_vis=1, b_dist=(0, 1)),
+        _rule(ACTION_BACKWARD, "approach B blocked -> evade", states=APP_B, **W),
+        _rule(ACTION_STOP, "blocked with B within 0.90 m -> done", states=APP_B, b_vis=1, b_dist=(0, 1, 2), **W),
+        _rule(ACTION_FORWARD, "evade: walk", states=ESC_B[2:]),
+        # Zaehlen
+        _rule(ACTION_FORWARD, "count: walk on", states=COUNT),
+        _rule(ACTION_ARC_RIGHT, "count: B right", states=COUNT, b_vis=1, b_sect=(0, 1, 2, 3)),
+        _rule(ACTION_ARC_LEFT, "count: B left", states=COUNT, b_vis=1, b_sect=(4, 5, 6, 7)),
+        _rule(ACTION_STOP, "count: B within 0.60 m", states=COUNT, b_vis=1, b_dist=(0, 1)),
+        _rule(ACTION_STOP, "count blocked", states=COUNT, **W),
+        _rule(ACTION_BACKWARD, "back-up", states=(BACKUP, *BCOUNT)),
+        _rule(ACTION_TURN_LEFT, "back-up: B lost", states=[BACKUP], b_vis=0),
+        _rule(ACTION_ARC_RIGHT, "back-up: B far right", states=[BACKUP], b_vis=1, b_dist=3, b_sect=(0, 1, 2, 3)),
+        _rule(ACTION_ARC_LEFT, "back-up: B far left", states=[BACKUP], b_vis=1, b_dist=3, b_sect=(4, 5, 6, 7)),
+        # fertig
+        _rule(ACTION_STOP, "done", states=DONE_ST),
+        _rule(ACTION_STOP, "done search: B visible", states=[DONE_SEARCH], b_vis=1),
+    ]
+
+
+def build_home_tables() -> tuple[np.ndarray, np.ndarray]:
+    return build_fsm_v2_tables(next_state_rules, action_rules)
+
+
+def check_rules_against_scalar(nxt: np.ndarray, act: np.ndarray) -> int:
+    bad = 0
+    for s in range(64):
+        for pw in range(65536):
+            if eval_home_scalar(s, pw) != (int(nxt[s, pw]), int(act[s, pw])):
+                bad += 1
+    return bad
+
+
+# =====================================================================================================
+# 3) Formale Beweise am kompilierten Genom
+# =====================================================================================================
+def verify_home_formal(genome: np.ndarray, ticks: int, provenet_root: Path | None = None) -> dict[str, Any]:
+    pn = _import_provenet_core(provenet_root)
+    mgr = pn["AIGManager"]()
+    prove = pn["prove_always_true"]
+    port = mgr.new_bv16("port")
+    s6 = tuple(mgr.new_var(f"state_b{i}") for i in range(6))
+    state = (*s6, *([0] * 10))
+    tr = pn["unroll_stack_symbolic"](
+        mgr, pn["Ring1D"](4), genome, num_layers=1, ticks=ticks,
+        i_down_per_tick=[[port, port, port, state] for _ in range(ticks)],
+        o_init_mode="zero", coupling_mode="opcode", isa_bits=12,
+    )
+    o0 = tr.o_layers[0][0]
+    act = (*o0[0:4], *([0] * 12))
+    nxt = (*o0[4:16], *([0] * 4))
+
+    def is_act(a: int) -> int:
+        return mgr.bv_eq_const(act, a)
+
+    def none_of(acts: Iterable[int]) -> int:
+        acc = 1
+        for a in acts:
+            acc = mgr.and_(acc, is_act(a) ^ 1)
+        return acc
+
+    def implies(p: int, q: int) -> int:
+        return mgr.or_(p ^ 1, q)
+
+    def all_(*xs: int) -> int:
+        acc = 1
+        for x in xs:
+            acc = mgr.and_(acc, x)
+        return acc
+
+    def any_(*xs: int) -> int:
+        return all_(*(x ^ 1 for x in xs)) ^ 1
+
+    def state_in(vals: Iterable[int]) -> int:
+        return any_(0, *(mgr.bv_eq_const((*s6, *([0] * 10)), v) for v in vals))
+
+    def field_in(lsb: int, width: int, vals: Iterable[int]) -> int:
+        return any_(0, *(all_(*(port[lsb + i] if (v >> i) & 1 else port[lsb + i] ^ 1 for i in range(width))) for v in vals))
+
+    stale = port[12 + BIT_CAMERA_STALE]
+    wall_free = mgr.and_(port[12 + BIT_WALL_NEAR], port[12 + BIT_CAN_IN_PUSHER] ^ 1)
+    live = stale ^ 1
+    a_vis, b_vis = port[0], port[6]
+    a_left, a_right = field_in(1, 3, range(4, 8)), field_in(1, 3, range(0, 4))
+    a_near, a_far1 = field_in(4, 2, [0]), field_in(4, 2, [1, 2, 3])
+    props = {
+        "valid_action_range": mgr.bv_ult(act, mgr.bv_const(13)),
+        "camera_stale_stop": implies(stale, is_act(ACTION_STOP)),
+        "wall_near_guard": implies(wall_free, none_of((ACTION_FORWARD, ACTION_ARC_LEFT, ACTION_ARC_RIGHT))),
+        "head_stays_centred_never_strafes": none_of(
+            (ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN, ACTION_STRAFE_LEFT, ACTION_STRAFE_RIGHT)
+        ),
+        "state_closed_and_bounded": mgr.bv_ult(nxt, mgr.bv_const(64)),
+        "done_never_moves": implies(state_in(DONE_ST), is_act(ACTION_STOP)),
+        "done_latches_while_goal_B_seen": implies(
+            all_(state_in((*DONE_ST, DONE_SEARCH)), b_vis, live), all_(mgr.bv_eq_const(nxt, DONE), is_act(ACTION_STOP))
+        ),
+        "approach_A_arcs_towards_goal": all_(
+            implies(all_(state_in(APP_A), live, wall_free ^ 1, a_vis, a_far1, a_left), is_act(ACTION_ARC_LEFT)),
+            implies(all_(state_in(APP_A), live, wall_free ^ 1, a_vis, a_far1, a_right), is_act(ACTION_ARC_RIGHT)),
+        ),
+        "near_goal_A_turns_to_B": implies(
+            all_(state_in(A_SEEKERS), live, a_vis, a_near), mgr.bv_eq_const(nxt, TURN_B)
+        ),
+        "exact_rule_spec_4194304": mgr.bv_eq(o0, _bv_from_rules(mgr, state, port, next_state_rules, action_rules)),
+    }
+    theorems = {}
+    for name, p in props.items():
+        r = prove(mgr, p)
+        theorems[name] = {"status": r.status, "tier": r.tier, "vars": r.cone_vars, "gates": r.cone_gates, "time_sec": r.time_sec}
+    return {"all_proved": all(t["status"] == "PROVED" for t in theorems.values()), "theorems": theorems,
+            "total_state_port_pairs_proved": 64 * 65536}
+
+
+# =====================================================================================================
+# 4) Bauen + Export
+# =====================================================================================================
+def build_and_export_home(out_dir: Path, name: str, export_c99: bool = True, check_scalar: bool = True,
+                          provenet_root: Path | None = None) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    nxt, act = build_home_tables()
+    mism = check_rules_against_scalar(nxt, act) if check_scalar else None
+    if mism:
+        raise AssertionError(f"home rule table differs from eval_home_scalar on {mism} pairs")
+    genome, ticks, comp = compile_fsm_v2(provenet_root, next_state_rules, action_rules)
+    formal = verify_home_formal(genome, ticks, provenet_root)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    npz_path = out / f"{name}.npz"
+    np.savez_compressed(npz_path, next_state=nxt, action=act, initial_state=np.uint8(0), num_states=np.uint8(64),
+                        code_version=np.asarray("h0"), name=np.asarray(name))
+    np.save(out / f"{name}_genome.npy", genome)
+    c99 = None
+    if export_c99:
+        c99 = export_hexapush_fsm_c99_and_verify(
+            genome=genome, ticks=ticks, nxt_table=nxt, act_table=act, out_c_path=out / f"{name}.c",
+            func_name=f"hexapush_provenet_{FSM_NAME}", provenet_root=provenet_root,
+        )
+    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "states_used": list(USED),
+            "rules_vs_scalar_mismatches_4194304": mism, "compile": comp, "formal_verification": formal, "c99": c99,
+            "total_time_sec": float(time.perf_counter() - t0)}
+    (out / f"{name}_cert.json").write_text(json.dumps(cert, indent=2), encoding="utf-8")
+    return {**cert, "next_state": nxt, "action": act}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="HexaPush Heim-FSM h1 (Code h0) bauen, beweisen, exportieren")
+    ap.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "exports")
+    ap.add_argument("--name", default="hexapush_home_h1")
+    ap.add_argument("--n-mid", type=int, default=5)
+    ap.add_argument("--no-c99", action="store_true")
+    ap.add_argument("--no-scalar-check", action="store_true")
+    args = ap.parse_args()
+    configure(args.n_mid)
+    has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
+    res = build_and_export_home(args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc,
+                                check_scalar=not args.no_scalar_check)
+    comp, formal = res["compile"], res["formal_verification"]
+    print(f"[home {FSM_NAME}] n_mid={N_MID} ticks={comp['ticks']} rules next/act={comp['next_state_rules_expanded']}/"
+          f"{comp['action_rules_expanded']} scalar_mismatches={res['rules_vs_scalar_mismatches_4194304']} "
+          f"proved={sum(t['status'] == 'PROVED' for t in formal['theorems'].values())}/{len(formal['theorems'])}")
+    for k, t in formal["theorems"].items():
+        print(f"  {t['status']:8s} {k}")
+    if res["c99"] is not None:
+        print(f"[c99] mismatches={res['c99'].get('mismatches')}/4194304")
+
+
+if __name__ == "__main__":
+    main()

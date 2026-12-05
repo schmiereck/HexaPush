@@ -434,3 +434,33 @@ def test_hexapush_fsm_v5b_grace_keeps_arcing_before_backing_up_17_of_17() -> Non
         v2.configure_near_side(False)
         v2.configure_lost_recovery(False)
         v2.configure_scan(4)
+
+
+def test_hexapush_home_h1_rules_scenario_and_formal_10_of_10() -> None:
+    """Heim-FSM h1 (Code h0): Regeltabelle == Referenz (Stichprobe), Ablauf A -> Wende -> B -> Zaehlen -> STOP, 10/10."""
+    import provenet.hexapush_home_fsm as h
+
+    h.configure(6)
+    nxt, act = h.build_home_tables()
+    rng = np.random.default_rng(29)
+    for s, pw in zip(rng.integers(0, 64, 20000), rng.integers(0, 65536, 20000)):
+        assert h.eval_home_scalar(int(s), int(pw)) == (int(nxt[s, pw]), int(act[s, pw]))
+
+    def a(sect: int, dist: int) -> int:
+        return 1 | (sect << 1) | (dist << 4)
+
+    def b(sect: int, dist: int) -> int:
+        return (1 | (sect << 1) | (dist << 4)) << 6
+
+    seq = [0, 0, a(4, 2), a(3, 1), 0, a(3, 0), 0, 0, b(4, 3), b(3, 3), b(4, 2), 0, b(3, 2), 0, 0, 0, 0, b(4, 2)]
+    state, acts = 0, []
+    for pw in seq:
+        acts.append(int(act[state, pw]))
+        state = int(nxt[state, pw])
+    assert acts == [12, 3, 5, 6, 1, 3, 3, 3, 5, 6, 5, 1, 6, 1, 1, 1, 1, 0]  # 6 Zaehlschritte, dann STOP
+    assert state == h.DONE
+    assert int(act[h.APP_A[0], a(4, 2) | (1 << 12)]) == 2  # blockiert -> ausweichen (zurueck)
+    genome, ticks, comp = h.compile_fsm_v2(None, h.next_state_rules, h.action_rules)
+    assert comp["sample_mismatches"] == 0
+    formal = h.verify_home_formal(genome, ticks)
+    assert formal["all_proved"] is True and len(formal["theorems"]) == 10

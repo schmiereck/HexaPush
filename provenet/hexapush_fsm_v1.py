@@ -217,6 +217,13 @@ _CODE_FIELDS = {  # name -> (lsb, width)
     "wall": (12 + BIT_WALL_NEAR, 1),
     "stale": (12 + BIT_CAMERA_STALE, 1),
     "cip": (12 + BIT_CAN_IN_PUSHER, 1),
+    # Heim-Code h0 (NetResearch hexa_home): Tor A (Aufgaben-Tor) / Tor B
+    "a_vis": (0, 1),
+    "a_sect": (1, 3),
+    "a_dist": (4, 2),
+    "b_vis": (6, 1),
+    "b_sect": (7, 3),
+    "b_dist": (10, 2),
 }
 
 HOLD = -1  # next_state-Wert "Zustand halten"

@@ -396,15 +396,17 @@ def _expanded(rules: list[Rule]) -> list[tuple[int, int, int, int, int]]:
     return [(cm, cp, sm, sp, r.value) for r in rules for cm, cp, sm, sp in expand_rule(r)]
 
 
-def build_fsm_v2_tables() -> tuple[np.ndarray, np.ndarray]:
+def build_fsm_v2_tables(ns_rules: Any = None, act_rules: Any = None) -> tuple[np.ndarray, np.ndarray]:
+    ns_rules = ns_rules or next_state_rules
+    act_rules = act_rules or action_rules
     ports = np.arange(65536, dtype=np.int32)[None, :]
     states = np.arange(64, dtype=np.int32)[:, None]
     nxt = np.broadcast_to(states + 1, (64, 65536)).copy()
-    for cm, cp, sm, sp, val in _expanded(next_state_rules()):
+    for cm, cp, sm, sp, val in _expanded(ns_rules()):
         hit = ((ports & cm) == cp) & ((states & sm) == sp)
         nxt = np.where(hit, states if val == HOLD else val, nxt)
     act = np.full((64, 65536), ACTION_TURN_LEFT, dtype=np.int32)
-    for cm, cp, sm, sp, val in _expanded(action_rules()):
+    for cm, cp, sm, sp, val in _expanded(act_rules()):
         hit = ((ports & cm) == cp) & ((states & sm) == sp)
         act = np.where(hit, val, act)
     act = _shield_tables(act, np.broadcast_to(ports, (64, 65536)))
@@ -428,7 +430,11 @@ def check_rules_against_scalar(nxt: np.ndarray, act: np.ndarray, states: Iterabl
 # =====================================================================================================
 # 3) Compiler nach Ring1D(4)
 # =====================================================================================================
-def compile_fsm_v2(provenet_root: Path | None = None) -> tuple[np.ndarray, int, dict[str, Any]]:
+def compile_fsm_v2(
+    provenet_root: Path | None = None, ns_rules: Any = None, act_rules: Any = None
+) -> tuple[np.ndarray, int, dict[str, Any]]:
+    ns_rules = ns_rules or next_state_rules
+    act_rules = act_rules or action_rules
     pn = _import_provenet_core(provenet_root)
     Op, Src, enc = pn["Op"], pn["Src"], pn["encode_instruction"]
     b = pn["_Ring4Builder"]()
@@ -441,7 +447,7 @@ def compile_fsm_v2(provenet_root: Path | None = None) -> tuple[np.ndarray, int, 
     b.tick(w1=enc(Op.SET_ONE))
     b.tick(w0=enc(Op.ADD, Src.O, 0, Src.N0, 0))
     n_next = 0
-    for cm, cp, sm, sp, val in _expanded(next_state_rules()):
+    for cm, cp, sm, sp, val in _expanded(ns_rules()):
         _emit_cond_match_to_c1(b, Op, Src, enc, cm, cp, sm, sp)
         if val == HOLD:
             _emit_set_c0_masked_state_if_c1(b, Op, Src, enc)
@@ -454,7 +460,7 @@ def compile_fsm_v2(provenet_root: Path | None = None) -> tuple[np.ndarray, int, 
     b.emit_build_const_c1_using_c2_one(ACTION_TURN_LEFT)
     b.tick(w0=enc(Op.OR, Src.O, 0, Src.N0, 0))
     n_act = 0
-    for cm, cp, sm, sp, val in _expanded(action_rules()):
+    for cm, cp, sm, sp, val in _expanded(act_rules()):
         _emit_cond_match_to_c1(b, Op, Src, enc, cm, cp, sm, sp)
         _emit_set_low4_act_if_c1(b, Op, Src, enc, val)
         n_act += 1
@@ -464,7 +470,7 @@ def compile_fsm_v2(provenet_root: Path | None = None) -> tuple[np.ndarray, int, 
     ticks = len(b.rows)
     genome = np.asarray(b.rows, dtype=np.uint16).T[:, None, :].copy()
 
-    exp_nxt, exp_act = build_fsm_v2_tables()
+    exp_nxt, exp_act = build_fsm_v2_tables(ns_rules, act_rules)
     rng = np.random.default_rng(42)
     ports = np.concatenate(
         [np.array([0x0000, 0x0001, 0x0401, 0x0801, 0x0C01, 0x0C09, 0x0400, 0x1000, 0x2000, 0x4000, 0x4401,
@@ -492,7 +498,10 @@ def compile_fsm_v2(provenet_root: Path | None = None) -> tuple[np.ndarray, int, 
 # =====================================================================================================
 # 4) Formale Beweise
 # =====================================================================================================
-def _bv_from_rules(mgr: Any, state_bv: Any, port_bv: Any) -> Any:
+def _bv_from_rules(mgr: Any, state_bv: Any, port_bv: Any, ns_rules: Any = None, act_rules: Any = None) -> Any:
+    ns_rules = ns_rules or next_state_rules
+    act_rules = act_rules or action_rules
+
     def lit(bv: Any, mask: int, pat: int) -> int:
         acc = 1
         for i in range(16):
@@ -502,11 +511,11 @@ def _bv_from_rules(mgr: Any, state_bv: Any, port_bv: Any) -> Any:
 
     st6 = (*state_bv[:6], *([0] * 10))
     nxt = mgr.bv_add(st6, mgr.bv_const(1))
-    for cm, cp, sm, sp, val in _expanded(next_state_rules()):
+    for cm, cp, sm, sp, val in _expanded(ns_rules()):
         cond = mgr.and_(lit(port_bv, cm, cp), lit(st6, sm, sp))
         nxt = mgr.bv_mux(cond, st6 if val == HOLD else mgr.bv_const(val), nxt)
     act = mgr.bv_const(ACTION_TURN_LEFT)
-    for cm, cp, sm, sp, val in _expanded(action_rules()):
+    for cm, cp, sm, sp, val in _expanded(act_rules()):
         cond = mgr.and_(lit(port_bv, cm, cp), lit(st6, sm, sp))
         act = mgr.bv_mux(cond, mgr.bv_const(val), act)
 
