@@ -226,6 +226,8 @@ def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
     if st in B_SEEKERS:
         if (st in APP_BX or st in B_PEND) and wall_free:
             if b_vis and b_dist <= 2:
+                if CLOSE_CONFIRM and st != B_PEND[-1]:
+                    return out(_b_bin2_next(st), ACTION_STOP)
                 return out(DONE, ACTION_STOP)
             return out(ESC_B[0], ACTION_BACKWARD)
         if b_vis:
@@ -310,7 +312,12 @@ def next_state_rules() -> list[Rule]:
           if B_PEND else []),
         _rule(BACKUP, "B too close -> back up", states=CLOSE_FROM, b_vis=1, b_dist=(0, 1)),
         _rule(ESC_B[0], "approach B blocked -> evade", states=(*APP_BX, *B_PEND), **W),
-        _rule(DONE, "blocked with B within 0.90 m -> done", states=(*APP_BX, *B_PEND), b_vis=1, b_dist=(0, 1, 2), **W),
+        *([_rule(B_PEND[0], "blocked, B within 0.90 m, first read -> stand and confirm", states=APP_BX, b_vis=1,
+                 b_dist=(0, 1, 2), **W)]
+          + [_rule(q + 1, "blocked, B within 0.90 m again -> confirm on", states=[q], b_vis=1, b_dist=(0, 1, 2), **W)
+             for q in B_PEND[:-1]] if CLOSE_CONFIRM else []),
+        _rule(DONE, "blocked with B within 0.90 m -> done", states=B_PEND[-1:] if CLOSE_CONFIRM else (*APP_BX, *B_PEND),
+              b_vis=1, b_dist=(0, 1, 2), **W),
         _rule(FIND_B_R, "evade B done -> search B turning right", states=[ESC_B[-1]]),
         # Zaehlen
         _rule(DONE, "count done", states=[COUNT[-1]]),
@@ -553,6 +560,8 @@ def verify_home_formal(genome: np.ndarray, ticks: int, provenet_root: Path | Non
         early = [q for q in B_SEEKERS if q != B_PEND[-1]]
         props["close_B_backs_up_only_after_confirm"] = implies(
             all_(state_in(early), b_close_c), mgr.bv_eq_const(nxt, BACKUP) ^ 1)
+        # Lauf 19: auch an der Bande nie 'fertig' aus einem einzelnen B-Bild
+        props["done_from_B_search_only_after_confirm"] = implies(state_in(early), mgr.bv_eq_const(nxt, DONE) ^ 1)
     theorems = {}
     for name, p in props.items():
         r = prove(mgr, p)

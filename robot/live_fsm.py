@@ -160,6 +160,8 @@ def main() -> None:
     ap.add_argument("--release-steps", type=int, default=3, help="BACKWARD-Schritte zwischen Fang und Heimweg")
     ap.add_argument("--capture-done", type=int, default=3, help="Schritte in Folge Dose im Schieber + STOP = gefangen")
     ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
+    ap.add_argument("--home-without-capture", action="store_true",
+                    help="Heimweg auch, wenn die Dose bis --steps nicht gefangen wurde (Standard: dann Ende, Lauf 19)")
     args = ap.parse_args()
     if args.home_only and args.home_npz is None:
         ap.error("--home-only braucht --home-npz")
@@ -176,6 +178,7 @@ def main() -> None:
     total_steps = (0 if args.home_only else args.steps) + (
         (0 if args.home_only else args.release_steps) + args.home_steps if home is not None else 0)
     capt_run, release_left = 0, args.release_steps
+    capture_failed = False
 
     def amount_tab(z: Any) -> tuple[np.ndarray | None, float]:
         if z is not None and "amount" in z.files:
@@ -249,7 +252,10 @@ def main() -> None:
             if phase == "capture" and home is not None:
                 cip = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
                 capt_run = capt_run + 1 if (cip and prop == ACTION_STOP) else 0
-                if capt_run >= args.capture_done or step + 1 == args.steps:
+                if not cip and step + 1 == args.steps and not args.home_without_capture:
+                    print(f"[live_fsm] Dose nach {args.steps} Schritten nicht gefangen -> kein Heimweg, Ende")
+                    capture_failed = True
+                elif capt_run >= args.capture_done or step + 1 == args.steps:
                     phase = "release" if args.release_steps > 0 else "home"
                     if phase == "home":
                         nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
@@ -288,6 +294,10 @@ def main() -> None:
             if quit_req:
                 act = ACTION_STOP
                 reason = "manual_stop"
+            elif capture_failed:
+                quit_req = True
+                act = ACTION_STOP
+                reason = "capture_failed"
 
             last = quit_req or step + 1 == total_steps
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
