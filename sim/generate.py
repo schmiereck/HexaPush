@@ -72,7 +72,8 @@ def run_episode(sim: HexaPushSim, policy, task_id=None, shield=True) -> tuple[di
 
 def _worker(args):
     seed, n, policy, out_dir, max_steps, shield, spec, can_look, scene_look = args
-    look = dict(can_bands_p=0.7, can_light_lid_p=0.5) if can_look else {}
+    # helle Deckel aus (Nutzer 2026-12-05: alle echten Dosen haben Deckel in Dosenfarbe); Baender bleiben
+    look = dict(can_bands_p=0.7, can_light_lid_p=0.0) if can_look else {}
     if scene_look:
         look.update(clutter_p=0.8, goal_look_p=0.8)
     rand = Randomization(**look)
@@ -105,7 +106,7 @@ def main():
     ap.add_argument("--out", default="data/episodes/s1")
     ap.add_argument("--no-shield", action="store_true")
     ap.add_argument("--spec", choices=list(SIM_SPECS), default=SIM_SPEC_VERSION)
-    ap.add_argument("--can-look", action="store_true", help="zufaellige Baender und helle Deckel an den Dosen")
+    ap.add_argument("--can-look", action="store_true", help="zufaellige Baender an den Dosen (Deckel in Dosenfarbe)")
     ap.add_argument("--scene-look", action="store_true",
                     help="Stoerobjekte ausserhalb der Bande (p 0,8) und zufaelliges Aussehen der Tor-Tafeln (p 0,8)")
     a = ap.parse_args()
