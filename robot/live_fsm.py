@@ -78,6 +78,34 @@ LOCOMOTION = frozenset(
     }
 )
 
+# Spiegeln (Nutzer 2026-12-05): Suchrichtung je Phase wechseln, ohne Netze oder Bilder zu aendern.
+# Das bewiesene Netz sieht ein links-rechts gespiegeltes Codewort; seine Aktion wird zurueckgespiegelt.
+# Exakt, weil Sektoren (45 Grad, Grenze geradeaus zwischen 3 und 4) symmetrisch sind: s -> 7 - s.
+_SWAP = np.arange(13)
+for _a, _b in ((ACTION_TURN_LEFT, ACTION_TURN_RIGHT), (ACTION_ARC_LEFT, ACTION_ARC_RIGHT),
+               (ACTION_STRAFE_LEFT, ACTION_STRAFE_RIGHT), (9, 10)):  # 9/10 = LOOK_LEFT/LOOK_RIGHT
+    _SWAP[_a], _SWAP[_b] = _b, _a
+
+
+def _mirror_ports(kind: str) -> np.ndarray:
+    """Permutation port -> gespiegelter Port (code_v0 fuer 'capture', h0 fuer 'home'); Sicherheitsbits unveraendert."""
+    p = np.arange(65536, dtype=np.int64)
+    if kind == "capture":
+        sect = 7 - ((p >> 1) & 7)
+        goal = 3 - ((p >> 8) & 3)
+        pan = (p >> 10) & 3
+        pan = np.where(pan == 1, 2, np.where(pan == 2, 1, pan))
+        sect = np.where(p & 1, sect, 0)            # Bits 1-6 sind 0, wenn die Dose nicht sichtbar ist
+        goal = np.where((p >> 7) & 1, goal, 0)     # Bits 8-9 sind 0 ohne Tor
+        return (p & ~np.int64(0x0F0E)) | (sect << 1) | (goal << 8) | (pan << 10)
+    a_sect = np.where(p & 1, 7 - ((p >> 1) & 7), 0)
+    b_sect = np.where((p >> 6) & 1, 7 - ((p >> 7) & 7), 0)
+    return (p & ~np.int64(0x038E)) | (a_sect << 1) | (b_sect << 7)
+
+
+MIRROR_PORT = {"capture": _mirror_ports("capture"), "home": _mirror_ports("home")}
+
+
 NETRESEARCH_ROOT = Path(r"C:\Users\thomas\Projekte\NetResearch")
 AUTHKEY = b"netresearch-live"
 WINDOW = "HexaPush live FSM (ESC/x = Stop)"
@@ -151,6 +179,9 @@ def main() -> None:
     ap.add_argument("--settle", type=float, default=1.0,
                     help="Zusaetzliche Pause in s, bevor die Beine nach einer Kopfbewegung anlaufen "
                          "(Stromspitzen entzerren; Laeufe 21-23: Pi-Neustart durch Unterspannung)")
+    ap.add_argument("--mirror", choices=["alternate", "off", "on"], default="alternate",
+                    help="alternate: jede Phase (Fang, Heimweg) andere Drehrichtung, Start zufaellig bzw. Gegenteil "
+                         "des letzten Laufs (Zuleitung verdrillt nicht, beide Richtungen in den Daten)")
     ap.add_argument("--dry-run", action="store_true", help="Roboter faehrt nicht (immer STOP)")
     ap.add_argument("--gru", action="store_true", help="GRU-Vorschlag von NetResearch mit aufzeichnen")
     ap.add_argument("--port", type=int, default=6071)
@@ -182,6 +213,15 @@ def main() -> None:
         (0 if args.home_only else args.release_steps) + args.home_steps if home is not None else 0)
     capt_run, release_left = 0, args.release_steps
     capture_failed = False
+    mirror_file = args.out_dir / "last_mirror.txt"
+    if args.mirror == "alternate":
+        try:
+            mirror = mirror_file.read_text().strip() != "1"
+        except OSError:
+            mirror = bool(np.random.default_rng().integers(2))
+    else:
+        mirror = args.mirror == "on"
+    print(f"[live_fsm] Start-Phase {'gespiegelt (sucht rechts herum)' if mirror else 'normal (sucht links herum)'}")
 
     def amount_tab(z: Any) -> tuple[np.ndarray | None, float]:
         if z is not None and "amount" in z.files:
@@ -201,6 +241,7 @@ def main() -> None:
     tracker = SafetyTrackerV2()
     codes: list[int] = []
     phases: list[str] = []
+    mirrors: list[bool] = []
     amounts: list[float] = []
     states: list[int] = []
     proposed: list[int] = []
@@ -237,20 +278,25 @@ def main() -> None:
                 gru = int(_call(conn, {"op": "hexa_gru_act"}, dict(arrs, prev=np.array([prev_exec_gru], np.int64)))[1]["act"][0])
 
             port = code | (sb << 12)
+            port_fsm = int(MIRROR_PORT["home" if phase == "home" else "capture"][port]) if mirror else port
             state_in = state
+            mirror_in = mirror
             phase_in = phase
             if phase == "release":
                 prop = ACTION_BACKWARD
                 release_left -= 1
                 if release_left <= 0:
                     phase = "home"
+                    mirror = (not mirror) if args.mirror == "alternate" else mirror
                     nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
                     amt_tab, amt_unit = amount_tab(home)
                 cycles = 1.0
             else:
-                prop = int(act_tab[state_in, port])
-                cycles = float(amt_tab[state_in, port]) * amt_unit if amt_tab is not None else 1.0
-                state = int(nxt_tab[state_in, port])
+                prop = int(act_tab[state_in, port_fsm])
+                if mirror_in:
+                    prop = int(_SWAP[prop])
+                cycles = float(amt_tab[state_in, port_fsm]) * amt_unit if amt_tab is not None else 1.0
+                state = int(nxt_tab[state_in, port_fsm])
             act = apply_safety_shield_v1(prop, sb)
             if phase == "capture" and home is not None:
                 cip = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
@@ -261,6 +307,7 @@ def main() -> None:
                 elif capt_run >= args.capture_done or step + 1 == args.steps:
                     phase = "release" if args.release_steps > 0 else "home"
                     if phase == "home":
+                        mirror = (not mirror) if args.mirror == "alternate" else mirror
                         nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
                         amt_tab, amt_unit = amount_tab(home)
             if args.dry_run:
@@ -274,7 +321,7 @@ def main() -> None:
                             f"pan_b={(code >> 10) & 3}  safety 0b{sb:04b}")
             lines = [
                 f"{mode} {phase_in} step {step:02d}/{total_steps} t={time.monotonic() - t0:5.1f}s  task {args.task}  "
-                f"state {state_in:2d}->{state:2d}",
+                f"state {state_in:2d}->{state:2d}" + ("  MIRROR" if mirror_in else ""),
                 code_txt,
                 f"fsm {ACTION_NAMES[prop]} -> exec {ACTION_NAMES[act]}" + (f" x{cycles:.2f}" if cycles != 1.0 else "")
                 + (f"   gru {ACTION_NAMES[gru] if 0 <= gru < 13 else gru}" if args.gru else ""),
@@ -306,6 +353,7 @@ def main() -> None:
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
             codes.append(code)
             phases.append(phase_in)
+            mirrors.append(mirror_in)
             states.append(state_in)
             proposed.append(prop)
             amounts.append(cycles)
@@ -376,9 +424,13 @@ def main() -> None:
         dt_sec=np.asarray(float(args.dt)),
         phase=np.asarray(phases),
         amount_cycles=np.asarray(amounts, np.float32),
+        mirror=np.asarray(mirrors, bool),
         home_npz=np.asarray(str(args.home_npz) if args.home_npz is not None else ""),
     )
     np.savez_compressed(npz_path, **payload)
+    if args.mirror == "alternate" and mirrors and not args.dry_run:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        mirror_file.write_text("1" if mirrors[-1] else "0")
     print(f"[live_fsm] episode -> {npz_path}")
 
     if frames_bgr:

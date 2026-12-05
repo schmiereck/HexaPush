@@ -103,18 +103,26 @@ CLOSE_PUSH = 4
 FSM_VERSION = "v2"
 
 
-def configure_lost_recovery(on: bool = True, close_push: int = 4) -> None:
+LOOK_DOWN_FIRST = False
+
+
+def configure_lost_recovery(on: bool = True, close_push: int = 4, look_down: bool = False) -> None:
     """v3: Dose nach Annaeherung verloren -> FORWARD x4 (~13 cm), BACKWARD x4, dann Kopfsuche neu (Zustand 0).
 
     close_push != 4 (v4): nah verloren -> FORWARD x close_push, BACKWARD x (8 - close_push); fern bleibt 4/4.
     """
-    global CLOSE_PLAN, FAR_PLAN, LOST_RECOVERY, FSM_VERSION, CLOSE_PUSH
+    global CLOSE_PLAN, FAR_PLAN, LOST_RECOVERY, FSM_VERSION, CLOSE_PUSH, LOOK_DOWN_FIRST
+    LOOK_DOWN_FIRST = bool(look_down) and bool(on)
+    if LOOK_DOWN_FIRST and not 1 <= close_push <= 7:
+        raise ValueError("look_down: close_push in 1..7")
     if not 0 <= close_push <= 8:
         raise ValueError("close_push muss in 0..8 liegen")
     LOST_RECOVERY = bool(on)
     CLOSE_PUSH = close_push if on else 4
     if on:
         CLOSE_PLAN = (_F,) * CLOSE_PUSH + (_B,) * (8 - CLOSE_PUSH)
+        if LOOK_DOWN_FIRST:  # v6 (Live 19-26): Dose nah verloren -> erst Kopf senken (Dose unter dem Bildrand), dann schieben
+            CLOSE_PLAN = (ACTION_LOOK_DOWN,) + (_F,) * CLOSE_PUSH + (_B,) * (7 - CLOSE_PUSH)
         FAR_PLAN = (_F, _F, _F, _F, _B, _B, _B, _B)
         FSM_VERSION = "v3" if CLOSE_PUSH == 4 else "v4"
     else:
@@ -166,7 +174,7 @@ def configure_near_side(on: bool = True, dists: tuple[int, ...] = (1,), back: in
     CAPT_MEM = (*CLOSE_MEM, *SIDE_GRACE_MEM, *SIDE_BACK_MEM)
     CAPT_ELIGIBLE = (*CAPTURE, *CAPT_MEM)
     if on:
-        FSM_VERSION = "v5b" if SIDE_GRACE else "v5"
+        FSM_VERSION = ("v5b" if SIDE_GRACE else "v5") + ("d" if LOOK_DOWN_FIRST else "")
 SCAN_LEFT = range(0, 4)
 SCAN_LEFT_HOME = 4
 SCAN_RIGHT = range(5, 9)
@@ -649,8 +657,8 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
             return all_(*(x ^ 1 for x in xs)) ^ 1
 
         far_mem = all_(ahead_mem, s6[3])  # 40..47
-        close_push = any_(0, *(state_is(ST_MEM_CLOSE + a) for a in range(CLOSE_PUSH)))
-        close_back = any_(0, *(state_is(ST_MEM_CLOSE + a) for a in range(CLOSE_PUSH, 8)))
+        close_push = any_(0, *(state_is(ST_MEM_CLOSE + a) for a, x in enumerate(CLOSE_PLAN) if x == _F))
+        close_back = any_(0, *(state_is(ST_MEM_CLOSE + a) for a, x in enumerate(CLOSE_PLAN) if x == _B))
         push = any_(close_push, all_(far_mem, s6[2] ^ 1))
         back = any_(close_back, all_(far_mem, late))
         props["lost_target_backs_up_then_rescans"] = all_(
@@ -658,6 +666,10 @@ def verify_fsm_v2_formal(genome: np.ndarray, ticks: int, provenet_root: Path | N
             implies(all_(push, c_vis ^ 1, live, no_capt, pan_nz ^ 1, wall_free ^ 1), is_act(ACTION_FORWARD)),
             implies(all_(ahead_mem, s6[0], s6[1], s6[2], c_vis ^ 1, live, no_capt), mgr.bv_eq_const(nxt, 0)),
         )
+    if LOOK_DOWN_FIRST:
+        props["close_loss_looks_down_first"] = implies(
+            all_(state_is(ST_MEM_CLOSE), c_vis ^ 1, live, no_capt, pan_nz ^ 1, wall_free ^ 1, port[12 + BIT_SERVO_LIMIT] ^ 1),
+            is_act(ACTION_LOOK_DOWN))
     if NEAR_SIDE:
         def any_n(*xs: int) -> int:
             return all_(*(x ^ 1 for x in xs)) ^ 1
@@ -731,6 +743,7 @@ def build_and_export_fsm_v2(
         "fsm_version": FSM_VERSION,
         "lost_recovery": LOST_RECOVERY,
         "close_push": CLOSE_PUSH,
+        "look_down_first": LOOK_DOWN_FIRST,
         "near_side": {"on": NEAR_SIDE, "dists": list(NEAR_SIDE_DISTS), "back": SIDE_BACK, "grace": SIDE_GRACE, "pan_entry_age": PAN_ENTRY},
         "memory_plan": {"close": list(CLOSE_PLAN), "far": list(FAR_PLAN)},
         "scan_steps_per_side": len(SCAN_LEFT),
@@ -766,11 +779,12 @@ def main() -> None:
     ap.add_argument("--near-side-dists", default="1", help="Distanzklassen fuer --near-side, z. B. 1 oder 0,1")
     ap.add_argument("--side-back", type=int, default=2, help="BACKWARD-Schritte vor dem Drehen (v5)")
     ap.add_argument("--side-grace", type=int, default=0, help="v5b: Fehlbilder mit weiterem Bogen zur Seite vor dem Zurueckgehen")
+    ap.add_argument("--look-down", action="store_true", help="v6: Dose nah verloren -> zuerst LOOK_DOWN, dann schieben")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
     configure_scan(args.scan_steps)
-    configure_lost_recovery(args.lost_recovery, args.close_push)
+    configure_lost_recovery(args.lost_recovery, args.close_push, args.look_down)
     configure_near_side(args.near_side, tuple(int(x) for x in args.near_side_dists.split(",")), args.side_back, args.side_grace)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_fsm_v2(
