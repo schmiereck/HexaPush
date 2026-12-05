@@ -71,11 +71,13 @@ def run_episode(sim: HexaPushSim, policy, task_id=None, shield=True) -> tuple[di
 
 
 def _worker(args):
-    seed, n, policy, out_dir, max_steps, shield, spec, can_look, scene_look = args
+    seed, n, policy, out_dir, max_steps, shield, spec, can_look, scene_look, real_look = args
     # helle Deckel aus (Nutzer 2026-12-05: alle echten Dosen haben Deckel in Dosenfarbe); Baender bleiben
     look = dict(can_bands_p=0.7, can_light_lid_p=0.0) if can_look else {}
-    if scene_look:
+    if scene_look or real_look:
         look.update(clutter_p=0.8, goal_look_p=0.8)
+    if real_look:
+        look.update(real_look_p=0.9, camera_look=True)
     rand = Randomization(**look)
     cfg = SimConfig(max_steps=max_steps, spec=spec, rand=rand)
     sim = HexaPushSim(cfg, seed=seed)
@@ -109,11 +111,14 @@ def main():
     ap.add_argument("--can-look", action="store_true", help="zufaellige Baender an den Dosen (Deckel in Dosenfarbe)")
     ap.add_argument("--scene-look", action="store_true",
                     help="Stoerobjekte ausserhalb der Bande (p 0,8) und zufaelliges Aussehen der Tor-Tafeln (p 0,8)")
+    ap.add_argument("--real-look", action="store_true",
+                    help="wie --scene-look, dazu Raumwaende mit Muster, nahe Moebel, fremde Dosen (p 0,9) und Kamera-"
+                         "Aussehen (Unschaerfe, Doppelbild, Belichtung, Farbstich, Rauschen, JPEG)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     per = [a.episodes // a.workers + (i < a.episodes % a.workers) for i in range(a.workers)]
-    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield, a.spec, a.can_look, a.scene_look) for i, n in enumerate(per) if n > 0]
+    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield, a.spec, a.can_look, a.scene_look, a.real_look) for i, n in enumerate(per) if n > 0]
     t0 = time.time()
     if a.workers > 1:
         with Pool(a.workers) as p:

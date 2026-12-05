@@ -18,7 +18,9 @@ Kamerahoehe/-lage, vertikales Sichtfeld, Rumpf- und Schiebermasse, Torzone (Erfo
 
 from __future__ import annotations
 
+import io
 import math
+import re
 from dataclasses import dataclass, field, replace
 
 import mujoco
@@ -95,6 +97,12 @@ class Randomization:
     # Dosen fuer Tor B. 0 = aus (Standard; keine Zufallszuege, Szenen wie bisher). generate --scene-look setzt sie.
     clutter_p: float = 0.0               # je Szene: Wahrscheinlichkeit fuer 2-7 Stoerobjekte knapp ausserhalb der Bande
     goal_look_p: float = 0.0             # je Szene: Tor-Tafeln mit zufaelligem Weiss, Kontrast, Rahmen, Groesse +-5 %
+    # Echtes Aussehen (NetResearch 2026-12-05 nach Live-Laeufen 17-31 und Nutzer): echte Bilder sind verwackelt,
+    # verrauscht, farbstichig; der Hintergrund ist nah und unruhig (Leiter, Stativ, Kommode, Regale, Rollen, Fenster);
+    # auf dem Tisch stehen weitere Dosen (cyan, Blech, beige). 0 / False = aus (Standard, Szenen wie bisher).
+    real_look_p: float = 0.0             # je Szene: gemusterte Raumwaende, nahe Moebel, 0-3 fremde Dosen auf dem Tisch
+    camera_look: bool = False            # je Bild: Bewegungsunschaerfe, Doppelbild, Defokus, Belichtung, Farbstich,
+                                         # Vignette, Rauschen, JPEG (eigener Zufallsstrom, Dynamik unveraendert)
     friction: tuple[float, float] = (0.25, 0.7)
     can_mass: tuple[float, float] = (0.04, 0.20)
     slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
@@ -163,10 +171,9 @@ def _goal_look(rng):
         white = np.clip(w * (1 + rng.normal(0, 0.03, 3)), 0, 1)
         dark = np.clip(rng.uniform(0.02, 0.30) * (1 + rng.normal(0, 0.1, 3)), 0, 1)
         frame = None
-        if rng.random() < 0.5:     # SPEC: optional Cyan- (A) / Magenta-Rahmen (B); sonst schwarz/grau/zufaellig
-            u = rng.random()
-            frame = (np.array((0.1, 0.75, 0.85) if k == 0 else (0.85, 0.15, 0.7)) if u < 0.4 else
-                     np.full(3, rng.uniform(0.05, 0.5)) if u < 0.8 else rng.uniform(0.05, 0.95, 3))
+        if rng.random() < 0.5:     # optional schwarzer / grauer Rand; keine Farbrahmen (Nutzer 2026-12-05: die echte
+            rng.random()           # Zielscheibe hat keinen pinken Rand); Zug bleibt, damit die Folge gleich lang ist
+            frame = np.full(3, rng.uniform(0.05, 0.5))
         fmt = lambda c: f"{c[0]:.3f} {c[1]:.3f} {c[2]:.3f}"  # noqa: E731
         look.append({"white": fmt(white), "dark": fmt(dark), "scale": float(rng.uniform(0.95, 1.05)),
                      "frame": None if frame is None else fmt(frame)})
@@ -223,6 +230,91 @@ def _clutter(rng):
                 g.append(f'<geom type="box" size="{size}" pos="{pos}" rgba="{dark:.3f} {dark:.3f} {dark:.3f} 1"/>')
         g = [s.replace("<geom ", '<geom contype="0" conaffinity="0" ') for s in g]
         out.append(f'  <body name="clutter_{k}" pos="{x:.3f} {y:.3f} 0" euler="0 0 {yaw:.3f}">{"".join(g)}</body>')
+    return out
+
+
+EXTRA_CAN_RGB = ((0.10, 0.60, 0.75), (0.76, 0.76, 0.78), (0.86, 0.78, 0.60), (0.92, 0.92, 0.90), (0.55, 0.35, 0.20))
+
+
+def _wall_textures(rng):
+    """Gemusterte Raumwaende (nur bei real_look): je Wand eine eingebaute Textur mit Zufallsfarben."""
+    tex, mats = [], []
+    for k in range(5):
+        kind = rng.choice(["checker", "gradient", "flat"], p=[0.35, 0.35, 0.3])
+        def col():      # meist Holz, Grau, Weiss, Dunkel wie in den Live-Bildern; selten kraeftige Farbe
+            u = rng.random()
+            if u < 0.35:
+                return np.clip(np.array(WOOD_RGB[int(rng.integers(len(WOOD_RGB)))]) * rng.uniform(0.6, 1.1), 0, 1)
+            if u < 0.85:
+                return np.clip(rng.uniform(0.05, 0.9) * (1 + rng.normal(0, 0.05, 3)), 0, 1)
+            return rng.uniform(0.05, 0.85, 3)
+        c1, c2 = col(), col()
+        f = lambda c: f"{c[0]:.3f} {c[1]:.3f} {c[2]:.3f}"  # noqa: E731
+        tex.append(f'<texture name="rtex{k}" type="cube" builtin="{kind}" rgb1="{f(c1)}" rgb2="{f(c2)}" width="128"'
+                   f' height="128"' + (f' mark="random" random="{rng.uniform(0.0, 0.03):.3f}" markrgb="{f(col())}"'
+                   if rng.random() < 0.3 else '') + '/>')
+        mats.append(f'<material name="rmat{k}" texture="rtex{k}" texrepeat="{rng.uniform(1, 8):.2f} {rng.uniform(1, 8):.2f}"/>')
+    return "<asset>" + "".join(tex + mats) + "</asset>"
+
+
+def _furniture(rng):
+    """Nahe Moebel und Dinge neben dem Tisch (nur Optik, nach den Live-Bildern): Leiter, Stativ, Kommode mit
+    Schubladen, Regal mit Kisten, Rollen, helles Fenster, dunkle Luecke. Auf dem Boden (z = -0.75) oder Tischhoehe."""
+    out = []
+    W = lambda: _rgb(WOOD_RGB[int(rng.integers(len(WOOD_RGB)))], rng, 0.06)  # noqa: E731
+    for k in range(int(rng.integers(3, 9))):
+        side = int(rng.integers(4))
+        d = rng.uniform(0.08, 0.9)
+        if side < 2:
+            x, y = (1 if side == 0 else -1) * (TABLE_X + d), rng.uniform(-TABLE_Y - 0.5, TABLE_Y + 0.5)
+        else:
+            x, y = rng.uniform(-TABLE_X - 0.5, TABLE_X + 0.5), (1 if side == 2 else -1) * (TABLE_Y + d)
+        yaw = math.atan2(-y, -x) + rng.normal(0, 0.4)
+        kind = rng.choice(["ladder", "tripod", "chest", "shelf", "rolls", "window", "void"],
+                          p=[0.18, 0.14, 0.2, 0.18, 0.1, 0.1, 0.1])
+        g, z0 = [], -0.75
+        if kind == "ladder":
+            w, h, c = rng.uniform(0.3, 0.5), rng.uniform(1.0, 1.9), W()
+            for sy in (-1, 1):
+                g.append(f'<geom type="box" size="0.02 0.015 {h / 2:.3f}" pos="0 {sy * w / 2:.3f} {z0 + h / 2:.3f}" rgba="{c} 1"/>')
+            for z in np.arange(z0 + 0.25, z0 + h, rng.uniform(0.22, 0.3)):
+                g.append(f'<geom type="box" size="0.018 {w / 2:.3f} 0.012" pos="0 0 {z:.3f}" rgba="{c} 1"/>')
+        elif kind == "tripod":
+            h, c = rng.uniform(0.8, 1.6), _rgb((0.78, 0.78, 0.80), rng, 0.1)
+            top = z0 + h
+            for a in (0, 2.1, 4.2):
+                fx, fy = 0.35 * math.cos(a), 0.35 * math.sin(a)
+                g.append(f'<geom type="capsule" fromto="{fx:.3f} {fy:.3f} {z0:.3f} 0 0 {top:.3f}" size="0.012" rgba="{c} 1"/>')
+            g.append(f'<geom type="cylinder" size="0.03 0.15" pos="0 0 {top + 0.12:.3f}" rgba="0.1 0.1 0.1 1"/>')
+        elif kind == "chest":
+            w, h, dep, c = rng.uniform(0.4, 0.9), rng.uniform(0.6, 1.2), 0.2, W()
+            g.append(f'<geom type="box" size="{dep:.3f} {w / 2:.3f} {h / 2:.3f}" pos="0 0 {z0 + h / 2:.3f}" rgba="{c} 1"/>')
+            n = int(rng.integers(3, 6))
+            for i in range(n):
+                z = z0 + h * (i + 0.5) / n
+                g.append(f'<geom type="box" size="0.002 {w / 2 - 0.02:.3f} 0.004" pos="{dep + 0.002:.3f} 0 {z0 + h * i / n:.3f}" rgba="0.15 0.1 0.05 1"/>')
+                g.append(f'<geom type="box" size="0.01 0.06 0.008" pos="{dep + 0.01:.3f} {rng.uniform(-w / 4, w / 4):.3f} {z:.3f}" rgba="0.8 0.8 0.82 1"/>')
+        elif kind == "shelf":
+            w, h, c = rng.uniform(0.5, 1.2), rng.uniform(0.8, 1.8), W()
+            for z in np.arange(z0 + 0.3, z0 + h, rng.uniform(0.25, 0.4)):
+                g.append(f'<geom type="box" size="0.15 {w / 2:.3f} 0.01" pos="0 0 {z:.3f}" rgba="{c} 1"/>')
+                for _ in range(int(rng.integers(0, 4))):
+                    bx, by, bz = rng.uniform(0.04, 0.13, 3)
+                    g.append(f'<geom type="box" size="{bx:.3f} {by:.3f} {bz:.3f}" pos="0 {rng.uniform(-w / 2.5, w / 2.5):.3f} {z + 0.01 + bz:.3f}"'
+                             f' rgba="{_rgb(rng.uniform(0.1, 0.95, 3), rng, 0.0)} 1"/>')
+        elif kind == "rolls":
+            z0 = 0.0 if rng.random() < 0.5 else -0.75
+            for i in range(int(rng.integers(1, 4))):
+                g.append(f'<geom type="cylinder" size="0.055 0.05" pos="0 0 {z0 + 0.05 + 0.1 * i:.3f}" rgba="{_rgb((0.93, 0.93, 0.92), rng, 0.04)} 1"/>')
+        elif kind == "window":
+            w, h, b = rng.uniform(0.3, 1.0), rng.uniform(0.3, 0.9), rng.uniform(0.85, 1.0)
+            g.append(f'<geom type="box" size="0.01 {w / 2:.3f} {h / 2:.3f}" pos="0 0 {rng.uniform(0.1, 0.6) + h / 2:.3f}" rgba="{b:.3f} {b:.3f} {b * 0.97:.3f} 1"'
+                     f' material="glow"/>')
+        else:
+            w, h, b = rng.uniform(0.3, 1.0), rng.uniform(0.4, 1.4), rng.uniform(0.0, 0.12)
+            g.append(f'<geom type="box" size="0.01 {w / 2:.3f} {h / 2:.3f}" pos="0 0 {z0 + h / 2:.3f}" rgba="{b:.3f} {b:.3f} {b:.3f} 1"/>')
+        g = [t.replace("<geom ", '<geom contype="0" conaffinity="0" ') for t in g]
+        out.append(f'  <body name="furn_{k}" pos="{x:.3f} {y:.3f} 0" euler="0 0 {yaw:.3f}">{"".join(g)}</body>')
     return out
 
 
@@ -390,6 +482,19 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
         lines[1] = goal_geoms(_goal_look(rng))
     if R.clutter_p > 0 and rng.random() < R.clutter_p:
         lines[1:1] = _clutter(rng)
+    if R.real_look_p > 0 and rng.random() < R.real_look_p:
+        lines[0] = lines[0].replace(' <worldbody>', ' ' + _wall_textures(rng).replace('</asset>',
+                                    '<material name="glow" emission="0.8"/></asset>') + '\n <worldbody>')
+        for k, nm in enumerate(("room_back", "room_front", "room_l", "room_r")):
+            lines[0] = re.sub(rf'(name="{nm}" [^>]*?)rgba="[^"]*"', rf'\1material="rmat{k}"', lines[0])
+        lines[1:1] = _furniture(rng)
+        for k in range(int(rng.integers(0, 4))):      # fremde Dosen auf dem Tisch (cyan, Blech, beige, weiss, braun)
+            x, y = _free(rng, placed, CAN_R + 0.01)
+            c = _rgb(EXTRA_CAN_RGB[int(rng.integers(len(EXTRA_CAN_RGB)))], rng, jit)
+            h = rng.uniform(0.07, 0.12)
+            lines.insert(2, f'  <body name="xcan_{k}" pos="{x:.4f} {y:.4f} {h / 2:.4f}"><freejoint/>'
+                            f'<geom type="cylinder" size="{CAN_R * rng.uniform(0.85, 1.1):.4f} {h / 2:.4f}" mass="0.1"'
+                            f' rgba="{c} 1" friction="{fr:.3f} 0.005 0.0001"/></body>')
     # Kontakte mit dem Tisch (world) sind fuer den Rumpf ausgeschlossen; Banden sind ebenfalls world-Geoms,
     # daher eigene Bandenkontakte ueber einen separaten Koerper (siehe _wall_body unten).
     xml = "\n".join(lines)
@@ -418,6 +523,8 @@ class HexaPushSim:
         self.cfg = cfg or SimConfig()
         assert self.cfg.spec in SIM_SPECS, self.cfg.spec
         self.rng = np.random.default_rng(seed)
+        self.cam_rng = np.random.default_rng([seed, 7919])     # eigener Strom fuer camera_look (Dynamik bleibt gleich)
+        self._last_a = 0
         self.renderer = None
         self.model = None
 
@@ -453,6 +560,13 @@ class HexaPushSim:
         self.n_distractors = start["n_distractors"]
         self.tracker = SafetyTrackerV2()
         self.tracker.reset()
+        if self.cfg.rand.camera_look:                # je Episode: Belichtung, Gamma, Farbstich, Kontrast, Vignette ...
+            c = self.cam_rng
+            self.cam_look = {"gain": c.uniform(0.75, 1.35), "gamma": c.uniform(0.8, 1.25),
+                             "cast": 1 + c.normal(0, 0.06, 3), "contrast": c.uniform(0.7, 1.0),
+                             "vignette": c.uniform(0.0, 0.4), "noise": c.uniform(2.0, 7.0),
+                             "jpeg": int(c.integers(30, 90)) if c.random() < 0.7 else None,
+                             "defocus": c.uniform(0.0, 1.2)}
         return self._observe(ACTION_STOP)
 
     def close(self):
@@ -509,11 +623,50 @@ class HexaPushSim:
         self.renderer.update_scene(self.data, camera=self.cam)
         img = self.renderer.render()
         R = self.cfg.rand
+        if R.camera_look:
+            return self._camera(img)
         if R.pixel_noise > 0:
             img = np.clip(img + self.rng.normal(0, R.pixel_noise, img.shape), 0, 255).astype(np.uint8)
         return img
 
+    def _camera(self, img):
+        """Echte Kamera nachgebildet (camera_look): nach Fortbewegung oft starke Bewegungsunschaerfe und Doppelbild
+        (Live-Laeufe 17-31), dazu Defokus, Belichtung, Gamma, Farbstich, Kontrast, Vignette, Rauschen, JPEG."""
+        from PIL import Image, ImageFilter
+        c, L = self.cam_rng, self.cam_look
+        f = img.astype(np.float32)
+        moving = self._last_a in MOTION and self._last_a != 0
+        if c.random() < (0.75 if moving else 0.15):          # Bewegungsunschaerfe entlang einer Zufallsrichtung
+            n = c.uniform(4, 32) if moving else c.uniform(2, 8)
+            ang = c.uniform(0, math.pi) if c.random() < 0.4 else c.normal(0, 0.3)
+            k = int(min(12, max(2, n)))
+            acc = np.zeros_like(f)
+            for t in np.linspace(-n / 2, n / 2, k):
+                acc += np.roll(f, (int(round(t * math.sin(ang))), int(round(t * math.cos(ang)))), (0, 1))
+            f = acc / k
+        if moving and c.random() < 0.25:                     # Doppelbild (Wackeln waehrend der Belichtung)
+            d = int(c.uniform(5, 25))
+            a = c.uniform(0.25, 0.5)
+            f = (1 - a) * f + a * np.roll(f, (d if c.random() < 0.6 else 0, 0 if c.random() < 0.6 else d), (0, 1))
+        img = np.clip(f, 0, 255).astype(np.uint8)
+        if L["defocus"] > 0.2:
+            img = np.asarray(Image.fromarray(img).filter(ImageFilter.GaussianBlur(L["defocus"])))
+        f = img.astype(np.float32) / 255.0
+        f = np.clip(f * L["gain"] * L["cast"], 0, 1) ** L["gamma"]
+        f = 0.5 + (f - 0.5) * L["contrast"]
+        h, w = f.shape[:2]
+        yy, xx = np.mgrid[-1:1:h * 1j, -1:1:w * 1j]
+        f = f * (1 - L["vignette"] * (xx ** 2 + yy ** 2) / 2)[..., None]
+        f = f * 255 + c.normal(0, L["noise"], f.shape)
+        img = np.clip(f, 0, 255).astype(np.uint8)
+        if L["jpeg"] is not None:
+            buf = io.BytesIO()
+            Image.fromarray(img).save(buf, format="JPEG", quality=L["jpeg"])
+            img = np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB"))
+        return img
+
     def _observe(self, prev_action: int) -> dict:
+        self._last_a = int(prev_action)
         img = self.render_rgb()
         if self.cfg.rand.stale_p > 0 and self.rng.random() < self.cfg.rand.stale_p:
             img = np.zeros_like(img)
