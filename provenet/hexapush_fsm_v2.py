@@ -135,6 +135,14 @@ RELOCATE = range(24, 28)  # FORWARD x4
 SEARCH_LAST = 27
 CAPTURE = range(28, 32)
 CAPT_BASE = 28
+
+
+def configure_capture_push(n: int = 4) -> None:
+    """Live 30: Dose an der Bande, 4 Nachschiebe-Schritte zu viel. n Schritte FORWARD nach 'Dose im Schieber' (1..4)."""
+    global CAPT_BASE
+    if not 1 <= n <= 4:
+        raise ValueError("capture_push in 1..4")
+    CAPT_BASE = 32 - n
 CAPT_LAST = 31
 CLOSE_MEM = range(ST_MEM_CLOSE, ST_MEM_CLOSE + 8)
 CAPT_ELIGIBLE = (*CAPTURE, *CLOSE_MEM)
@@ -744,6 +752,7 @@ def build_and_export_fsm_v2(
         "lost_recovery": LOST_RECOVERY,
         "close_push": CLOSE_PUSH,
         "look_down_first": LOOK_DOWN_FIRST,
+        "capture_push": 32 - CAPT_BASE,
         "near_side": {"on": NEAR_SIDE, "dists": list(NEAR_SIDE_DISTS), "back": SIDE_BACK, "grace": SIDE_GRACE, "pan_entry_age": PAN_ENTRY},
         "memory_plan": {"close": list(CLOSE_PLAN), "far": list(FAR_PLAN)},
         "scan_steps_per_side": len(SCAN_LEFT),
@@ -779,12 +788,14 @@ def main() -> None:
     ap.add_argument("--near-side-dists", default="1", help="Distanzklassen fuer --near-side, z. B. 1 oder 0,1")
     ap.add_argument("--side-back", type=int, default=2, help="BACKWARD-Schritte vor dem Drehen (v5)")
     ap.add_argument("--side-grace", type=int, default=0, help="v5b: Fehlbilder mit weiterem Bogen zur Seite vor dem Zurueckgehen")
+    ap.add_argument("--capture-push", type=int, default=4, help="FORWARD-Schritte nach 'Dose im Schieber' (1..4)")
     ap.add_argument("--look-down", action="store_true", help="v6: Dose nah verloren -> zuerst LOOK_DOWN, dann schieben")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
     configure_scan(args.scan_steps)
     configure_lost_recovery(args.lost_recovery, args.close_push, args.look_down)
+    configure_capture_push(args.capture_push)
     configure_near_side(args.near_side, tuple(int(x) for x in args.near_side_dists.split(",")), args.side_back, args.side_grace)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_fsm_v2(

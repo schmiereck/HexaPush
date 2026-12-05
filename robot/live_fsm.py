@@ -192,7 +192,8 @@ def main() -> None:
     ap.add_argument("--home-npz", type=Path, default=None, help="Heim-FSM (Code h0), z. B. exports/hexapush_home_h2.npz")
     ap.add_argument("--home-steps", type=int, default=120)
     ap.add_argument("--release-steps", type=int, default=3, help="BACKWARD-Schritte zwischen Fang und Heimweg")
-    ap.add_argument("--capture-done", type=int, default=3, help="Schritte in Folge Dose im Schieber + STOP = gefangen")
+    ap.add_argument("--capture-done", type=int, default=1,
+                    help="Schritte in Folge Dose im Schieber + STOP = gefangen (Lauf 30: 3 lief bei flackerndem Bit an der Bande weiter)")
     ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
     ap.add_argument("--home-without-capture", action="store_true",
                     help="Heimweg auch, wenn die Dose bis --steps nicht gefangen wurde (Standard: dann Ende, Lauf 19)")
