@@ -464,3 +464,42 @@ def test_hexapush_home_h1_rules_scenario_and_formal_10_of_10() -> None:
     assert comp["sample_mismatches"] == 0
     formal = h.verify_home_formal(genome, ticks)
     assert formal["all_proved"] is True and len(formal["theorems"]) == 10
+
+
+def test_hexapush_home_h2_confirms_goal_B_bin2_three_times_10_of_10() -> None:
+    """Heim-FSM h2: Zaehlphase erst nach 3 B-Bildern in Folge mit Distanz-Bin 2 (Encoder liest 3->2 zu frueh), 10/10."""
+    import provenet.hexapush_home_fsm as h
+
+    try:
+        h.configure(6, a_extra=0, b_confirm=3)
+        nxt, act = h.build_home_tables()
+        rng = np.random.default_rng(31)
+        for s, pw in zip(rng.integers(0, 64, 20000), rng.integers(0, 65536, 20000)):
+            assert h.eval_home_scalar(int(s), int(pw)) == (int(nxt[s, pw]), int(act[s, pw]))
+
+        def a(sect: int, dist: int) -> int:
+            return 1 | (sect << 1) | (dist << 4)
+
+        def b(sect: int, dist: int) -> int:
+            return (1 | (sect << 1) | (dist << 4)) << 6
+
+        # einmal Bin 2, dann wieder 3 -> zurueck in die Annaeherung; dann 3x Bin 2 -> 6 Zaehlschritte -> STOP
+        seq = [0, 0, a(4, 2), a(3, 1), 0, a(3, 0), 0, 0, b(4, 2), b(3, 3), b(4, 2), b(3, 2), b(4, 2),
+               0, 0, 0, b(3, 2), 0, 0, b(4, 2)]
+        state, acts, states = 0, [], []
+        for pw in seq:
+            acts.append(int(act[state, pw]))
+            state = int(nxt[state, pw])
+            states.append(state)
+        assert acts == [12, 3, 5, 6, 1, 3, 3, 3, 5, 6, 5, 6, 5, 1, 1, 1, 6, 1, 1, 0]
+        assert states[8] == h.B_PEND[0] and states[9] == h.APP_B[0] and states[12] == h.COUNT[0]
+        assert state == h.DONE
+        # Entprellung: B verloren -> Annaeherung mit Fehlbild-Zaehler; blockiert mit B in Bin 2 -> fertig
+        assert (int(nxt[h.B_PEND[0], 0]), int(act[h.B_PEND[0], 0])) == (h.APP_B[1], 1)
+        assert (int(nxt[h.B_PEND[1], b(4, 2) | (1 << 12)]), int(act[h.B_PEND[1], b(4, 2) | (1 << 12)])) == (h.DONE, 0)
+        genome, ticks, comp = h.compile_fsm_v2(None, h.next_state_rules, h.action_rules)
+        assert comp["sample_mismatches"] == 0
+        formal = h.verify_home_formal(genome, ticks)
+        assert formal["all_proved"] is True and len(formal["theorems"]) == 10
+    finally:
+        h.configure(5)
