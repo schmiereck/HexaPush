@@ -148,6 +148,9 @@ def main() -> None:
     ap.add_argument("--hold", type=float, default=1.0, help="Mindesthaltezeit Lauf/Drehen in s (ein Gangzyklus)")
     ap.add_argument("--encoder", default="v4head_aug", help="NetResearch-Encoder (v4_aug, v4head_aug)")
     ap.add_argument("--head-dt", type=float, default=0.5, help="Wartezeit nach Kopfaktionen in s (Servo + Kamera ruhig)")
+    ap.add_argument("--settle", type=float, default=1.0,
+                    help="Zusaetzliche Pause in s, bevor die Beine nach einer Kopfbewegung anlaufen "
+                         "(Stromspitzen entzerren; Laeufe 21-23: Pi-Neustart durch Unterspannung)")
     ap.add_argument("--dry-run", action="store_true", help="Roboter faehrt nicht (immer STOP)")
     ap.add_argument("--gru", action="store_true", help="GRU-Vorschlag von NetResearch mit aufzeichnen")
     ap.add_argument("--port", type=int, default=6071)
@@ -308,6 +311,10 @@ def main() -> None:
             amounts.append(cycles)
             gru_acts.append(gru)
 
+            if (act in LOCOMOTION and prev_exec in (ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN, ACTION_LOOK_HOME)
+                    and args.settle > 0):
+                time.sleep(args.settle)
+                step_t0 += args.settle  # Haltezeit der Beine nicht verkuerzen
             bridge.apply_action(act)
             prev_exec = act
             prev_exec_gru = act
