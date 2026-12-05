@@ -74,11 +74,18 @@ DONE, DONE_SEARCH = 48, 51
 DONE_ST = (48, 49, 50)
 ACLOSE_BASE = 52
 B_PEND_BASE = 22
+APP_AL_FAST = (60, 61, 62)   # h3: Annaeherung A, Tor zuletzt links gesehen (APP_A = zuletzt rechts)
+APP_BL_FAST = (45, 46, 47)
 
 N_MID = 5
 A_EXTRA = 0
 B_CONFIRM = 1
 B_PEND: tuple[int, ...] = ()
+FAST = False
+APP_AL: tuple[int, ...] = ()
+APP_BL: tuple[int, ...] = ()
+APP_AX: tuple[int, ...] = APP_A
+APP_BX: tuple[int, ...] = APP_B
 ACLOSE: tuple[int, ...] = ()
 COUNT: tuple[int, ...] = ()
 BCOUNT: tuple[int, ...] = ()
@@ -86,10 +93,12 @@ USED: tuple[int, ...] = ()
 UNUSED: tuple[int, ...] = ()
 
 
-def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1) -> None:
+def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool = False) -> None:
     """n_mid: Schritte nach B-Distanz 0.90 m; a_extra (h2): Schritte weiter auf A zu nach A < 0.40 m (Querversatz);
-    b_confirm (h2): so viele B-Bilder in Folge mit Distanz-Bin 2, bevor gezaehlt wird (Encoder liest 3->2 zu frueh)."""
-    global N_MID, A_EXTRA, B_CONFIRM, B_PEND, ACLOSE, COUNT, BCOUNT, USED, UNUSED, FSM_NAME, B_SEEKERS
+    b_confirm (h2): so viele B-Bilder in Folge mit Distanz-Bin 2, bevor gezaehlt wird (Encoder liest 3->2 zu frueh);
+    fast (h3): auf langen Strecken geradeaus, sobald das Tor die Mitte kreuzt (Seitenwechsel), sonst Bogen."""
+    global N_MID, A_EXTRA, B_CONFIRM, B_PEND, ACLOSE, COUNT, BCOUNT, USED, UNUSED, FSM_NAME, B_SEEKERS, A_SEEKERS
+    global FAST, APP_AL, APP_BL, APP_AX, APP_BX
     if not 1 <= n_mid <= 10:
         raise ValueError("n_mid in 1..10")
     if not 0 <= a_extra <= 8:
@@ -97,18 +106,22 @@ def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1) -> None:
     if not 1 <= b_confirm <= 3:
         raise ValueError("b_confirm in 1..3")
     N_MID, A_EXTRA, B_CONFIRM = n_mid, a_extra, b_confirm
-    FSM_NAME = "home_h1" if (a_extra, b_confirm) == (0, 1) else "home_h2"
+    FSM_NAME = "home_h3" if fast else "home_h1" if (a_extra, b_confirm) == (0, 1) else "home_h2"
+    FAST = bool(fast)
+    APP_AL, APP_BL = (APP_AL_FAST, APP_BL_FAST) if fast else ((), ())
+    APP_AX, APP_BX = (*APP_A, *APP_AL), (*APP_B, *APP_BL)
+    A_SEEKERS = (FIND_A, FIND_A_R, *APP_AX)
     B_PEND = tuple(range(B_PEND_BASE, B_PEND_BASE + b_confirm - 1))
-    B_SEEKERS = (TURN_B, FIND_B_R, *APP_B, *B_PEND)
+    B_SEEKERS = (TURN_B, FIND_B_R, *APP_BX, *B_PEND)
     ACLOSE = tuple(range(ACLOSE_BASE, ACLOSE_BASE + a_extra))
     COUNT = tuple(range(COUNT_BASE, COUNT_BASE + n_mid))
     BCOUNT = tuple(range(BCOUNT_BASE, BCOUNT_BASE + n_mid))
     USED = tuple(sorted({INIT, FIND_A, FIND_A_R, *APP_A, *ESC_A, TURN_B, FIND_B_R, *APP_B, *ESC_B,
-                         *COUNT, BACKUP, *BCOUNT, *DONE_ST, DONE_SEARCH, *ACLOSE, *B_PEND}))
+                         *COUNT, BACKUP, *BCOUNT, *DONE_ST, DONE_SEARCH, *ACLOSE, *B_PEND, *APP_AL, *APP_BL}))
     UNUSED = tuple(s for s in range(64) if s not in USED)
 
 
-A_SEEKERS = (FIND_A, FIND_A_R, *APP_A)
+A_SEEKERS: tuple[int, ...] = ()
 B_SEEKERS: tuple[int, ...] = ()
 configure(5)
 
@@ -143,6 +156,14 @@ def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
     def arc(sect: int) -> int:
         return ACTION_ARC_LEFT if sect >= 4 else ACTION_ARC_RIGHT
 
+    def approach(sect: int, right: tuple[int, ...], left: tuple[int, ...]) -> tuple[int, int]:
+        """Bogen zum Tor; h3: Seitenwechsel gegenueber dem letzten Bild = Tor nahe der Mitte -> geradeaus."""
+        is_left = sect >= 4
+        if not FAST:
+            return right[0], arc(sect)
+        crossed = (st in right and is_left) or (st in left and not is_left)
+        return (left[0] if is_left else right[0]), (ACTION_FORWARD if crossed else arc(sect))
+
     if stale:
         return st, ACTION_STOP
     if st in UNUSED:
@@ -151,7 +172,7 @@ def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
         return out(FIND_A, ACTION_LOOK_HOME)
 
     if st in A_SEEKERS:
-        if st in APP_A and wall_free:
+        if st in APP_AX and wall_free:
             if a_vis and a_dist <= 1:
                 return out(TURN_B, ACTION_TURN_LEFT)
             return out(ESC_A[0], ACTION_BACKWARD)
@@ -160,12 +181,12 @@ def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
                 if ACLOSE:
                     return out(ACLOSE[0], arc(a_sect))
                 return out(TURN_B, ACTION_TURN_LEFT)
-            return out(APP_A[0], arc(a_sect))
+            return out(*approach(a_sect, APP_A, APP_AL))
         if st == FIND_A:
             return out(FIND_A, ACTION_TURN_LEFT)
         if st == FIND_A_R:
             return out(FIND_A_R, ACTION_TURN_RIGHT)
-        if st == APP_A[-1]:
+        if st == APP_A[-1] or (APP_AL and st == APP_AL[-1]):
             return out(FIND_A, ACTION_TURN_LEFT)
         return out(st + 1, ACTION_FORWARD)
 
@@ -181,13 +202,13 @@ def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
         return out(nxt, ACTION_TURN_LEFT if i < 2 else ACTION_FORWARD)
 
     if st in B_SEEKERS:
-        if (st in APP_B or st in B_PEND) and wall_free:
+        if (st in APP_BX or st in B_PEND) and wall_free:
             if b_vis and b_dist <= 2:
                 return out(DONE, ACTION_STOP)
             return out(ESC_B[0], ACTION_BACKWARD)
         if b_vis:
             if b_dist == 3:
-                return out(APP_B[0], arc(b_sect))
+                return out(*approach(b_sect, APP_B, APP_BL))
             if b_dist == 2:
                 return out(_b_bin2_next(st), arc(b_sect))
             return out(BACKUP, ACTION_BACKWARD)
@@ -195,7 +216,7 @@ def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
             return out(TURN_B, ACTION_TURN_LEFT)
         if st == FIND_B_R:
             return out(FIND_B_R, ACTION_TURN_RIGHT)
-        if st == APP_B[-1]:
+        if st == APP_B[-1] or (APP_BL and st == APP_BL[-1]):
             return out(TURN_B, ACTION_TURN_LEFT)
         if st in B_PEND:
             return out(APP_B[1], ACTION_FORWARD)
@@ -214,7 +235,7 @@ def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
             return out(BACKUP, ACTION_BACKWARD)
         if b_dist == 2:
             return out(BCOUNT[0], ACTION_BACKWARD)
-        return out(APP_B[0], arc(b_sect))
+        return out(*approach(b_sect, APP_B, APP_BL))
 
     if st in BCOUNT:
         return out(DONE if st == BCOUNT[-1] else st + 1, ACTION_BACKWARD)
@@ -236,26 +257,30 @@ def next_state_rules() -> list[Rule]:
         _rule(0, "unused states -> restart", states=UNUSED),
         # Tor A
         _rule(HOLD, "search A: hold", states=(FIND_A, FIND_A_R), a_vis=0),
-        _rule(FIND_A, "approach A: 3rd miss -> search", states=[APP_A[-1]], a_vis=0),
+        _rule(FIND_A, "approach A: 3rd miss -> search", states=[APP_A[-1], *APP_AL[-1:]], a_vis=0),
         _rule(APP_A[0], "A seen -> approach", states=A_SEEKERS, a_vis=1),
+        *([_rule(APP_AL[0], "A seen left -> approach (left memory)", states=A_SEEKERS, a_vis=1, a_sect=(4, 5, 6, 7))]
+          if FAST else []),
         _rule(_a_near_next(), "A closer than 0.40 m -> (close in, then) turn to B", states=A_SEEKERS, a_vis=1, a_dist=0),
-        _rule(ESC_A[0], "approach A blocked -> evade", states=APP_A, **W),
-        _rule(TURN_B, "blocked near A -> turn to B", states=APP_A, a_vis=1, a_dist=(0, 1), **W),
+        _rule(ESC_A[0], "approach A blocked -> evade", states=APP_AX, **W),
+        _rule(TURN_B, "blocked near A -> turn to B", states=APP_AX, a_vis=1, a_dist=(0, 1), **W),
         _rule(FIND_A_R, "evade A done -> search A turning right", states=[ESC_A[-1]]),
         *([_rule(TURN_B, "close-in done -> turn to B", states=[ACLOSE[-1]]),
            _rule(TURN_B, "close-in blocked -> turn to B", states=ACLOSE, **W)] if ACLOSE else []),
         # Tor B
         _rule(HOLD, "search B: hold", states=(TURN_B, FIND_B_R), b_vis=0),
-        _rule(TURN_B, "approach B: 3rd miss -> search", states=[APP_B[-1]], b_vis=0),
+        _rule(TURN_B, "approach B: 3rd miss -> search", states=[APP_B[-1], *APP_BL[-1:]], b_vis=0),
         _rule(APP_B[0], "B far -> approach", states=B_SEEKERS, b_vis=1, b_dist=3),
+        *([_rule(APP_BL[0], "B far left -> approach (left memory)", states=B_SEEKERS, b_vis=1, b_dist=3,
+                 b_sect=(4, 5, 6, 7))] if FAST else []),
         _rule(COUNT[0], "B at 0.60..0.90 m -> count", states=B_SEEKERS, b_vis=1, b_dist=2),
-        *([_rule(B_PEND[0], "B bin 2 first read -> confirm", states=(TURN_B, FIND_B_R, *APP_B), b_vis=1, b_dist=2)]
+        *([_rule(B_PEND[0], "B bin 2 first read -> confirm", states=(TURN_B, FIND_B_R, *APP_BX), b_vis=1, b_dist=2)]
           + [_rule(q + 1, "B bin 2 again -> confirm on", states=[q], b_vis=1, b_dist=2) for q in B_PEND[:-1]]
           + [_rule(APP_B[1], "confirm: B missed -> approach (miss count)", states=B_PEND, b_vis=0)]
           if B_PEND else []),
         _rule(BACKUP, "B too close -> back up", states=B_SEEKERS, b_vis=1, b_dist=(0, 1)),
-        _rule(ESC_B[0], "approach B blocked -> evade", states=(*APP_B, *B_PEND), **W),
-        _rule(DONE, "blocked with B within 0.90 m -> done", states=(*APP_B, *B_PEND), b_vis=1, b_dist=(0, 1, 2), **W),
+        _rule(ESC_B[0], "approach B blocked -> evade", states=(*APP_BX, *B_PEND), **W),
+        _rule(DONE, "blocked with B within 0.90 m -> done", states=(*APP_BX, *B_PEND), b_vis=1, b_dist=(0, 1, 2), **W),
         _rule(FIND_B_R, "evade B done -> search B turning right", states=[ESC_B[-1]]),
         # Zaehlen
         _rule(DONE, "count done", states=[COUNT[-1]]),
@@ -265,6 +290,8 @@ def next_state_rules() -> list[Rule]:
         _rule(HOLD, "back-up: B still close", states=[BACKUP], b_vis=1, b_dist=(0, 1)),
         _rule(BCOUNT[0], "back-up: B at 0.60..0.90 m -> count back", states=[BACKUP], b_vis=1, b_dist=2),
         _rule(APP_B[0], "back-up: B far -> approach", states=[BACKUP], b_vis=1, b_dist=3),
+        *([_rule(APP_BL[0], "back-up: B far left -> approach", states=[BACKUP], b_vis=1, b_dist=3, b_sect=(4, 5, 6, 7))]
+          if FAST else []),
         _rule(DONE, "back count done", states=[BCOUNT[-1]]),
         # fertig
         _rule(HOLD, "done search: hold", states=[DONE_SEARCH], b_vis=0),
@@ -281,12 +308,15 @@ def action_rules() -> list[Rule]:
         _rule(ACTION_LOOK_HOME, "init: head home", states=[INIT]),
         # Tor A
         _rule(ACTION_TURN_RIGHT, "search A turning right", states=[FIND_A_R], a_vis=0),
-        _rule(ACTION_FORWARD, "approach A: miss, keep walking", states=APP_A[:-1], a_vis=0),
+        _rule(ACTION_FORWARD, "approach A: miss, keep walking", states=(*APP_A[:-1], *APP_AL[:-1]), a_vis=0),
         _rule(ACTION_ARC_RIGHT, "A ahead right", states=A_SEEKERS, a_vis=1, a_sect=(0, 1, 2, 3)),
         _rule(ACTION_ARC_LEFT, "A ahead left", states=A_SEEKERS, a_vis=1, a_sect=(4, 5, 6, 7)),
+        *([_rule(ACTION_FORWARD, "A crossed to the left -> straight", states=APP_A, a_vis=1, a_sect=(4, 5, 6, 7)),
+           _rule(ACTION_FORWARD, "A crossed to the right -> straight", states=APP_AL, a_vis=1, a_sect=(0, 1, 2, 3))]
+          if FAST else []),
         *([] if ACLOSE else [_rule(ACTION_TURN_LEFT, "A close -> turn to B", states=A_SEEKERS, a_vis=1, a_dist=0)]),
-        _rule(ACTION_BACKWARD, "approach A blocked -> evade", states=APP_A, **W),
-        _rule(ACTION_TURN_LEFT, "blocked near A -> turn to B", states=APP_A, a_vis=1, a_dist=(0, 1), **W),
+        _rule(ACTION_BACKWARD, "approach A blocked -> evade", states=APP_AX, **W),
+        _rule(ACTION_TURN_LEFT, "blocked near A -> turn to B", states=APP_AX, a_vis=1, a_dist=(0, 1), **W),
         _rule(ACTION_FORWARD, "evade: walk", states=ESC_A[2:]),
         *([_rule(ACTION_FORWARD, "close-in: walk", states=ACLOSE[:-1]),
            _rule(ACTION_ARC_RIGHT, "close-in: A right", states=ACLOSE[:-1], a_vis=1, a_sect=(0, 1, 2, 3)),
@@ -294,12 +324,16 @@ def action_rules() -> list[Rule]:
            _rule(ACTION_TURN_LEFT, "close-in blocked -> turn", states=ACLOSE, **W)] if ACLOSE else []),
         # Tor B
         _rule(ACTION_TURN_RIGHT, "search B turning right", states=[FIND_B_R], b_vis=0),
-        _rule(ACTION_FORWARD, "approach B: miss, keep walking", states=(*APP_B[:-1], *B_PEND), b_vis=0),
+        _rule(ACTION_FORWARD, "approach B: miss, keep walking", states=(*APP_B[:-1], *APP_BL[:-1], *B_PEND), b_vis=0),
         _rule(ACTION_ARC_RIGHT, "B ahead right", states=B_SEEKERS, b_vis=1, b_sect=(0, 1, 2, 3)),
         _rule(ACTION_ARC_LEFT, "B ahead left", states=B_SEEKERS, b_vis=1, b_sect=(4, 5, 6, 7)),
+        *([_rule(ACTION_FORWARD, "B far crossed to the left -> straight", states=APP_B, b_vis=1, b_dist=3,
+                 b_sect=(4, 5, 6, 7)),
+           _rule(ACTION_FORWARD, "B far crossed to the right -> straight", states=APP_BL, b_vis=1, b_dist=3,
+                 b_sect=(0, 1, 2, 3))] if FAST else []),
         _rule(ACTION_BACKWARD, "B too close", states=B_SEEKERS, b_vis=1, b_dist=(0, 1)),
-        _rule(ACTION_BACKWARD, "approach B blocked -> evade", states=(*APP_B, *B_PEND), **W),
-        _rule(ACTION_STOP, "blocked with B within 0.90 m -> done", states=(*APP_B, *B_PEND), b_vis=1, b_dist=(0, 1, 2), **W),
+        _rule(ACTION_BACKWARD, "approach B blocked -> evade", states=(*APP_BX, *B_PEND), **W),
+        _rule(ACTION_STOP, "blocked with B within 0.90 m -> done", states=(*APP_BX, *B_PEND), b_vis=1, b_dist=(0, 1, 2), **W),
         _rule(ACTION_FORWARD, "evade: walk", states=ESC_B[2:]),
         # Zaehlen
         _rule(ACTION_FORWARD, "count: walk on", states=COUNT),
@@ -395,13 +429,16 @@ def verify_home_formal(genome: np.ndarray, ticks: int, provenet_root: Path | Non
             all_(state_in((*DONE_ST, DONE_SEARCH)), b_vis, live), all_(mgr.bv_eq_const(nxt, DONE), is_act(ACTION_STOP))
         ),
         "approach_A_arcs_towards_goal": all_(
-            implies(all_(state_in(APP_A), live, wall_free ^ 1, a_vis, a_far1, a_left), is_act(ACTION_ARC_LEFT)),
-            implies(all_(state_in(APP_A), live, wall_free ^ 1, a_vis, a_far1, a_right), is_act(ACTION_ARC_RIGHT)),
+            # h3: auf das Tor zu = Bogen zur Tor-Seite oder (nur nach Seitenwechsel) geradeaus, nie vom Tor weg
+            implies(all_(state_in(APP_AX), live, wall_free ^ 1, a_vis, a_far1, a_left),
+                    any_(is_act(ACTION_ARC_LEFT), all_(state_in(APP_A), is_act(ACTION_FORWARD)))),
+            implies(all_(state_in(APP_AX), live, wall_free ^ 1, a_vis, a_far1, a_right),
+                    any_(is_act(ACTION_ARC_RIGHT), all_(state_in(APP_AL), is_act(ACTION_FORWARD)))),
         ),
         "near_goal_A_turns_to_B": all_(
-            implies(all_(state_in(A_SEEKERS), live, a_vis, a_near, all_(state_in(APP_A), wall_free) ^ 1),
+            implies(all_(state_in(A_SEEKERS), live, a_vis, a_near, all_(state_in(APP_AX), wall_free) ^ 1),
                     mgr.bv_eq_const(nxt, _a_near_next())),
-            implies(all_(state_in(APP_A), live, a_vis, a_near, wall_free), mgr.bv_eq_const(nxt, TURN_B)),
+            implies(all_(state_in(APP_AX), live, a_vis, a_near, wall_free), mgr.bv_eq_const(nxt, TURN_B)),
             # h2: die Annaeherung an A ist beschraenkt und endet immer in der Wende zu B
             *([implies(all_(state_in([ACLOSE[-1]]), live), mgr.bv_eq_const(nxt, TURN_B)),
                implies(all_(state_in(ACLOSE), live, wall_free), all_(mgr.bv_eq_const(nxt, TURN_B), is_act(ACTION_TURN_LEFT)))]
@@ -441,7 +478,7 @@ def build_and_export_home(out_dir: Path, name: str, export_c99: bool = True, che
             genome=genome, ticks=ticks, nxt_table=nxt, act_table=act, out_c_path=out / f"{name}.c",
             func_name=f"hexapush_provenet_{FSM_NAME}", provenet_root=provenet_root,
         )
-    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "states_used": list(USED),
+    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "fast": FAST, "states_used": list(USED),
             "rules_vs_scalar_mismatches_4194304": mism, "compile": comp, "formal_verification": formal, "c99": c99,
             "total_time_sec": float(time.perf_counter() - t0)}
     (out / f"{name}_cert.json").write_text(json.dumps(cert, indent=2), encoding="utf-8")
@@ -454,11 +491,12 @@ def main() -> None:
     ap.add_argument("--name", default="hexapush_home_h1")
     ap.add_argument("--n-mid", type=int, default=5)
     ap.add_argument("--b-confirm", type=int, default=1, help="h2: B-Bin-2-Bilder in Folge vor dem Zaehlen")
+    ap.add_argument("--fast", action="store_true", help="h3: geradeaus nach Seitenwechsel des Tors")
     ap.add_argument("--a-extra", type=int, default=0, help="h2: Schritte weiter auf A zu nach A < 0.40 m")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
-    configure(args.n_mid, args.a_extra, args.b_confirm)
+    configure(args.n_mid, args.a_extra, args.b_confirm, args.fast)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_home(args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc,
                                 check_scalar=not args.no_scalar_check)
