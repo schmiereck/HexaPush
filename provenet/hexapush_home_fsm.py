@@ -69,6 +69,7 @@ APP_B = (13, 14, 15)
 ESC_B = (17, 18, 19, 20)
 COUNT_BASE = 24
 BACKUP = 34
+BACKUP_MORE = (5, 11, 16)   # h2b: weitere Rueckwaertsschritte (BACKUP + BACKUP_MORE[:back_max-1])
 BCOUNT_BASE = 35
 DONE, DONE_SEARCH = 48, 51
 DONE_ST = (48, 49, 50)
@@ -82,6 +83,8 @@ A_EXTRA = 0
 B_CONFIRM = 1
 B_PEND: tuple[int, ...] = ()
 FAST = False
+BACK_MAX = 0
+BACKUP_CH: tuple[int, ...] = (BACKUP,)
 APP_AL: tuple[int, ...] = ()
 APP_BL: tuple[int, ...] = ()
 APP_AX: tuple[int, ...] = APP_A
@@ -93,12 +96,18 @@ USED: tuple[int, ...] = ()
 UNUSED: tuple[int, ...] = ()
 
 
-def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool = False) -> None:
+def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool = False, back_max: int = 0) -> None:
     """n_mid: Schritte nach B-Distanz 0.90 m; a_extra (h2): Schritte weiter auf A zu nach A < 0.40 m (Querversatz);
     b_confirm (h2): so viele B-Bilder in Folge mit Distanz-Bin 2, bevor gezaehlt wird (Encoder liest 3->2 zu frueh);
-    fast (h3): auf langen Strecken geradeaus, sobald das Tor die Mitte kreuzt (Seitenwechsel), sonst Bogen."""
+    fast (h3): auf langen Strecken geradeaus, sobald das Tor die Mitte kreuzt (Seitenwechsel), sonst Bogen;
+    back_max (h2b, Nutzer 2026-12-05): hoechstens so viele Schritte zurueck, wenn B zu nah scheint (0 = unbegrenzt wie
+    h1/h2); danach umdrehen und neu orientieren (Tor A suchen), statt sich rueckwaerts an der Bande festzulaufen."""
     global N_MID, A_EXTRA, B_CONFIRM, B_PEND, ACLOSE, COUNT, BCOUNT, USED, UNUSED, FSM_NAME, B_SEEKERS, A_SEEKERS
-    global FAST, APP_AL, APP_BL, APP_AX, APP_BX
+    global FAST, APP_AL, APP_BL, APP_AX, APP_BX, BACK_MAX, BACKUP_CH
+    if not 0 <= back_max <= 4:
+        raise ValueError("back_max in 0..4")
+    BACK_MAX = back_max
+    BACKUP_CH = (BACKUP, *BACKUP_MORE[:max(back_max - 1, 0)])
     if not 1 <= n_mid <= 10:
         raise ValueError("n_mid in 1..10")
     if not 0 <= a_extra <= 8:
@@ -106,7 +115,8 @@ def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool =
     if not 1 <= b_confirm <= 3:
         raise ValueError("b_confirm in 1..3")
     N_MID, A_EXTRA, B_CONFIRM = n_mid, a_extra, b_confirm
-    FSM_NAME = "home_h3" if fast else "home_h1" if (a_extra, b_confirm) == (0, 1) else "home_h2"
+    FSM_NAME = ("home_h3" if fast else "home_h1" if (a_extra, b_confirm) == (0, 1) else "home_h2") + (
+        "b" if back_max else "")
     FAST = bool(fast)
     APP_AL, APP_BL = (APP_AL_FAST, APP_BL_FAST) if fast else ((), ())
     APP_AX, APP_BX = (*APP_A, *APP_AL), (*APP_B, *APP_BL)
@@ -117,7 +127,7 @@ def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool =
     COUNT = tuple(range(COUNT_BASE, COUNT_BASE + n_mid))
     BCOUNT = tuple(range(BCOUNT_BASE, BCOUNT_BASE + n_mid))
     USED = tuple(sorted({INIT, FIND_A, FIND_A_R, *APP_A, *ESC_A, TURN_B, FIND_B_R, *APP_B, *ESC_B,
-                         *COUNT, BACKUP, *BCOUNT, *DONE_ST, DONE_SEARCH, *ACLOSE, *B_PEND, *APP_AL, *APP_BL}))
+                         *COUNT, *BACKUP_CH, *BCOUNT, *DONE_ST, DONE_SEARCH, *ACLOSE, *B_PEND, *APP_AL, *APP_BL}))
     UNUSED = tuple(s for s in range(64) if s not in USED)
 
 
@@ -228,11 +238,15 @@ def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
         nxt = DONE if st == COUNT[-1] else st + 1
         return out(nxt, arc(b_sect) if b_vis else ACTION_FORWARD)
 
-    if st == BACKUP:
+    if st in BACKUP_CH:
         if not b_vis:
             return out(TURN_B, ACTION_TURN_LEFT)
         if b_dist <= 1:
-            return out(BACKUP, ACTION_BACKWARD)
+            if not BACK_MAX:
+                return out(BACKUP, ACTION_BACKWARD)
+            if st == BACKUP_CH[-1]:
+                return out(FIND_A, ACTION_TURN_LEFT)
+            return out(BACKUP_CH[BACKUP_CH.index(st) + 1], ACTION_BACKWARD)
         if b_dist == 2:
             return out(BCOUNT[0], ACTION_BACKWARD)
         return out(*approach(b_sect, APP_B, APP_BL))
@@ -286,11 +300,14 @@ def next_state_rules() -> list[Rule]:
         _rule(DONE, "count done", states=[COUNT[-1]]),
         _rule(DONE, "count: B within 0.60 m -> done", states=COUNT, b_vis=1, b_dist=(0, 1)),
         _rule(DONE, "count blocked -> done", states=COUNT, **W),
-        _rule(TURN_B, "back-up: B lost -> search", states=[BACKUP], b_vis=0),
-        _rule(HOLD, "back-up: B still close", states=[BACKUP], b_vis=1, b_dist=(0, 1)),
-        _rule(BCOUNT[0], "back-up: B at 0.60..0.90 m -> count back", states=[BACKUP], b_vis=1, b_dist=2),
-        _rule(APP_B[0], "back-up: B far -> approach", states=[BACKUP], b_vis=1, b_dist=3),
-        *([_rule(APP_BL[0], "back-up: B far left -> approach", states=[BACKUP], b_vis=1, b_dist=3, b_sect=(4, 5, 6, 7))]
+        _rule(TURN_B, "back-up: B lost -> search", states=BACKUP_CH, b_vis=0),
+        *([_rule(HOLD, "back-up: B still close", states=[BACKUP], b_vis=1, b_dist=(0, 1))] if not BACK_MAX else
+          [_rule(BACKUP_CH[i + 1], "back-up: B still close, step on", states=[q], b_vis=1, b_dist=(0, 1))
+           for i, q in enumerate(BACKUP_CH[:-1])]
+          + [_rule(FIND_A, "back-up limit: turn and re-orient (search A)", states=[BACKUP_CH[-1]], b_vis=1, b_dist=(0, 1))]),
+        _rule(BCOUNT[0], "back-up: B at 0.60..0.90 m -> count back", states=BACKUP_CH, b_vis=1, b_dist=2),
+        _rule(APP_B[0], "back-up: B far -> approach", states=BACKUP_CH, b_vis=1, b_dist=3),
+        *([_rule(APP_BL[0], "back-up: B far left -> approach", states=BACKUP_CH, b_vis=1, b_dist=3, b_sect=(4, 5, 6, 7))]
           if FAST else []),
         _rule(DONE, "back count done", states=[BCOUNT[-1]]),
         # fertig
@@ -341,10 +358,12 @@ def action_rules() -> list[Rule]:
         _rule(ACTION_ARC_LEFT, "count: B left", states=COUNT, b_vis=1, b_sect=(4, 5, 6, 7)),
         _rule(ACTION_STOP, "count: B within 0.60 m", states=COUNT, b_vis=1, b_dist=(0, 1)),
         _rule(ACTION_STOP, "count blocked", states=COUNT, **W),
-        _rule(ACTION_BACKWARD, "back-up", states=(BACKUP, *BCOUNT)),
-        _rule(ACTION_TURN_LEFT, "back-up: B lost", states=[BACKUP], b_vis=0),
-        _rule(ACTION_ARC_RIGHT, "back-up: B far right", states=[BACKUP], b_vis=1, b_dist=3, b_sect=(0, 1, 2, 3)),
-        _rule(ACTION_ARC_LEFT, "back-up: B far left", states=[BACKUP], b_vis=1, b_dist=3, b_sect=(4, 5, 6, 7)),
+        _rule(ACTION_BACKWARD, "back-up", states=(*BACKUP_CH, *BCOUNT)),
+        _rule(ACTION_TURN_LEFT, "back-up: B lost", states=BACKUP_CH, b_vis=0),
+        *([_rule(ACTION_TURN_LEFT, "back-up limit: turn", states=[BACKUP_CH[-1]], b_vis=1, b_dist=(0, 1))]
+          if BACK_MAX else []),
+        _rule(ACTION_ARC_RIGHT, "back-up: B far right", states=BACKUP_CH, b_vis=1, b_dist=3, b_sect=(0, 1, 2, 3)),
+        _rule(ACTION_ARC_LEFT, "back-up: B far left", states=BACKUP_CH, b_vis=1, b_dist=3, b_sect=(4, 5, 6, 7)),
         # fertig
         _rule(ACTION_STOP, "done", states=DONE_ST),
         _rule(ACTION_STOP, "done search: B visible", states=[DONE_SEARCH], b_vis=1),
@@ -407,6 +426,9 @@ def verify_home_formal(genome: np.ndarray, ticks: int, provenet_root: Path | Non
     def state_in(vals: Iterable[int]) -> int:
         return any_(0, *(mgr.bv_eq_const((*s6, *([0] * 10)), v) for v in vals))
 
+    def state_in_nxt(vals: Iterable[int]) -> int:
+        return any_(0, *(mgr.bv_eq_const(nxt, v) for v in vals))
+
     def field_in(lsb: int, width: int, vals: Iterable[int]) -> int:
         return any_(0, *(all_(*(port[lsb + i] if (v >> i) & 1 else port[lsb + i] ^ 1 for i in range(width))) for v in vals))
 
@@ -446,6 +468,14 @@ def verify_home_formal(genome: np.ndarray, ticks: int, provenet_root: Path | Non
         ),
         "exact_rule_spec_4194304": mgr.bv_eq(o0, _bv_from_rules(mgr, state, port, next_state_rules, action_rules)),
     }
+    if BACK_MAX:
+        # h2b: Rueckwaertskette endet; am Kettenende nie mehr rueckwaerts, sondern umdrehen und neu orientieren
+        b_close = all_(b_vis, field_in(10, 2, [0, 1]))
+        props["backup_bounded_then_turns"] = all_(
+            implies(all_(state_in([BACKUP_CH[-1]]), live, b_close),
+                    all_(mgr.bv_eq_const(nxt, FIND_A), is_act(ACTION_TURN_LEFT))),
+            implies(all_(state_in(BACKUP_CH[:-1]), live, b_close), state_in_nxt(BACKUP_CH[1:])),
+        )
     theorems = {}
     for name, p in props.items():
         r = prove(mgr, p)
@@ -478,7 +508,7 @@ def build_and_export_home(out_dir: Path, name: str, export_c99: bool = True, che
             genome=genome, ticks=ticks, nxt_table=nxt, act_table=act, out_c_path=out / f"{name}.c",
             func_name=f"hexapush_provenet_{FSM_NAME}", provenet_root=provenet_root,
         )
-    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "fast": FAST, "states_used": list(USED),
+    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "fast": FAST, "back_max": BACK_MAX, "states_used": list(USED),
             "rules_vs_scalar_mismatches_4194304": mism, "compile": comp, "formal_verification": formal, "c99": c99,
             "total_time_sec": float(time.perf_counter() - t0)}
     (out / f"{name}_cert.json").write_text(json.dumps(cert, indent=2), encoding="utf-8")
@@ -491,12 +521,13 @@ def main() -> None:
     ap.add_argument("--name", default="hexapush_home_h1")
     ap.add_argument("--n-mid", type=int, default=5)
     ap.add_argument("--b-confirm", type=int, default=1, help="h2: B-Bin-2-Bilder in Folge vor dem Zaehlen")
+    ap.add_argument("--back-max", type=int, default=0, help="h2b: hoechstens so viele Schritte zurueck (0 = unbegrenzt)")
     ap.add_argument("--fast", action="store_true", help="h3: geradeaus nach Seitenwechsel des Tors")
     ap.add_argument("--a-extra", type=int, default=0, help="h2: Schritte weiter auf A zu nach A < 0.40 m")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
-    configure(args.n_mid, args.a_extra, args.b_confirm, args.fast)
+    configure(args.n_mid, args.a_extra, args.b_confirm, args.fast, args.back_max)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_home(args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc,
                                 check_scalar=not args.no_scalar_check)
