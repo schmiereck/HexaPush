@@ -84,6 +84,7 @@ B_CONFIRM = 1
 B_PEND: tuple[int, ...] = ()
 FAST = False
 BACK_MAX = 0
+IGNORE_CLOSE_SEARCH = False  # h3bc3 (Live 29): 'B nah' beim Suchen auf der Stelle ignorieren
 CLOSE_CONFIRM = False   # h2c (Live-Lauf 18): auch 'B nah' (Bin 0/1) erst nach b_confirm Bildern in Folge glauben
 AMOUNTS = False          # h4 (Nutzer 2026-12-05): Schrittmenge je Entscheidung als eigenes, bewiesenes Ausgabefeld
 AMT_UNIT = 0.25          # Gangzyklen pro Mengen-Code (4 Bit: 0..15 -> 0..3.75 Zyklen)
@@ -102,7 +103,7 @@ UNUSED: tuple[int, ...] = ()
 
 
 def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool = False, back_max: int = 0,
-              amounts: bool = False, close_confirm: bool = False) -> None:
+              amounts: bool = False, close_confirm: bool = False, ignore_close_search: bool = False) -> None:
     """n_mid: Schritte nach B-Distanz 0.90 m; a_extra (h2): Schritte weiter auf A zu nach A < 0.40 m (Querversatz);
     b_confirm (h2): so viele B-Bilder in Folge mit Distanz-Bin 2, bevor gezaehlt wird (Encoder liest 3->2 zu frueh);
     fast (h3): auf langen Strecken geradeaus, sobald das Tor die Mitte kreuzt (Seitenwechsel), sonst Bogen;
@@ -114,6 +115,8 @@ def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool =
     if close_confirm and b_confirm < 2:
         raise ValueError("close_confirm needs b_confirm >= 2")
     CLOSE_CONFIRM = bool(close_confirm)
+    global IGNORE_CLOSE_SEARCH
+    IGNORE_CLOSE_SEARCH = bool(ignore_close_search)
     if not 0 <= back_max <= 4:
         raise ValueError("back_max in 0..4")
     BACK_MAX = back_max
@@ -126,7 +129,7 @@ def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool =
         raise ValueError("b_confirm in 1..3")
     N_MID, A_EXTRA, B_CONFIRM = n_mid, a_extra, b_confirm
     FSM_NAME = ("home_h3" if fast else "home_h1" if (a_extra, b_confirm) == (0, 1) else "home_h2") + (
-        "b" if back_max else "") + ("c" if close_confirm else "")
+        "b" if back_max else "") + ("c" if close_confirm else "") + ("i" if ignore_close_search else "")
     if amounts:
         FSM_NAME = "home_h4"
     FAST = bool(fast)
@@ -222,6 +225,9 @@ def eval_home_scalar(state: int, port_word: int) -> tuple[int, int]:
         i = seq.index(st)
         nxt = FIND_A_R if (st == ESC_A[-1]) else FIND_B_R if (st == ESC_B[-1]) else st + 1
         return out(nxt, ACTION_TURN_LEFT if i < 2 else ACTION_FORWARD)
+
+    if IGNORE_CLOSE_SEARCH and st in (TURN_B, FIND_B_R) and b_vis and b_dist <= 1:
+        return out(st, ACTION_TURN_LEFT if st == TURN_B else ACTION_TURN_RIGHT)
 
     if st in B_SEEKERS:
         if (st in APP_BX or st in B_PEND) and wall_free:
@@ -319,6 +325,8 @@ def next_state_rules() -> list[Rule]:
         _rule(DONE, "blocked with B within 0.90 m -> done", states=B_PEND[-1:] if CLOSE_CONFIRM else (*APP_BX, *B_PEND),
               b_vis=1, b_dist=(0, 1, 2), **W),
         _rule(FIND_B_R, "evade B done -> search B turning right", states=[ESC_B[-1]]),
+        *([_rule(HOLD, "search B: 'B close' without approach is ignored, keep turning", states=(TURN_B, FIND_B_R),
+                 b_vis=1, b_dist=(0, 1))] if IGNORE_CLOSE_SEARCH else []),
         # Zaehlen
         _rule(DONE, "count done", states=[COUNT[-1]]),
         _rule(DONE, "count: B within 0.60 m -> done", states=COUNT, b_vis=1, b_dist=(0, 1)),
@@ -378,6 +386,9 @@ def action_rules() -> list[Rule]:
         _rule(ACTION_BACKWARD, "approach B blocked -> evade", states=(*APP_BX, *B_PEND), **W),
         _rule(ACTION_STOP, "blocked with B within 0.90 m -> done", states=(*APP_BX, *B_PEND), b_vis=1, b_dist=(0, 1, 2), **W),
         _rule(ACTION_FORWARD, "evade: walk", states=ESC_B[2:]),
+        *([_rule(ACTION_TURN_LEFT, "search B: ignore close B", states=[TURN_B], b_vis=1, b_dist=(0, 1)),
+           _rule(ACTION_TURN_RIGHT, "search B right: ignore close B", states=[FIND_B_R], b_vis=1, b_dist=(0, 1))]
+          if IGNORE_CLOSE_SEARCH else []),
         # Zaehlen
         _rule(ACTION_FORWARD, "count: walk on", states=COUNT),
         _rule(ACTION_ARC_RIGHT, "count: B right", states=COUNT, b_vis=1, b_sect=(0, 1, 2, 3)),
@@ -562,6 +573,11 @@ def verify_home_formal(genome: np.ndarray, ticks: int, provenet_root: Path | Non
             all_(state_in(early), b_close_c), mgr.bv_eq_const(nxt, BACKUP) ^ 1)
         # Lauf 19: auch an der Bande nie 'fertig' aus einem einzelnen B-Bild
         props["done_from_B_search_only_after_confirm"] = implies(state_in(early), mgr.bv_eq_const(nxt, DONE) ^ 1)
+    if IGNORE_CLOSE_SEARCH:
+        b_close_s = all_(b_vis, field_in(10, 2, [0, 1]))
+        props["close_B_ignored_while_searching"] = all_(
+            implies(all_(state_in([TURN_B]), b_close_s), mgr.bv_eq_const(nxt, TURN_B)),
+            implies(all_(state_in([FIND_B_R]), b_close_s), mgr.bv_eq_const(nxt, FIND_B_R)))
     theorems = {}
     for name, p in props.items():
         r = prove(mgr, p)
@@ -612,7 +628,7 @@ def build_and_export_home(out_dir: Path, name: str, export_c99: bool = True, che
                 genome=a_genome, ticks=a_ticks, nxt_table=hold_nxt, act_table=amt, out_c_path=out / f"{name}_amount.c",
                 func_name=f"hexapush_provenet_{FSM_NAME}_amount", provenet_root=provenet_root,
             )
-    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "fast": FAST, "back_max": BACK_MAX, "amounts": AMOUNTS, "close_confirm": CLOSE_CONFIRM,
+    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "fast": FAST, "back_max": BACK_MAX, "amounts": AMOUNTS, "close_confirm": CLOSE_CONFIRM, "ignore_close_search": IGNORE_CLOSE_SEARCH,
             "amount_unit_cycles": AMT_UNIT if AMOUNTS else None, "amount_vs_scalar_mismatches_4194304": a_mism,
             "amount_compile": a_comp, "states_used": list(USED),
             "rules_vs_scalar_mismatches_4194304": mism, "compile": comp, "formal_verification": formal, "c99": c99,
@@ -632,10 +648,11 @@ def main() -> None:
     ap.add_argument("--fast", action="store_true", help="h3: geradeaus nach Seitenwechsel des Tors")
     ap.add_argument("--a-extra", type=int, default=0, help="h2: Schritte weiter auf A zu nach A < 0.40 m")
     ap.add_argument("--close-confirm", action="store_true", help="h2c: auch B nah (< 0.60 m) erst nach b_confirm Bildern glauben")
+    ap.add_argument("--ignore-close-search", action="store_true", help="h3bc3: B nah beim Suchen auf der Stelle ignorieren")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
-    configure(args.n_mid, args.a_extra, args.b_confirm, args.fast, args.back_max, args.amounts, args.close_confirm)
+    configure(args.n_mid, args.a_extra, args.b_confirm, args.fast, args.back_max, args.amounts, args.close_confirm, args.ignore_close_search)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_home(args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc,
                                 check_scalar=not args.no_scalar_check)
