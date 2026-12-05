@@ -9,6 +9,10 @@ Lauf-/Drehaktionen werden mindestens `--hold` s (ein voller Gangzyklus auf dem R
 60 Teilschritte >= 10 ms) gehalten, bevor die FSM neu entscheidet; ein Wechsel nach 0,2 s bricht den Zyklus ab
 (stop -> Beine absenken, gait_phase = 0), dann hebt der Roboter nur die Beine. Gleiche Folgeaktionen laufen
 ohne Unterbrechung weiter. Ein FSM-Schritt entspricht damit live einem Gangzyklus statt 0,2 s.
+Optional Heimweg (`--home-npz`, Nutzer-Idee 2026-12-04): nach der Fangphase (Ende: `--capture-done` Schritte in Folge
+Dose im Schieber und FSM-STOP, oder `--steps` erreicht) `--release-steps` x BACKWARD (Dose loslassen), dann
+`--home-steps` Schritte Heim-FSM (z. B. hexapush_home_h2) mit Heim-Code h0 (policy_server `hexa_home_code`) zur Mitte
+zwischen den Toren, Blick auf Tor B. `--home-only` faehrt nur den Heimweg (Roboter steht irgendwo).
 Optional `--gru`: NetResearchs GRU-Planer schlaegt parallel eine Aktion vor (nur aufgezeichnet, nie ausgefuehrt).
 
 `--dry-run` faehrt NICHT: der Roboter steht, alles andere (Kamera, Code, FSM, Aufnahme) laeuft.
@@ -43,6 +47,7 @@ from sim.safety_detector import (
     ACTION_ARC_LEFT,
     ACTION_ARC_RIGHT,
     ACTION_BACKWARD,
+    BIT_CAN_IN_PUSHER,
     ACTION_FORWARD,
     ACTION_LOOK_DOWN,
     ACTION_LOOK_HOME,
@@ -148,11 +153,27 @@ def main() -> None:
     ap.add_argument("--host", type=str, default="192.168.2.126")
     ap.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "data" / "episodes" / "live_fsm")
     ap.add_argument("--no-gui", action="store_true")
+    ap.add_argument("--home-npz", type=Path, default=None, help="Heim-FSM (Code h0), z. B. exports/hexapush_home_h2.npz")
+    ap.add_argument("--home-steps", type=int, default=120)
+    ap.add_argument("--release-steps", type=int, default=3, help="BACKWARD-Schritte zwischen Fang und Heimweg")
+    ap.add_argument("--capture-done", type=int, default=3, help="Schritte in Folge Dose im Schieber + STOP = gefangen")
+    ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
     args = ap.parse_args()
+    if args.home_only and args.home_npz is None:
+        ap.error("--home-only braucht --home-npz")
 
     fsm = np.load(args.fsm_npz)
     nxt_tab, act_tab = fsm["next_state"], fsm["action"]
     state = int(fsm["initial_state"])
+    home = np.load(args.home_npz) if args.home_npz is not None else None
+    if home is not None and str(home["code_version"]) != "h0":
+        raise SystemExit(f"{args.home_npz}: code_version {home['code_version']} != h0")
+    phase = "home" if args.home_only else "capture"
+    if phase == "home":
+        nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
+    total_steps = (0 if args.home_only else args.steps) + (
+        (0 if args.home_only else args.release_steps) + args.home_steps if home is not None else 0)
+    capt_run, release_left = 0, args.release_steps
 
     conn, srv = connect_policy_server(args.port, args.start_server)
     _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None})
@@ -164,6 +185,7 @@ def main() -> None:
     rec = EpisodeRecorder(task_id=args.task, source=f"real_fsm_{mode}")
     tracker = SafetyTrackerV2()
     codes: list[int] = []
+    phases: list[str] = []
     states: list[int] = []
     proposed: list[int] = []
     gru_acts: list[int] = []
@@ -175,7 +197,7 @@ def main() -> None:
     t0 = time.monotonic()
     reason = "steps_done"
     try:
-        for step in range(args.steps):
+        for step in range(total_steps):
             step_t0 = time.monotonic()
             rgb, frame_age = bridge.capture_rgb()
             fovea, periph = extract_retina_v1(rgb)
@@ -189,23 +211,48 @@ def main() -> None:
                 "head": np.array([[pan_deg, tilt_deg]], np.float32),
                 "task": np.array([args.task], np.int64),
             }
-            code = int(_call(conn, {"op": "hexa_code"}, arrs)[1]["code"][0]) & 0xFFF
+            if phase == "release":
+                code = 0
+            else:
+                op = "hexa_home_code" if phase == "home" else "hexa_code"
+                code = int(_call(conn, {"op": op}, arrs)[1]["code"][0]) & 0xFFF
             gru = -1
-            if args.gru:
+            if args.gru and phase == "capture":
                 gru = int(_call(conn, {"op": "hexa_gru_act"}, dict(arrs, prev=np.array([prev_exec_gru], np.int64)))[1]["act"][0])
 
             port = code | (sb << 12)
             state_in = state
-            prop = int(act_tab[state_in, port])
-            state = int(nxt_tab[state_in, port])
+            phase_in = phase
+            if phase == "release":
+                prop = ACTION_BACKWARD
+                release_left -= 1
+                if release_left <= 0:
+                    phase = "home"
+                    nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
+            else:
+                prop = int(act_tab[state_in, port])
+                state = int(nxt_tab[state_in, port])
             act = apply_safety_shield_v1(prop, sb)
+            if phase == "capture" and home is not None:
+                cip = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
+                capt_run = capt_run + 1 if (cip and prop == ACTION_STOP) else 0
+                if capt_run >= args.capture_done or step + 1 == args.steps:
+                    phase = "release" if args.release_steps > 0 else "home"
+                    if phase == "home":
+                        nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
             if args.dry_run:
                 act = ACTION_STOP
 
+            if phase_in == "home":
+                code_txt = (f"h0 0x{code:03X} A vis={code & 1} sect={(code >> 1) & 7} dist={(code >> 4) & 3} | "
+                            f"B vis={(code >> 6) & 1} sect={(code >> 7) & 7} dist={(code >> 10) & 3}  safety 0b{sb:04b}")
+            else:
+                code_txt = (f"code 0x{code:03X} vis={code & 1} sect={(code >> 1) & 7} dist={(code >> 4) & 3} "
+                            f"pan_b={(code >> 10) & 3}  safety 0b{sb:04b}")
             lines = [
-                f"{mode} step {step:02d}/{args.steps} t={time.monotonic() - t0:5.1f}s  task {args.task}  state {state_in:2d}->{state:2d}",
-                f"code 0x{code:03X} vis={code & 1} sect={(code >> 1) & 7} dist={(code >> 4) & 3} "
-                f"pan_b={(code >> 10) & 3}  safety 0b{sb:04b}",
+                f"{mode} {phase_in} step {step:02d}/{total_steps} t={time.monotonic() - t0:5.1f}s  task {args.task}  "
+                f"state {state_in:2d}->{state:2d}",
+                code_txt,
                 f"fsm {ACTION_NAMES[prop]} -> exec {ACTION_NAMES[act]}"
                 + (f"   gru {ACTION_NAMES[gru] if 0 <= gru < 13 else gru}" if args.gru else ""),
             ]
@@ -228,9 +275,10 @@ def main() -> None:
                 act = ACTION_STOP
                 reason = "manual_stop"
 
-            last = quit_req or step + 1 == args.steps
+            last = quit_req or step + 1 == total_steps
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
             codes.append(code)
+            phases.append(phase_in)
             states.append(state_in)
             proposed.append(prop)
             gru_acts.append(gru)
@@ -294,6 +342,8 @@ def main() -> None:
         head_dt_sec=np.asarray(float(args.head_dt)),
         encoder=np.asarray(args.encoder),
         dt_sec=np.asarray(float(args.dt)),
+        phase=np.asarray(phases),
+        home_npz=np.asarray(str(args.home_npz) if args.home_npz is not None else ""),
     )
     np.savez_compressed(npz_path, **payload)
     print(f"[live_fsm] episode -> {npz_path}")
