@@ -192,6 +192,9 @@ def main() -> None:
     ap.add_argument("--home-npz", type=Path, default=None, help="Heim-FSM (Code h0), z. B. exports/hexapush_home_h2.npz")
     ap.add_argument("--home-steps", type=int, default=120)
     ap.add_argument("--release-steps", type=int, default=3, help="BACKWARD-Schritte zwischen Fang und Heimweg")
+    ap.add_argument("--capture-window", type=int, default=8, help="Fenster (Schritte) fuer --capture-votes")
+    ap.add_argument("--capture-votes", type=int, default=3,
+                    help="so oft 'Dose im Schieber' im Fenster = gefangen (Lauf 32: Bit flackerte 109-118 bei gefangener Dose)")
     ap.add_argument("--capture-done", type=int, default=1,
                     help="Schritte in Folge Dose im Schieber + STOP = gefangen (Lauf 30: 3 lief bei flackerndem Bit an der Bande weiter)")
     ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
@@ -213,6 +216,7 @@ def main() -> None:
     total_steps = (0 if args.home_only else args.steps) + (
         (0 if args.home_only else args.release_steps) + args.home_steps if home is not None else 0)
     capt_run, release_left = 0, args.release_steps
+    cip_hist: list[bool] = []  # Lauf 32: Schieber-Bit flackert bei gefangener Dose
     capture_failed = False
     mirror_file = args.out_dir / "last_mirror.txt"
     if args.mirror == "alternate":
@@ -302,7 +306,12 @@ def main() -> None:
             if phase == "capture" and home is not None:
                 cip = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
                 capt_run = capt_run + 1 if (cip and prop == ACTION_STOP) else 0
-                if not cip and step + 1 == args.steps and not args.home_without_capture:
+                cip_hist = (cip_hist + [cip])[-args.capture_window:]
+                votes = sum(cip_hist)
+                if votes >= args.capture_votes:
+                    print(f"[live_fsm] Dose {votes}x in den letzten {len(cip_hist)} Schritten im Schieber -> gefangen")
+                    capt_run = args.capture_done
+                if votes == 0 and step + 1 == args.steps and not args.home_without_capture:
                     print(f"[live_fsm] Dose nach {args.steps} Schritten nicht gefangen -> kein Heimweg, Ende")
                     capture_failed = True
                 elif capt_run >= args.capture_done or step + 1 == args.steps:
