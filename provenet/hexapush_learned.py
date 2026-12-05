@@ -260,6 +260,52 @@ def teacher_traces(teacher_npz: Path, trace_files: list[Path], player_key: str |
     return np.array(S), np.array(W), np.array(A), np.array(N)
 
 
+def kmeans(x: np.ndarray, k: int, iters: int = 50, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Einfaches k-means (k-means++ Start) in numpy; Rueckgabe Zentren [k, H] und Zuordnung [N]."""
+    rng = np.random.default_rng(seed)
+    x = x.astype(np.float32)
+    c = [x[rng.integers(len(x))]]
+    for _ in range(1, k):
+        d = np.min(((x[:, None, :] - np.stack(c)[None]) ** 2).sum(-1), axis=1)
+        c.append(x[rng.choice(len(x), p=d / d.sum())] if d.sum() > 0 else x[rng.integers(len(x))])
+    c = np.stack(c)
+    for _ in range(iters):
+        lab = np.argmin(((x[:, None, :] - c[None]) ** 2).sum(-1), axis=1)
+        new = np.stack([x[lab == j].mean(0) if (lab == j).any() else c[j] for j in range(k)])
+        if np.allclose(new, c):
+            break
+        c = new
+    return c, np.argmin(((x[:, None, :] - c[None]) ** 2).sum(-1), axis=1)
+
+
+def gru_traces(trace_files: list[Path], n_states: int = 64, init_state_zero: bool = True, seed: int = 0):
+    """GRU-Spuren (NetResearch L1 Export: episode, t, word, action, h, h_next) -> diskrete Zustaende per k-means.
+
+    Zustand 0 ist fuer den Startzustand h0 reserviert (FSM-Startzustand 0); die uebrigen 63 Cluster ueber alle h.
+    """
+    E, W, A, H, HN = [], [], [], [], []
+    for f in trace_files:
+        z = np.load(f)
+        E.append(z["episode"]), W.append(z["word"]), A.append(z["action"]), H.append(z["h"]), HN.append(z["h_next"])
+    W, A = np.concatenate(W), np.concatenate(A)
+    H, HN = np.concatenate(H).astype(np.float32), np.concatenate(HN).astype(np.float32)
+    h0 = H[0] * 0 if init_state_zero else H[0]
+    k = n_states - 1
+    sub = np.random.default_rng(seed).choice(len(H), size=min(len(H), 20000), replace=False)
+    cent, _ = kmeans(H[sub], k, seed=seed)
+    cent = np.concatenate([h0[None], cent])
+
+    def assign(x: np.ndarray) -> np.ndarray:
+        out = np.empty(len(x), np.int64)
+        for i in range(0, len(x), 8192):
+            out[i:i + 8192] = np.argmin(((x[i:i + 8192, None, :] - cent[None]) ** 2).sum(-1), axis=1)
+        return out
+
+    S, N = assign(H), assign(HN)
+    resid = float(np.mean(((H - cent[S]) ** 2).sum(-1)) / max(np.mean((H ** 2).sum(-1)), 1e-9))
+    return S, W, A, N, {"n_states": n_states, "steps": int(len(W)), "relative_quantisation_error": round(resid, 4)}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -270,7 +316,24 @@ def main() -> None:
     p.add_argument("--max-leaves-act", type=int, default=96)
     p.add_argument("--max-leaves-ns", type=int, default=128)
     p.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "exports")
+    g = sub.add_parser("distill-gru", help="gelerntes GRU (Spuren mit h) -> 64-Zustands-Automat")
+    g.add_argument("--traces", type=Path, nargs="+", required=True)
+    g.add_argument("--name", required=True)
+    g.add_argument("--max-leaves-act", type=int, default=128)
+    g.add_argument("--max-leaves-ns", type=int, default=256)
+    g.add_argument("--code-version", default="code_v0")
+    g.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "exports")
     a = ap.parse_args()
+    if a.cmd == "distill-gru":
+        S, W, A, N, qinfo = gru_traces(a.traces)
+        res = distill(S, W, A, N, a.max_leaves_act, a.max_leaves_ns)
+        print(json.dumps({**res["info"], "quantisation": qinfo}))
+        cert = build_export(res, a.out_dir, a.name, {"source": "distill-gru", "traces": [str(t) for t in a.traces],
+                                                       "quantisation": qinfo, "code_version": a.code_version})
+        f = cert["formal_verification"]
+        print(f"[learned {a.name}] proved={sum(t['status'] == 'PROVED' for t in f['theorems'].values())}/{len(f['theorems'])}")
+        print(f"[export] {cert['paths']['npz']}")
+        return
     S, W, A, N = teacher_traces(a.teacher, a.traces)
     res = distill(S, W, A, N, a.max_leaves_act, a.max_leaves_ns)
     print(json.dumps(res["info"]))
