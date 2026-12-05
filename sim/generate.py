@@ -71,8 +71,11 @@ def run_episode(sim: HexaPushSim, policy, task_id=None, shield=True) -> tuple[di
 
 
 def _worker(args):
-    seed, n, policy, out_dir, max_steps, shield, spec, can_look = args
-    rand = Randomization(can_bands_p=0.7, can_light_lid_p=0.5) if can_look else Randomization()
+    seed, n, policy, out_dir, max_steps, shield, spec, can_look, scene_look = args
+    look = dict(can_bands_p=0.7, can_light_lid_p=0.5) if can_look else {}
+    if scene_look:
+        look.update(clutter_p=0.8, goal_look_p=0.8)
+    rand = Randomization(**look)
     cfg = SimConfig(max_steps=max_steps, spec=spec, rand=rand)
     sim = HexaPushSim(cfg, seed=seed)
     rng = np.random.default_rng(seed + 10_000)
@@ -103,11 +106,13 @@ def main():
     ap.add_argument("--no-shield", action="store_true")
     ap.add_argument("--spec", choices=list(SIM_SPECS), default=SIM_SPEC_VERSION)
     ap.add_argument("--can-look", action="store_true", help="zufaellige Baender und helle Deckel an den Dosen")
+    ap.add_argument("--scene-look", action="store_true",
+                    help="Stoerobjekte ausserhalb der Bande (p 0,8) und zufaelliges Aussehen der Tor-Tafeln (p 0,8)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     per = [a.episodes // a.workers + (i < a.episodes % a.workers) for i in range(a.workers)]
-    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield, a.spec, a.can_look) for i, n in enumerate(per) if n > 0]
+    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield, a.spec, a.can_look, a.scene_look) for i, n in enumerate(per) if n > 0]
     t0 = time.time()
     if a.workers > 1:
         with Pool(a.workers) as p:

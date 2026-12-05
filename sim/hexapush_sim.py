@@ -91,6 +91,10 @@ class Randomization:
     # und helle Deckel. 0 = aus (Standard; dann keine Zufallszuege, Szenen wie bisher). generate --can-look setzt sie.
     can_bands_p: float = 0.0             # je Dose: Wahrscheinlichkeit fuer 1-3 Baender (Hoehe, Breite, Farbe zufaellig)
     can_light_lid_p: float = 0.0         # je Dose: Wahrscheinlichkeit fuer einen hellen Deckel (Weiss/Silber/Gold)
+    # Umgebung und Tore (NetResearch 2026-12-05, nur Optik): live hielt unser Encoder Loetstation, Holztuer und nahe
+    # Dosen fuer Tor B. 0 = aus (Standard; keine Zufallszuege, Szenen wie bisher). generate --scene-look setzt sie.
+    clutter_p: float = 0.0               # je Szene: Wahrscheinlichkeit fuer 2-7 Stoerobjekte knapp ausserhalb der Bande
+    goal_look_p: float = 0.0             # je Szene: Tor-Tafeln mit zufaelligem Weiss, Kontrast, Rahmen, Groesse +-5 %
     friction: tuple[float, float] = (0.25, 0.7)
     can_mass: tuple[float, float] = (0.04, 0.20)
     slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
@@ -114,27 +118,112 @@ class SimConfig:
     height: int = 480
 
 
-def goal_geoms() -> str:
+def goal_geoms(look=None) -> str:
     """Tor A (x = -0.75): weisse A5-Tafel mit 2x3-Schachbrett (Felder 7 x 7.5 cm); Tor B (x = +0.75):
-    weisse Tafel mit konzentrischer Zielscheibe. Nur sichtbar (die Bande dahinter haelt die Dosen auf)."""
+    weisse Tafel mit konzentrischer Zielscheibe. Nur sichtbar (die Bande dahinter haelt die Dosen auf).
+    look (je Tor, aus _goal_look): {"white": rgb, "dark": rgb, "scale": f, "frame": rgb | None}; None = Standard."""
     out = []
+    std = {"white": "0.93 0.93 0.93", "dark": "0.06 0.06 0.06", "scale": 1.0, "frame": None}
+    L = look or (std, std)
     for k, sx in ((0, -1), (1, 1)):
         x = sx * (TABLE_X - 0.002)
-        out.append(f'  <geom name="goal_{k}_board" type="box" size="0.002 {GOAL_W / 2} {GOAL_H / 2}" pos="{x} 0 {GOAL_H / 2}"'
-                   f' rgba="0.93 0.93 0.93 1" contype="0" conaffinity="0"/>')
+        f = L[k]["scale"]
+        out.append(f'  <geom name="goal_{k}_board" type="box" size="0.002 {f * GOAL_W / 2:.4f} {f * GOAL_H / 2:.4f}"'
+                   f' pos="{x} 0 {f * GOAL_H / 2:.4f}" rgba="{L[k]['white']} 1" contype="0" conaffinity="0"/>')
+        if L[k]["frame"] is not None:
+            xf, w = x - sx * 0.0035, 0.008
+            for y, z, sy, sz in ((0, f * GOAL_H - w / 2, f * GOAL_W / 2, w / 2), (0, w / 2, f * GOAL_W / 2, w / 2),
+                                 (f * GOAL_W / 2 - w / 2, f * GOAL_H / 2, w / 2, f * GOAL_H / 2),
+                                 (-f * GOAL_W / 2 + w / 2, f * GOAL_H / 2, w / 2, f * GOAL_H / 2)):
+                out.append(f'  <geom type="box" size="0.0005 {sy:.4f} {sz:.4f}" pos="{xf:.4f} {y:.4f} {z:.4f}"'
+                           f' rgba="{L[k]['frame']} 1" contype="0" conaffinity="0"/>')
+    f = L[0]["scale"]
     xa = -TABLE_X + 0.0045
     for r in range(2):
         for c in range(3):
             if (r + c) % 2 == 0:
-                y = (c - 1) * GOAL_W / 3
-                z = GOAL_H / 4 + r * GOAL_H / 2
-                out.append(f'  <geom type="box" size="0.0005 {GOAL_W / 6} {GOAL_H / 4}" pos="{xa} {y:.4f} {z:.4f}"'
-                           f' rgba="0.06 0.06 0.06 1" contype="0" conaffinity="0"/>')
-    for i, (rad, col) in enumerate(((0.07, 0.06), (0.05, 0.93), (0.03, 0.06), (0.012, 0.93))):
+                y = f * (c - 1) * GOAL_W / 3
+                z = f * (GOAL_H / 4 + r * GOAL_H / 2)
+                out.append(f'  <geom type="box" size="0.0005 {f * GOAL_W / 6:.4f} {f * GOAL_H / 4:.4f}" pos="{xa} {y:.4f} {z:.4f}"'
+                           f' rgba="{L[0]['dark']} 1" contype="0" conaffinity="0"/>')
+    f = L[1]["scale"]
+    for i, (rad, dark) in enumerate(((0.07, True), (0.05, False), (0.03, True), (0.012, False))):
         xb = TABLE_X - 0.0045 - 0.0006 * i
-        out.append(f'  <geom type="cylinder" size="{rad} 0.0003" pos="{xb:.4f} 0 {GOAL_H / 2}" euler="0 1.5708 0"'
-                   f' rgba="{col} {col} {col} 1" contype="0" conaffinity="0"/>')
+        col = L[1]["dark"] if dark else L[1]["white"]
+        out.append(f'  <geom type="cylinder" size="{f * rad:.4f} 0.0003" pos="{xb:.4f} 0 {f * GOAL_H / 2:.4f}" euler="0 1.5708 0"'
+                   f' rgba="{col} 1" contype="0" conaffinity="0"/>')
     return "\n".join(out)
+
+
+def _goal_look(rng):
+    """Zufaelliges Aussehen beider Tor-Tafeln (Papierweiss, Druckschwaerze, optionaler Rahmen, Groesse +-5 %)."""
+    look = []
+    for k in range(2):
+        w = rng.uniform(0.75, 1.0)
+        white = np.clip(w * (1 + rng.normal(0, 0.03, 3)), 0, 1)
+        dark = np.clip(rng.uniform(0.02, 0.30) * (1 + rng.normal(0, 0.1, 3)), 0, 1)
+        frame = None
+        if rng.random() < 0.5:     # SPEC: optional Cyan- (A) / Magenta-Rahmen (B); sonst schwarz/grau/zufaellig
+            u = rng.random()
+            frame = (np.array((0.1, 0.75, 0.85) if k == 0 else (0.85, 0.15, 0.7)) if u < 0.4 else
+                     np.full(3, rng.uniform(0.05, 0.5)) if u < 0.8 else rng.uniform(0.05, 0.95, 3))
+        fmt = lambda c: f"{c[0]:.3f} {c[1]:.3f} {c[2]:.3f}"  # noqa: E731
+        look.append({"white": fmt(white), "dark": fmt(dark), "scale": float(rng.uniform(0.95, 1.05)),
+                     "frame": None if frame is None else fmt(frame)})
+    return look
+
+
+WOOD_RGB = ((0.55, 0.38, 0.20), (0.70, 0.52, 0.30), (0.40, 0.26, 0.14), (0.82, 0.70, 0.50), (0.90, 0.88, 0.84))
+DEVICE_RGB = ((0.12, 0.12, 0.13), (0.45, 0.46, 0.48), (0.80, 0.80, 0.78), (0.15, 0.30, 0.65), (0.70, 0.15, 0.12),
+              (0.85, 0.65, 0.15))
+
+
+def _clutter(rng):
+    """2-7 Stoerobjekte knapp ausserhalb der Bande (nur Optik): Holzflaechen (Tuer, Schrank), Geraete mit Knoepfen
+    (Loetstation), kontrastreiche Streifenflaechen. Stehen auf Tischhoehe oder auf dem Boden."""
+    out = []
+    for k in range(int(rng.integers(2, 8))):
+        side = int(rng.integers(4))
+        if side < 2:
+            x = (1 if side == 0 else -1) * rng.uniform(TABLE_X + 0.10, TABLE_X + 0.75)
+            y = rng.uniform(-TABLE_Y - 0.4, TABLE_Y + 0.4)
+        else:
+            y = (1 if side == 2 else -1) * rng.uniform(TABLE_Y + 0.10, TABLE_Y + 0.75)
+            x = rng.uniform(-TABLE_X - 0.4, TABLE_X + 0.4)
+        yaw = math.atan2(-y, -x) + rng.normal(0, 0.3)
+        kind = rng.choice(["panel", "device", "stripes"], p=[0.4, 0.4, 0.2])
+        g = []
+        if kind == "panel":
+            w, h = rng.uniform(0.3, 0.9), rng.uniform(0.4, 1.4)
+            z0 = -0.75 if rng.random() < 0.5 else 0.0
+            c = np.clip(np.array(WOOD_RGB[int(rng.integers(len(WOOD_RGB)))]) * rng.uniform(0.8, 1.2), 0, 1)
+            g.append(f'<geom type="box" size="0.02 {w / 2:.3f} {h / 2:.3f}" pos="0 0 {z0 + h / 2:.3f}" rgba="{_rgb(c, rng, 0.03)} 1"/>')
+            if rng.random() < 0.6:   # Griff
+                g.append(f'<geom type="box" size="0.015 0.01 0.06" pos="0.025 {rng.uniform(-w / 2.5, w / 2.5):.3f} '
+                         f'{z0 + h * rng.uniform(0.3, 0.7):.3f}" rgba="{_rgb((0.7, 0.7, 0.72), rng, 0.1)} 1"/>')
+        elif kind == "device":
+            sx, sy, sz = rng.uniform(0.04, 0.14, 3)
+            c = DEVICE_RGB[int(rng.integers(len(DEVICE_RGB)))]
+            g.append(f'<geom type="box" size="{sx:.3f} {sy:.3f} {sz:.3f}" pos="0 0 {sz:.3f}" rgba="{_rgb(c, rng, 0.05)} 1"/>')
+            for _ in range(int(rng.integers(1, 5))):
+                kc = DEVICE_RGB[int(rng.integers(len(DEVICE_RGB)))] if rng.random() < 0.7 else rng.uniform(0, 1, 3)
+                g.append(f'<geom type="cylinder" size="{rng.uniform(0.008, 0.025):.3f} 0.006" euler="0 1.5708 0"'
+                         f' pos="{sx + 0.006:.3f} {rng.uniform(-sy, sy) * 0.8:.3f} {rng.uniform(0.2, 1.8) * sz:.3f}"'
+                         f' rgba="{_rgb(kc, rng, 0.05)} 1"/>')
+        else:
+            w, h = rng.uniform(0.15, 0.5), rng.uniform(0.15, 0.6)
+            z0 = 0.0 if rng.random() < 0.6 else rng.uniform(0.1, 0.4)
+            light, dark = rng.uniform(0.6, 0.95), rng.uniform(0.02, 0.3)
+            g.append(f'<geom type="box" size="0.01 {w / 2:.3f} {h / 2:.3f}" pos="0 0 {z0 + h / 2:.3f}" rgba="{light:.3f} {light:.3f} {light:.3f} 1"/>')
+            n, vert = int(rng.integers(2, 5)), rng.random() < 0.5
+            for i in range(n):
+                t = (i + 0.5) / n - 0.5
+                size = f"0.0005 {w / (3 * n):.3f} {h / 2:.3f}" if vert else f"0.0005 {w / 2:.3f} {h / (3 * n):.3f}"
+                pos = f"0.011 {t * w:.3f} {z0 + h / 2:.3f}" if vert else f"0.011 0 {z0 + h / 2 + t * h:.3f}"
+                g.append(f'<geom type="box" size="{size}" pos="{pos}" rgba="{dark:.3f} {dark:.3f} {dark:.3f} 1"/>')
+        g = [s.replace("<geom ", '<geom contype="0" conaffinity="0" ') for s in g]
+        out.append(f'  <body name="clutter_{k}" pos="{x:.3f} {y:.3f} 0" euler="0 0 {yaw:.3f}">{"".join(g)}</body>')
+    return out
 
 
 def _quat_mul(a, b):
@@ -226,6 +315,7 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
     shadows = "true" if rng.random() < R.shadows_p else "false"
     hw = RAIL_H / 2
     lines = [f"""<mujoco model="hexapush_s1">
+ <compiler angle="radian"/>
  <option timestep="0.002" integrator="implicitfast"/>
  <visual><global offwidth="{cfg.width}" offheight="{cfg.height}"/><quality shadowsize="2048"/>
   <headlight ambient="{amb:.3f} {amb:.3f} {amb:.3f}" diffuse="{hl:.3f} {hl:.3f} {hl:.3f}" specular="0 0 0"/></visual>
@@ -295,6 +385,11 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
   <position name="ayaw" joint="ryaw" kp="60" kv="2"/>
  </actuator>
 </mujoco>""")
+    # Umgebung und Tore (nur wenn eingeschaltet; die Zuege kommen nach allen anderen, Szenen sonst unveraendert)
+    if R.goal_look_p > 0 and rng.random() < R.goal_look_p:
+        lines[1] = goal_geoms(_goal_look(rng))
+    if R.clutter_p > 0 and rng.random() < R.clutter_p:
+        lines[1:1] = _clutter(rng)
     # Kontakte mit dem Tisch (world) sind fuer den Rumpf ausgeschlossen; Banden sind ebenfalls world-Geoms,
     # daher eigene Bandenkontakte ueber einen separaten Koerper (siehe _wall_body unten).
     xml = "\n".join(lines)
