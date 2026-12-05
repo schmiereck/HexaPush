@@ -13,6 +13,8 @@ Optional Heimweg (`--home-npz`, Nutzer-Idee 2026-12-04): nach der Fangphase (End
 Dose im Schieber und FSM-STOP, oder `--steps` erreicht) `--release-steps` x BACKWARD (Dose loslassen), dann
 `--home-steps` Schritte Heim-FSM (z. B. hexapush_home_h2) mit Heim-Code h0 (policy_server `hexa_home_code`) zur Mitte
 zwischen den Toren, Blick auf Tor B. `--home-only` faehrt nur den Heimweg (Roboter steht irgendwo).
+Hat die FSM-`.npz` eine Tabelle `amount` (Schrittmenge, z. B. Heim-FSM h4), wird eine Lauf-/Drehaktion
+`amount[state, port] * amount_unit_cycles` Gangzyklen lang gehalten statt genau einem (`--hold` = 1 Zyklus).
 Optional `--gru`: NetResearchs GRU-Planer schlaegt parallel eine Aktion vor (nur aufgezeichnet, nie ausgefuehrt).
 
 `--dry-run` faehrt NICHT: der Roboter steht, alles andere (Kamera, Code, FSM, Aufnahme) laeuft.
@@ -175,6 +177,13 @@ def main() -> None:
         (0 if args.home_only else args.release_steps) + args.home_steps if home is not None else 0)
     capt_run, release_left = 0, args.release_steps
 
+    def amount_tab(z: Any) -> tuple[np.ndarray | None, float]:
+        if z is not None and "amount" in z.files:
+            return z["amount"], float(z["amount_unit_cycles"])
+        return None, 1.0
+
+    amt_tab, amt_unit = amount_tab(home if phase == "home" else fsm)
+
     conn, srv = connect_policy_server(args.port, args.start_server)
     _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None})
     if args.gru:
@@ -186,6 +195,7 @@ def main() -> None:
     tracker = SafetyTrackerV2()
     codes: list[int] = []
     phases: list[str] = []
+    amounts: list[float] = []
     states: list[int] = []
     proposed: list[int] = []
     gru_acts: list[int] = []
@@ -229,8 +239,11 @@ def main() -> None:
                 if release_left <= 0:
                     phase = "home"
                     nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
+                    amt_tab, amt_unit = amount_tab(home)
+                cycles = 1.0
             else:
                 prop = int(act_tab[state_in, port])
+                cycles = float(amt_tab[state_in, port]) * amt_unit if amt_tab is not None else 1.0
                 state = int(nxt_tab[state_in, port])
             act = apply_safety_shield_v1(prop, sb)
             if phase == "capture" and home is not None:
@@ -240,6 +253,7 @@ def main() -> None:
                     phase = "release" if args.release_steps > 0 else "home"
                     if phase == "home":
                         nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
+                        amt_tab, amt_unit = amount_tab(home)
             if args.dry_run:
                 act = ACTION_STOP
 
@@ -253,7 +267,7 @@ def main() -> None:
                 f"{mode} {phase_in} step {step:02d}/{total_steps} t={time.monotonic() - t0:5.1f}s  task {args.task}  "
                 f"state {state_in:2d}->{state:2d}",
                 code_txt,
-                f"fsm {ACTION_NAMES[prop]} -> exec {ACTION_NAMES[act]}"
+                f"fsm {ACTION_NAMES[prop]} -> exec {ACTION_NAMES[act]}" + (f" x{cycles:.2f}" if cycles != 1.0 else "")
                 + (f"   gru {ACTION_NAMES[gru] if 0 <= gru < 13 else gru}" if args.gru else ""),
             ]
             print(" | ".join(lines), flush=True)
@@ -281,6 +295,7 @@ def main() -> None:
             phases.append(phase_in)
             states.append(state_in)
             proposed.append(prop)
+            amounts.append(cycles)
             gru_acts.append(gru)
 
             bridge.apply_action(act)
@@ -289,7 +304,7 @@ def main() -> None:
             if quit_req:
                 break
             if act in LOCOMOTION:
-                period = args.hold
+                period = args.hold * cycles
             elif act in (ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN, ACTION_LOOK_HOME):
                 period = args.head_dt
             else:
@@ -343,6 +358,7 @@ def main() -> None:
         encoder=np.asarray(args.encoder),
         dt_sec=np.asarray(float(args.dt)),
         phase=np.asarray(phases),
+        amount_cycles=np.asarray(amounts, np.float32),
         home_npz=np.asarray(str(args.home_npz) if args.home_npz is not None else ""),
     )
     np.savez_compressed(npz_path, **payload)

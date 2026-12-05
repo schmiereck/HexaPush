@@ -503,3 +503,26 @@ def test_hexapush_home_h2_confirms_goal_B_bin2_three_times_10_of_10() -> None:
         assert formal["all_proved"] is True and len(formal["theorems"]) == 10
     finally:
         h.configure(5)
+
+
+def test_hexapush_home_h4_step_amounts_search_turns_two_cycles_15_of_15() -> None:
+    """Heim-FSM h4: Schrittmenge (Viertel-Zyklen) als eigenes Programm; Suchdrehung 2 Zyklen, sonst 1; 15/15."""
+    import provenet.hexapush_home_fsm as h
+
+    try:
+        h.configure(6, b_confirm=3, back_max=4, amounts=True)
+        amt = h.build_amount_table()
+        rng = np.random.default_rng(37)
+        for s, pw in zip(rng.integers(0, 64, 20000), rng.integers(0, 65536, 20000)):
+            assert h.eval_home_amount(int(s), int(pw)) == int(amt[s, pw])
+        assert int(amt[h.FIND_A, 0]) == 8 and int(amt[h.TURN_B, 0]) == 8      # nichts gesehen: 2 Zyklen drehen
+        assert int(amt[h.FIND_A, 1]) == 4 and int(amt[h.APP_A[0], 0]) == 4    # Tor gesehen / Annaeherung: 1 Zyklus
+        assert int(amt[h.FIND_A, 1 << 13]) == 4                               # Kamera veraltet
+        genome, ticks, _ = h.compile_fsm_v2(None, h.next_state_rules, h.action_rules)
+        a_genome, a_ticks, a_comp = h.compile_fsm_v2(None, h.amount_state_rules, h.amount_rules, shield=False,
+                                                      act_default=h.AMT_DEFAULT)
+        assert a_comp["sample_mismatches"] == 0
+        formal = h.verify_home_formal(genome, ticks, None, a_genome, a_ticks)
+        assert formal["all_proved"] is True and len(formal["theorems"]) == 15
+    finally:
+        h.configure(5)

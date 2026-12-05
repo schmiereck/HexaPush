@@ -396,7 +396,9 @@ def _expanded(rules: list[Rule]) -> list[tuple[int, int, int, int, int]]:
     return [(cm, cp, sm, sp, r.value) for r in rules for cm, cp, sm, sp in expand_rule(r)]
 
 
-def build_fsm_v2_tables(ns_rules: Any = None, act_rules: Any = None) -> tuple[np.ndarray, np.ndarray]:
+def build_fsm_v2_tables(ns_rules: Any = None, act_rules: Any = None, shield: bool = True,
+                        act_default: int = ACTION_TURN_LEFT) -> tuple[np.ndarray, np.ndarray]:
+    """shield=False / act_default: fuer Zusatz-Ausgaben ohne Aktionsbedeutung (z. B. Schrittmenge, hexapush_amount)."""
     ns_rules = ns_rules or next_state_rules
     act_rules = act_rules or action_rules
     ports = np.arange(65536, dtype=np.int32)[None, :]
@@ -405,11 +407,12 @@ def build_fsm_v2_tables(ns_rules: Any = None, act_rules: Any = None) -> tuple[np
     for cm, cp, sm, sp, val in _expanded(ns_rules()):
         hit = ((ports & cm) == cp) & ((states & sm) == sp)
         nxt = np.where(hit, states if val == HOLD else val, nxt)
-    act = np.full((64, 65536), ACTION_TURN_LEFT, dtype=np.int32)
+    act = np.full((64, 65536), act_default, dtype=np.int32)
     for cm, cp, sm, sp, val in _expanded(act_rules()):
         hit = ((ports & cm) == cp) & ((states & sm) == sp)
         act = np.where(hit, val, act)
-    act = _shield_tables(act, np.broadcast_to(ports, (64, 65536)))
+    if shield:
+        act = _shield_tables(act, np.broadcast_to(ports, (64, 65536)))
     if int(nxt.max()) >= 64:
         raise AssertionError("next_state >= 64 in rule table")
     return nxt.astype(np.uint8), act.astype(np.uint8)
@@ -431,7 +434,8 @@ def check_rules_against_scalar(nxt: np.ndarray, act: np.ndarray, states: Iterabl
 # 3) Compiler nach Ring1D(4)
 # =====================================================================================================
 def compile_fsm_v2(
-    provenet_root: Path | None = None, ns_rules: Any = None, act_rules: Any = None
+    provenet_root: Path | None = None, ns_rules: Any = None, act_rules: Any = None, shield: bool = True,
+    act_default: int = ACTION_TURN_LEFT,
 ) -> tuple[np.ndarray, int, dict[str, Any]]:
     ns_rules = ns_rules or next_state_rules
     act_rules = act_rules or action_rules
@@ -457,7 +461,7 @@ def compile_fsm_v2(
     for _ in range(4):
         b.tick(w0=enc(Op.ADD, Src.O, 0, Src.O, 0))
 
-    b.emit_build_const_c1_using_c2_one(ACTION_TURN_LEFT)
+    b.emit_build_const_c1_using_c2_one(act_default)
     b.tick(w0=enc(Op.OR, Src.O, 0, Src.N0, 0))
     n_act = 0
     for cm, cp, sm, sp, val in _expanded(act_rules()):
@@ -465,12 +469,13 @@ def compile_fsm_v2(
         _emit_set_low4_act_if_c1(b, Op, Src, enc, val)
         n_act += 1
 
-    _emit_shield(b, Op, Src, enc)
+    if shield:
+        _emit_shield(b, Op, Src, enc)
 
     ticks = len(b.rows)
     genome = np.asarray(b.rows, dtype=np.uint16).T[:, None, :].copy()
 
-    exp_nxt, exp_act = build_fsm_v2_tables(ns_rules, act_rules)
+    exp_nxt, exp_act = build_fsm_v2_tables(ns_rules, act_rules, shield=shield, act_default=act_default)
     rng = np.random.default_rng(42)
     ports = np.concatenate(
         [np.array([0x0000, 0x0001, 0x0401, 0x0801, 0x0C01, 0x0C09, 0x0400, 0x1000, 0x2000, 0x4000, 0x4401,
@@ -498,7 +503,8 @@ def compile_fsm_v2(
 # =====================================================================================================
 # 4) Formale Beweise
 # =====================================================================================================
-def _bv_from_rules(mgr: Any, state_bv: Any, port_bv: Any, ns_rules: Any = None, act_rules: Any = None) -> Any:
+def _bv_from_rules(mgr: Any, state_bv: Any, port_bv: Any, ns_rules: Any = None, act_rules: Any = None,
+                   shield: bool = True, act_default: int = ACTION_TURN_LEFT) -> Any:
     ns_rules = ns_rules or next_state_rules
     act_rules = act_rules or action_rules
 
@@ -514,10 +520,12 @@ def _bv_from_rules(mgr: Any, state_bv: Any, port_bv: Any, ns_rules: Any = None, 
     for cm, cp, sm, sp, val in _expanded(ns_rules()):
         cond = mgr.and_(lit(port_bv, cm, cp), lit(st6, sm, sp))
         nxt = mgr.bv_mux(cond, st6 if val == HOLD else mgr.bv_const(val), nxt)
-    act = mgr.bv_const(ACTION_TURN_LEFT)
+    act = mgr.bv_const(act_default)
     for cm, cp, sm, sp, val in _expanded(act_rules()):
         cond = mgr.and_(lit(port_bv, cm, cp), lit(st6, sm, sp))
         act = mgr.bv_mux(cond, mgr.bv_const(val), act)
+    if not shield:
+        return (act[0], act[1], act[2], act[3], *nxt[:12])
 
     wall_free = mgr.and_(port_bv[12 + BIT_WALL_NEAR], port_bv[12 + BIT_CAN_IN_PUSHER] ^ 1)
     servo = port_bv[12 + BIT_SERVO_LIMIT]

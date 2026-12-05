@@ -84,6 +84,10 @@ B_CONFIRM = 1
 B_PEND: tuple[int, ...] = ()
 FAST = False
 BACK_MAX = 0
+AMOUNTS = False          # h4 (Nutzer 2026-12-05): Schrittmenge je Entscheidung als eigenes, bewiesenes Ausgabefeld
+AMT_UNIT = 0.25          # Gangzyklen pro Mengen-Code (4 Bit: 0..15 -> 0..3.75 Zyklen)
+AMT_DEFAULT = 4          # 1.0 Zyklus = Verhalten wie bisher
+AMT_SEARCH = 8           # 2.0 Zyklen Suchdrehung, solange das gesuchte Tor nicht zu sehen ist
 BACKUP_CH: tuple[int, ...] = (BACKUP,)
 APP_AL: tuple[int, ...] = ()
 APP_BL: tuple[int, ...] = ()
@@ -96,14 +100,16 @@ USED: tuple[int, ...] = ()
 UNUSED: tuple[int, ...] = ()
 
 
-def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool = False, back_max: int = 0) -> None:
+def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool = False, back_max: int = 0,
+              amounts: bool = False) -> None:
     """n_mid: Schritte nach B-Distanz 0.90 m; a_extra (h2): Schritte weiter auf A zu nach A < 0.40 m (Querversatz);
     b_confirm (h2): so viele B-Bilder in Folge mit Distanz-Bin 2, bevor gezaehlt wird (Encoder liest 3->2 zu frueh);
     fast (h3): auf langen Strecken geradeaus, sobald das Tor die Mitte kreuzt (Seitenwechsel), sonst Bogen;
     back_max (h2b, Nutzer 2026-12-05): hoechstens so viele Schritte zurueck, wenn B zu nah scheint (0 = unbegrenzt wie
     h1/h2); danach umdrehen und neu orientieren (Tor A suchen), statt sich rueckwaerts an der Bande festzulaufen."""
     global N_MID, A_EXTRA, B_CONFIRM, B_PEND, ACLOSE, COUNT, BCOUNT, USED, UNUSED, FSM_NAME, B_SEEKERS, A_SEEKERS
-    global FAST, APP_AL, APP_BL, APP_AX, APP_BX, BACK_MAX, BACKUP_CH
+    global FAST, APP_AL, APP_BL, APP_AX, APP_BX, BACK_MAX, BACKUP_CH, AMOUNTS
+    AMOUNTS = bool(amounts)
     if not 0 <= back_max <= 4:
         raise ValueError("back_max in 0..4")
     BACK_MAX = back_max
@@ -117,6 +123,8 @@ def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool =
     N_MID, A_EXTRA, B_CONFIRM = n_mid, a_extra, b_confirm
     FSM_NAME = ("home_h3" if fast else "home_h1" if (a_extra, b_confirm) == (0, 1) else "home_h2") + (
         "b" if back_max else "")
+    if amounts:
+        FSM_NAME = "home_h4"
     FAST = bool(fast)
     APP_AL, APP_BL = (APP_AL_FAST, APP_BL_FAST) if fast else ((), ())
     APP_AX, APP_BX = (*APP_A, *APP_AL), (*APP_B, *APP_BL)
@@ -370,6 +378,39 @@ def action_rules() -> list[Rule]:
     ]
 
 
+# =====================================================================================================
+# 2b) Schrittmenge (h4): Code in Vierteln eines Gangzyklus, eigenes Programm ohne Schild, Default 1.0 Zyklus
+# =====================================================================================================
+def eval_home_amount(state: int, port_word: int) -> int:
+    st = int(state) & 0x3F
+    pw = int(port_word) & 0xFFFF
+    if (pw >> (12 + BIT_CAMERA_STALE)) & 1:
+        return AMT_DEFAULT
+    a_vis, b_vis = pw & 1, (pw >> 6) & 1
+    if st in (FIND_A, FIND_A_R) and not a_vis:
+        return AMT_SEARCH
+    if st in (TURN_B, FIND_B_R, DONE_SEARCH) and not b_vis:
+        return AMT_SEARCH
+    return AMT_DEFAULT
+
+
+def amount_state_rules() -> list[Rule]:
+    return [_rule(HOLD, "amount program keeps no state")]
+
+
+def amount_rules() -> list[Rule]:
+    return [
+        _rule(AMT_SEARCH, "search A, nothing seen: turn 2 cycles", states=(FIND_A, FIND_A_R), a_vis=0),
+        _rule(AMT_SEARCH, "search B, nothing seen: turn 2 cycles", states=(TURN_B, FIND_B_R, DONE_SEARCH), b_vis=0),
+        _rule(AMT_DEFAULT, "camera stale", stale=1),
+    ]
+
+
+def build_amount_table() -> np.ndarray:
+    _, amt = build_fsm_v2_tables(amount_state_rules, amount_rules, shield=False, act_default=AMT_DEFAULT)
+    return amt
+
+
 def build_home_tables() -> tuple[np.ndarray, np.ndarray]:
     return build_fsm_v2_tables(next_state_rules, action_rules)
 
@@ -386,7 +427,8 @@ def check_rules_against_scalar(nxt: np.ndarray, act: np.ndarray) -> int:
 # =====================================================================================================
 # 3) Formale Beweise am kompilierten Genom
 # =====================================================================================================
-def verify_home_formal(genome: np.ndarray, ticks: int, provenet_root: Path | None = None) -> dict[str, Any]:
+def verify_home_formal(genome: np.ndarray, ticks: int, provenet_root: Path | None = None,
+                       amount_genome: np.ndarray | None = None, amount_ticks: int = 0) -> dict[str, Any]:
     pn = _import_provenet_core(provenet_root)
     mgr = pn["AIGManager"]()
     prove = pn["prove_always_true"]
@@ -468,6 +510,24 @@ def verify_home_formal(genome: np.ndarray, ticks: int, provenet_root: Path | Non
         ),
         "exact_rule_spec_4194304": mgr.bv_eq(o0, _bv_from_rules(mgr, state, port, next_state_rules, action_rules)),
     }
+    if amount_genome is not None:
+        tr_a = pn["unroll_stack_symbolic"](
+            mgr, pn["Ring1D"](4), amount_genome, num_layers=1, ticks=amount_ticks,
+            i_down_per_tick=[[port, port, port, state] for _ in range(amount_ticks)],
+            o_init_mode="zero", coupling_mode="opcode", isa_bits=12,
+        )
+        oa = tr_a.o_layers[0][0]
+        amt = (*oa[0:4], *([0] * 12))
+        big = mgr.bv_ult(mgr.bv_const(AMT_DEFAULT), amt)
+        props["amount_exact_rule_spec_4194304"] = mgr.bv_eq(oa, _bv_from_rules(
+            mgr, state, port, amount_state_rules, amount_rules, shield=False, act_default=AMT_DEFAULT))
+        props["amount_between_quarter_and_two_cycles"] = all_(
+            mgr.bv_ult(amt, mgr.bv_const(AMT_SEARCH + 1)), mgr.bv_eq_const(amt, 0) ^ 1)
+        props["more_than_one_cycle_only_for_search_turns"] = implies(
+            big, any_(is_act(ACTION_TURN_LEFT), is_act(ACTION_TURN_RIGHT)))
+        props["walking_and_backing_at_most_one_cycle"] = implies(
+            any_(is_act(ACTION_FORWARD), is_act(ACTION_BACKWARD), is_act(ACTION_ARC_LEFT), is_act(ACTION_ARC_RIGHT)),
+            big ^ 1)
     if BACK_MAX:
         # h2b: Rueckwaertskette endet; am Kettenende nie mehr rueckwaerts, sondern umdrehen und neu orientieren
         b_close = all_(b_vis, field_in(10, 2, [0, 1]))
@@ -495,12 +555,23 @@ def build_and_export_home(out_dir: Path, name: str, export_c99: bool = True, che
     if mism:
         raise AssertionError(f"home rule table differs from eval_home_scalar on {mism} pairs")
     genome, ticks, comp = compile_fsm_v2(provenet_root, next_state_rules, action_rules)
-    formal = verify_home_formal(genome, ticks, provenet_root)
+    amt = a_genome = None
+    a_ticks, a_comp, a_mism = 0, None, None
+    if AMOUNTS:
+        amt = build_amount_table()
+        if check_scalar:
+            a_mism = sum(int(eval_home_amount(s, pw) != int(amt[s, pw])) for s in range(64) for pw in range(65536))
+            if a_mism:
+                raise AssertionError(f"amount table differs from eval_home_amount on {a_mism} pairs")
+        a_genome, a_ticks, a_comp = compile_fsm_v2(provenet_root, amount_state_rules, amount_rules, shield=False,
+                                                    act_default=AMT_DEFAULT)
+    formal = verify_home_formal(genome, ticks, provenet_root, a_genome, a_ticks)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     npz_path = out / f"{name}.npz"
+    extra = {} if amt is None else {"amount": amt, "amount_unit_cycles": np.float32(AMT_UNIT)}
     np.savez_compressed(npz_path, next_state=nxt, action=act, initial_state=np.uint8(0), num_states=np.uint8(64),
-                        code_version=np.asarray("h0"), name=np.asarray(name))
+                        code_version=np.asarray("h0"), name=np.asarray(name), **extra)
     np.save(out / f"{name}_genome.npy", genome)
     c99 = None
     if export_c99:
@@ -508,7 +579,16 @@ def build_and_export_home(out_dir: Path, name: str, export_c99: bool = True, che
             genome=genome, ticks=ticks, nxt_table=nxt, act_table=act, out_c_path=out / f"{name}.c",
             func_name=f"hexapush_provenet_{FSM_NAME}", provenet_root=provenet_root,
         )
-    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "fast": FAST, "back_max": BACK_MAX, "states_used": list(USED),
+        if a_genome is not None:
+            np.save(out / f"{name}_amount_genome.npy", a_genome)
+            hold_nxt = np.broadcast_to(np.arange(64, dtype=np.uint8)[:, None], (64, 65536)).copy()
+            c99["amount"] = export_hexapush_fsm_c99_and_verify(
+                genome=a_genome, ticks=a_ticks, nxt_table=hold_nxt, act_table=amt, out_c_path=out / f"{name}_amount.c",
+                func_name=f"hexapush_provenet_{FSM_NAME}_amount", provenet_root=provenet_root,
+            )
+    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "fast": FAST, "back_max": BACK_MAX, "amounts": AMOUNTS,
+            "amount_unit_cycles": AMT_UNIT if AMOUNTS else None, "amount_vs_scalar_mismatches_4194304": a_mism,
+            "amount_compile": a_comp, "states_used": list(USED),
             "rules_vs_scalar_mismatches_4194304": mism, "compile": comp, "formal_verification": formal, "c99": c99,
             "total_time_sec": float(time.perf_counter() - t0)}
     (out / f"{name}_cert.json").write_text(json.dumps(cert, indent=2), encoding="utf-8")
@@ -522,12 +602,13 @@ def main() -> None:
     ap.add_argument("--n-mid", type=int, default=5)
     ap.add_argument("--b-confirm", type=int, default=1, help="h2: B-Bin-2-Bilder in Folge vor dem Zaehlen")
     ap.add_argument("--back-max", type=int, default=0, help="h2b: hoechstens so viele Schritte zurueck (0 = unbegrenzt)")
+    ap.add_argument("--amounts", action="store_true", help="h4: Schrittmenge je Entscheidung (Suchdrehung 2 Zyklen)")
     ap.add_argument("--fast", action="store_true", help="h3: geradeaus nach Seitenwechsel des Tors")
     ap.add_argument("--a-extra", type=int, default=0, help="h2: Schritte weiter auf A zu nach A < 0.40 m")
     ap.add_argument("--no-c99", action="store_true")
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
-    configure(args.n_mid, args.a_extra, args.b_confirm, args.fast, args.back_max)
+    configure(args.n_mid, args.a_extra, args.b_confirm, args.fast, args.back_max, args.amounts)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_home(args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc,
                                 check_scalar=not args.no_scalar_check)
@@ -539,6 +620,8 @@ def main() -> None:
         print(f"  {t['status']:8s} {k}")
     if res["c99"] is not None:
         print(f"[c99] mismatches={res['c99'].get('mismatches')}/4194304")
+        if "amount" in res["c99"]:
+            print(f"[c99 amount] mismatches={res['c99']['amount'].get('mismatches')}/4194304")
 
 
 if __name__ == "__main__":
