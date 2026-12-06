@@ -24,3 +24,7 @@ Thumbs.db
 
 # Large raw captures (processed episodes live in data/episodes/)
 data/raw/
+
+# Build/experiment exports stay local (FSM tables, C99, genomes, certificates)
+exports/*
+!exports/.gitkeep
