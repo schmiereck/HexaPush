@@ -124,21 +124,11 @@ def eval_leaves(leaves: list[Leaf], keys: np.ndarray) -> np.ndarray:
 # =====================================================================================================
 @dataclass(frozen=True)
 class CubeRule:
-    """Regel als fertige Wuerfelliste (der v2-Compiler ruft `expand_rule` auf; siehe `_expand_any`)."""
+    """Regel als fertige Wuerfelliste (der v2-Compiler nimmt `cubes` direkt, siehe `v2.rule_cubes`)."""
 
     cubes: tuple[tuple[int, int, int, int], ...]
     value: int
     note: str = ""
-
-
-_orig_expand = v2.expand_rule
-
-
-def _expand_any(r: Any) -> list[tuple[int, int, int, int]]:
-    return list(r.cubes) if isinstance(r, CubeRule) else _orig_expand(r)
-
-
-v2.expand_rule = _expand_any  # Blatt-Wuerfel ohne Umweg ueber benannte Code-Felder
 
 
 def leaves_to_rules(leaves: list[Leaf]) -> list[CubeRule]:

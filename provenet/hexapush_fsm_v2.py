@@ -460,8 +460,14 @@ def action_rules() -> list[Rule]:
     ]
 
 
+def rule_cubes(r: Any) -> list[tuple[int, int, int, int]]:
+    """Wuerfel einer Regel: fertige Wuerfelliste (`r.cubes`, z. B. gelernte Baumblaetter) oder benannte Code-Felder."""
+    cubes = getattr(r, "cubes", None)
+    return list(cubes) if cubes is not None else expand_rule(r)
+
+
 def _expanded(rules: list[Rule]) -> list[tuple[int, int, int, int, int]]:
-    return [(cm, cp, sm, sp, r.value) for r in rules for cm, cp, sm, sp in expand_rule(r)]
+    return [(cm, cp, sm, sp, r.value) for r in rules for cm, cp, sm, sp in rule_cubes(r)]
 
 
 def build_fsm_v2_tables(ns_rules: Any = None, act_rules: Any = None, shield: bool = True,
