@@ -38,6 +38,9 @@ DT_LOCO_V5 = 1.00                       # v5: eine Fortbewegungsaktion = ein Gan
 TABLE_X, TABLE_Y = 0.75, 0.40          # halbe Innenmasse
 CAN_R, CAN_H = 0.0375, 0.11
 CAN_RGB = ((0.80, 0.12, 0.10), (0.15, 0.62, 0.20), (0.12, 0.25, 0.80), (0.92, 0.80, 0.12))
+# Farben der echten Spieldosen (Live-Scans 2026-12-06: rot, hell mintgruen, himmelblau/cyan, ockergelb), geschaetzt aus
+# Kamerabildern im Schieber; can_real_rgb_p mischt sie je Dose mit CAN_RGB (Benchmark-Szenen bleiben bei CAN_RGB)
+CAN_REAL_RGB = ((0.80, 0.14, 0.10), (0.52, 0.86, 0.52), (0.06, 0.62, 0.86), (0.86, 0.70, 0.18))
 GOAL_W, GOAL_H = 0.21, 0.15
 GOALS_XY = np.array([[-TABLE_X, 0.0], [TABLE_X, 0.0]], dtype=np.float32)
 
@@ -102,6 +105,8 @@ class Randomization:
     # Echtes Aussehen (NetResearch 2026-12-05 nach Live-Laeufen 17-31 und Nutzer): echte Bilder sind verwackelt,
     # verrauscht, farbstichig; der Hintergrund ist nah und unruhig (Leiter, Stativ, Kommode, Regale, Rollen, Fenster);
     # auf dem Tisch stehen weitere Dosen (cyan, Blech, beige). 0 / False = aus (Standard, Szenen wie bisher).
+    can_real_rgb_p: float = 0.0          # je Dose: Farbe zwischen CAN_RGB und CAN_REAL_RGB (Anteil U(0.4, 1)); > 0 nimmt
+                                         # Cyan aus den fremden Dosen. 0 = aus, keine Zufallszuege
     real_look_p: float = 0.0             # je Szene: gemusterte Raumwaende, nahe Moebel, 0-3 fremde Dosen auf dem Tisch
     camera_look: bool = False            # je Bild: Bewegungsunschaerfe, Doppelbild, Defokus, Belichtung, Farbstich,
                                          # Vignette, Rauschen, JPEG (eigener Zufallsstrom, Dynamik unveraendert)
@@ -236,6 +241,7 @@ def _clutter(rng):
 
 
 EXTRA_CAN_RGB = ((0.10, 0.60, 0.75), (0.76, 0.76, 0.78), (0.86, 0.78, 0.60), (0.92, 0.92, 0.90), (0.55, 0.35, 0.20))
+EXTRA_CAN_RGB_NO_GAME = EXTRA_CAN_RGB[1:]       # ohne Cyan: die echte Spieldose 2 ist cyan (mit can_real_rgb_p)
 
 
 def _wall_textures(rng):
@@ -445,7 +451,11 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
                      f' pos="{rad * math.cos(ang):.2f} {rad * math.sin(ang):.2f} {sz[2] - 0.2:.2f}"'
                      f' rgba="{_rgb(rng.uniform(0.1, 0.9, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>')
     for i, (x, y, m) in enumerate(cans):
-        body_rgb = _rgb(CAN_RGB[i], rng, jit)
+        base = CAN_RGB[i]
+        if R.can_real_rgb_p > 0 and rng.random() < R.can_real_rgb_p:
+            u = rng.uniform(0.4, 1.0)
+            base = tuple((1 - u) * a + u * b for a, b in zip(CAN_RGB[i], CAN_REAL_RGB[i]))
+        body_rgb = _rgb(base, rng, jit)
         lid_rgb = _rgb(R.can_inside_rgb, rng, jit) if rng.random() < R.open_can_p else body_rgb
         bands, light_lid, rim = _can_look(rng, R, body_rgb, jit)
         lid_rgb = light_lid or lid_rgb
@@ -503,7 +513,8 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
         lines[1:1] = _furniture(rng)
         for k in range(int(rng.integers(0, 4))):      # fremde Dosen auf dem Tisch (cyan, Blech, beige, weiss, braun)
             x, y = _free(rng, placed, CAN_R + 0.01)
-            c = _rgb(EXTRA_CAN_RGB[int(rng.integers(len(EXTRA_CAN_RGB)))], rng, jit)
+            xc = EXTRA_CAN_RGB_NO_GAME if R.can_real_rgb_p > 0 else EXTRA_CAN_RGB
+            c = _rgb(xc[int(rng.integers(len(xc)))], rng, jit)
             h = rng.uniform(0.07, 0.12)
             lines.insert(2, f'  <body name="xcan_{k}" pos="{x:.4f} {y:.4f} {h / 2:.4f}"><freejoint/>'
                             f'<geom type="cylinder" size="{CAN_R * rng.uniform(0.85, 1.1):.4f} {h / 2:.4f}" mass="0.1"'
