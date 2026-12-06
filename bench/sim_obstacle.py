@@ -1,0 +1,429 @@
+"""sim_obstacle: obstacle benchmark for HexaPush controllers (roadmap step A, ProveNet, user-approved 2026-12-06).
+
+The 80-scene standard benchmark (hexa_code / hexa_home) rarely produces the situations that failed live: a foreign can
+in the path (run 40), the target can just outside the pusher in front of a front leg (runs 31, 32, 42), and homing
+right after the release next to the dropped can or close to goal B (runs 37, 40, 41). sim_obstacle builds these on
+purpose. Every scene is fully specified by (family, scene_seed, episode): robot pose and all four can positions,
+independent of the simulation's own randomness; distractor objects are taken off the table.
+
+Families (target can = task // 2, task = episode % 8; "goal B" = the other goal 1 - task % 2, the homing target faces it):
+    corridor   target can 0.40-0.60 m ahead (+-12 deg); 1 or 2 foreign cans next to the straight line to it
+               (at 40-75 % of the way, lateral offset 3-9 cm: in the robot's path, which is 22 cm wide with the
+               legs, but the target stays at least partly visible)
+    leg        target can 0.20-0.34 m from the body centre at 18-40 deg left or right (alternating): image edge,
+               code v0 "slightly left / right" at distance bin 0-1, outside the pusher, in front of a front leg
+    rail       target can 3-20 mm off a long rail, robot 0.30-0.45 m away facing it (+-15 deg)
+    home_b     can in the pusher, robot 0.36-0.50 m from the midpoint towards goal B (|y| < 0.12, heading B +-40 deg)
+    home_own   can in the pusher, robot 0.38-0.58 m from the midpoint (|y| < 0.25) facing it (+-30 deg): the dropped
+               can lies between the robot and its home pose
+The other cans stand >= 0.25 m from the robot, >= 0.12 m from the line robot -> target, >= 0.15 m from the midpoint
+(home pose) and outside the goal zones; in the home families the dropped can is >= 0.15 m from the midpoint too.
+
+Episode:
+    capture families: the capture player runs up to --steps gait cycles and stops at the first capture
+                      (target can in the pusher)
+    home families:    3 x BACKWARD (release, through the shield), then the homing player for --home-steps gait
+                      cycles (as netresearch.hexa_home, "amount" tables held without a new decision)
+
+Measures (per family and player):
+    capture: hit_rate, steps_to_hit_median, touch_target_rate (target can moved > 1 cm in a step while it was in the
+             pusher neither before nor after: a leg, the body or a wire tip shoved it), touch_target_steps,
+             foreign_moved_rate (a non-target can moved > 2 cm in total), foreign_moved_cm_mean,
+             wrong_capture_rate (a non-target can was in the pusher at some step, as in live run 40),
+             hit_rate_vis0 / hit_rate_hidden0 (target visible to the player's percept in the first frame or not)
+    home:    ok_rate (<= 10 cm, <= 15 deg), pos_cm_median, yaw_deg_median, own_can_moved_rate (dropped can moved
+             > 2 cm during homing), foreign_moved_rate, turn_rev_median / turn_rev_max (total turning in
+             revolutions), spin_rate (turned > 2 revolutions), blocked_steps
+
+Players: fsm:<file.npz> (state machine as data on code v0 / h0 from our encoder) and fsmgt:<file.npz> (the same on
+the simulation's truth). The encoder, FSM runner and codes come from NetResearch (netresearch.hexa_code /
+hexa_home, read-only); run with NetResearch's Python:
+
+    cd NetResearch && .venv/Scripts/python.exe C:/.../HexaPush/bench/sim_obstacle.py eval --families corridor leg \
+        --players fsm:C:/.../exports/hexapush_fsm_v8_scan30.npz --encoder v8live --scene-seed 7
+    ... sim_obstacle.py scenes --families leg --scene-seed 7 --episodes 8      # the scene list as JSON
+Scene seeds 7 and 11 are the evaluation seeds (as the standard benchmark); train on other seeds.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+HEXAPUSH = Path(__file__).resolve().parents[1]
+if str(HEXAPUSH) not in sys.path:
+    sys.path.insert(0, str(HEXAPUSH))
+
+from sim.hexapush_sim import CAN_H, CAN_R, GOAL_W, TABLE_X, TABLE_Y  # noqa: E402
+
+BENCH_VERSION = "sim_obstacle_v1"
+FAMILIES = ("corridor", "leg", "rail", "home_b", "home_own")
+CAPTURE_FAMILIES = ("corridor", "leg", "rail")
+HOME_FAMILIES = ("home_b", "home_own")
+STOP, FORWARD, BACKWARD = 0, 1, 2
+LOCOMOTION = range(1, 9)
+TOL_CM, TOL_DEG = 10.0, 15.0
+PUSHER_X = 0.13                 # can centre in the pusher, robot frame (pusher 0.085-0.175 m)
+# colliding robot geometry in the robot frame (sim build_scene): rectangles (half x, half y) and the pusher wires
+BODY_RECTS = ((0.085, 0.055), (0.065, 0.11))
+WIRES = (((0.085, 0.04), (0.175, 0.05)), ((0.085, -0.04), (0.175, -0.05)))
+
+
+# ---------------------------------------------------------------------------------------------------- geometry
+def to_world(pose, p):
+    x, y, yaw = pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    return (x + c * p[0] - s * p[1], y + s * p[0] + c * p[1])
+
+
+def to_robot(pose, p):
+    x, y, yaw = pose
+    dx, dy = p[0] - x, p[1] - y
+    c, s = math.cos(yaw), math.sin(yaw)
+    return (c * dx + s * dy, -s * dx + c * dy)
+
+
+def _seg_dist(p, a, b):
+    ax, ay = a
+    bx, by = b
+    vx, vy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((p[0] - ax) * vx + (p[1] - ay) * vy) / (vx * vx + vy * vy)))
+    return math.hypot(p[0] - ax - t * vx, p[1] - ay - t * vy)
+
+
+def clear_of_robot(pose, p, margin=0.005):
+    """The can at world point p does not overlap the robot's colliding geometry."""
+    rx, ry = to_robot(pose, p)
+    for hx, hy in BODY_RECTS:
+        dx, dy = max(abs(rx) - hx, 0.0), max(abs(ry) - hy, 0.0)
+        if math.hypot(dx, dy) < CAN_R + margin:
+            return False
+    return all(_seg_dist((rx, ry), a, b) >= CAN_R + 0.0025 + margin for a, b in WIRES)
+
+
+def robot_on_table(pose, margin=0.01):
+    pts = [(sx * 0.085, sy * 0.11) for sx in (-1, 1) for sy in (-1, 1)] + [(0.175, 0.05), (0.175, -0.05)]
+    return all(abs(w[0]) <= TABLE_X - margin and abs(w[1]) <= TABLE_Y - margin for w in (to_world(pose, q) for q in pts))
+
+
+def can_on_table(p, gap=0.02):
+    return abs(p[0]) <= TABLE_X - CAN_R - gap and abs(p[1]) <= TABLE_Y - CAN_R - gap
+
+
+def in_goal_zone(p, extra=0.06):
+    return abs(p[0]) > TABLE_X - 0.18 and abs(p[1]) < GOAL_W / 2 + extra
+
+
+def in_pusher(pose, p):
+    rx, ry = to_robot(pose, p)
+    return 0.085 < rx < 0.175 + CAN_R and abs(ry) < 0.05
+
+
+# ---------------------------------------------------------------------------------------------------- scenes
+def _fill_others(rng, sc, pose, target, placed):
+    """Put the cans not yet placed >= 0.25 m from the robot, >= 0.12 m off the line robot -> target."""
+    for k in range(4):
+        if k in sc["cans"]:
+            continue
+        for _ in range(2000):
+            p = (rng.uniform(-TABLE_X + 0.08, TABLE_X - 0.08), rng.uniform(-TABLE_Y + 0.08, TABLE_Y - 0.08))
+            if (math.hypot(p[0] - pose[0], p[1] - pose[1]) >= 0.25 and _seg_dist(p, pose[:2], target) >= 0.12
+                    and math.hypot(*p) >= 0.15
+                    and not in_goal_zone(p) and all(math.hypot(p[0] - q[0], p[1] - q[1]) >= 0.12 for q in placed)):
+                sc["cans"][k] = [round(p[0], 4), round(p[1], 4)]
+                placed.append(p)
+                break
+        else:
+            return False
+    return True
+
+
+def make_scene(family: str, scene_seed: int, e: int) -> dict:
+    """-> {"family", "scene_seed", "episode", "task", "robot": [x, y, yaw], "cans": {k: [x, y]}, "blockers": [k], ...}"""
+    assert family in FAMILIES, family
+    rng = np.random.default_rng([scene_seed, FAMILIES.index(family), e])
+    task = e % 8
+    tc, tg = task // 2, task % 2
+    sb = 1.0 if tg == 0 else -1.0                    # x sign of goal B (the homing target faces it)
+    for _ in range(5000):
+        sc = {"family": family, "scene_seed": scene_seed, "episode": e, "task": task, "cans": {}, "blockers": []}
+        if family == "corridor":
+            pose = (rng.uniform(-0.55, 0.55), rng.uniform(-0.25, 0.25), rng.uniform(-math.pi, math.pi))
+            r, phi = rng.uniform(0.40, 0.60), math.radians(rng.uniform(-12, 12))
+            target = to_world(pose, (r * math.cos(phi), r * math.sin(phi)))
+            nb = 1 + (e // 8) % 2
+            fr = [rng.uniform(0.40, 0.75)] if nb == 1 else [rng.uniform(0.40, 0.52), rng.uniform(0.63, 0.75)]
+            side = rng.choice([-1.0, 1.0])
+            blk = []
+            for i, f in enumerate(fr):
+                off = rng.uniform(0.03, 0.09) * (side if i == 0 else -side)
+                ux, uy = (target[0] - pose[0]) / r, (target[1] - pose[1]) / r
+                blk.append((pose[0] + f * r * ux - off * uy, pose[1] + f * r * uy + off * ux))
+            if any(math.hypot(b[0] - target[0], b[1] - target[1]) < 2 * CAN_R + 0.03 for b in blk):
+                continue
+            if nb == 2 and math.hypot(blk[0][0] - blk[1][0], blk[0][1] - blk[1][1]) < 2 * CAN_R + 0.03:
+                continue
+            others = [k for k in range(4) if k != tc]
+            ids = [int(k) for k in rng.permutation(others)[:nb]]
+            for k, b in zip(ids, blk):
+                sc["cans"][k] = [round(b[0], 4), round(b[1], 4)]
+            sc["blockers"] = ids
+            objs = blk + [target]
+        elif family == "leg":
+            pose = (rng.uniform(-0.50, 0.50), rng.uniform(-0.22, 0.22), rng.uniform(-math.pi, math.pi))
+            side = 1.0 if (e // 8) % 2 == 0 else -1.0     # left first, then right, per block of 8 tasks
+            th, r = math.radians(rng.uniform(18, 40)) * side, rng.uniform(0.20, 0.34)
+            target = to_world(pose, (r * math.cos(th), r * math.sin(th)))
+            sc["side"] = "left" if side > 0 else "right"
+            objs = [target]
+        elif family == "rail":
+            s = rng.choice([-1.0, 1.0])
+            target = (rng.uniform(-0.45, 0.45), s * (TABLE_Y - CAN_R - rng.uniform(0.003, 0.02)))
+            ang = -s * math.pi / 2 + math.radians(rng.uniform(-50, 50))   # robot on the inner side
+            R = rng.uniform(0.30, 0.45)
+            px, py = target[0] + R * math.cos(ang), target[1] + R * math.sin(ang)
+            pose = (px, py, math.atan2(target[1] - py, target[0] - px) + math.radians(rng.uniform(-15, 15)))
+            objs = [target]
+        else:
+            if family == "home_b":
+                pose = (sb * rng.uniform(0.36, 0.50), rng.uniform(-0.12, 0.12),
+                        (0.0 if sb > 0 else math.pi) + math.radians(rng.uniform(-40, 40)))
+            else:
+                px, py = rng.uniform(-0.58, 0.58), rng.uniform(-0.25, 0.25)
+                if not 0.38 <= math.hypot(px, py) <= 0.58:
+                    continue
+                pose = (px, py, math.atan2(-py, -px) + math.radians(rng.uniform(-30, 30)))
+            target = to_world(pose, (PUSHER_X, 0.0))
+            objs = [target]
+        if not robot_on_table(pose):
+            continue
+        gap = 0.0 if family == "rail" else 0.02
+        if not all(can_on_table(o, gap) for o in objs) or any(in_goal_zone(o) for o in objs):
+            continue
+        if family in CAPTURE_FAMILIES and not all(clear_of_robot(pose, o) for o in objs):
+            continue
+        if family in CAPTURE_FAMILIES and in_pusher(pose, target):
+            continue
+        if family in HOME_FAMILIES and math.hypot(*target) < 0.15:      # the home pose itself stays free
+            continue
+        sc["cans"][tc] = [round(target[0], 4), round(target[1], 4)]
+        if not _fill_others(rng, sc, pose, target, list(objs)):
+            continue
+        sc["robot"] = [round(pose[0], 4), round(pose[1], 4), round(pose[2], 4)]
+        sc["cans"] = {k: sc["cans"][k] for k in range(4)}
+        return sc
+    raise RuntimeError(f"no scene for {family} seed {scene_seed} episode {e}")
+
+
+def setup(sim, sc):
+    """Reset the simulation to the scene: task, robot pose, can poses; distractors off the table. -> first obs."""
+    import mujoco
+    sim.reset(sc["task"])
+    m, d = sim.model, sim.data
+    for k, (x, y) in sc["cans"].items():
+        a = sim.can_adr[int(k)]
+        d.qpos[a:a + 7] = (x, y, CAN_H / 2, 1, 0, 0, 0)
+    n = 0
+    for b in range(m.nbody):
+        name = m.body(b).name
+        if name.startswith(("dis_", "xcan_")):
+            a = m.jnt_qposadr[m.body_jntadr[b]]
+            d.qpos[a:a + 7] = (2.0 + 0.3 * n, 2.5, -0.7, 1, 0, 0, 0)
+            n += 1
+    d.qvel[:] = 0
+    sim.set_robot_pose(*sc["robot"])
+    for _ in range(50):
+        mujoco.mj_step(m, d)
+    obs, _, _ = sim.step(STOP)
+    return obs
+
+
+# ---------------------------------------------------------------------------------------------------- episodes
+_W = {}
+
+
+def _init(encoder, seed, threads, netresearch):
+    import torch
+    torch.set_num_threads(threads)
+    if netresearch not in sys.path:
+        sys.path.insert(0, netresearch)
+    from netresearch.hexa_code import Reader
+    _W["reader"] = Reader(encoder, seed) if encoder else None
+
+
+def _player(player):
+    from netresearch.hexa_code import FSM
+    kind, path = player.split(":", 1)
+    assert kind in ("fsm", "fsmgt"), player
+    return kind == "fsmgt", FSM(path)
+
+
+def run_episode(job):
+    """job: (family, scene_seed, e, capture player, home player, steps, home_steps, spec) -> row dict."""
+    from netresearch.hexa_code import code_v0, gt_percept
+    from netresearch.hexa_home import code_h0, target_yaw, wrap
+    from sim.hexapush_sim import HexaPushSim, SimConfig
+    from sim.safety_detector import apply_safety_shield_v1
+    family, seed, e, cap_p, home_p, steps, home_steps, spec = job
+    sc = make_scene(family, seed, e)
+    sim = HexaPushSim(SimConfig(max_steps=100_000, spec=spec), seed=seed * 100_000 + 50_000 + e)
+    obs = setup(sim, sc)
+    reader = _W.get("reader")
+    tc, tg = sc["task"] // 2, sc["task"] % 2
+    others = [k for k in range(4) if k != tc]
+    c0 = sim.cans_xyz()[:, :2].copy()
+
+    def percept(o):
+        return gt_percept(sim) if gt else reader.percept(o)
+
+    row = {"family": family, "e": e, "task": sc["task"], "side": sc.get("side", "")}
+    touch, blocked = 0, 0
+    if family in CAPTURE_FAMILIES:
+        gt, ctl = _player(cap_p)
+        ctl.reset()
+        t_hit, wrong, vis0 = None, False, None
+        for t in range(steps):
+            pos, vis = percept(obs)
+            if vis0 is None:
+                vis0 = bool(vis[tc] > 0.5)
+            word = code_v0(pos, vis, float(obs["head_pan_deg"]), tc, tg) | (int(obs["safety_bits"]) << 12)
+            p = ctl.step(word)
+            x = apply_safety_shield_v1(p, obs["safety_bits"])
+            blocked += x != p
+            before, cb = sim.cans_xyz()[tc, :2].copy(), bool(sim.can_in_pusher()[tc])
+            obs, done, _ = sim.step(x)
+            cip = sim.can_in_pusher()
+            ca = bool(cip[tc])
+            wrong |= bool(cip[others].any())
+            touch += (not cb and not ca and np.hypot(*(sim.cans_xyz()[tc, :2] - before)) > 0.01)
+            if ca:
+                t_hit = t + 1
+                break
+            if done:
+                break
+        row.update(hit=t_hit is not None, t_hit=t_hit if t_hit is not None else -1, touch_steps=int(touch),
+                   wrong_capture=wrong, vis0=bool(vis0))
+    else:
+        gt, ctl = _player(home_p)
+        for _ in range(3):
+            obs, _, _ = sim.step(apply_safety_shield_v1(BACKWARD, obs["safety_bits"]))
+        own0 = sim.cans_xyz()[tc, :2].copy()
+        yaw_prev, turned = sim.robot_pose()[2], 0.0
+        ctl.reset()
+        used = 0
+        while used < home_steps:
+            pos, vis = percept(obs)
+            word = code_h0(pos, vis, tg) | (int(obs["safety_bits"]) << 12)
+            p = ctl.step(word)
+            x = apply_safety_shield_v1(p, obs["safety_bits"])
+            blocked += x != p
+            hold = 1
+            if x == p and x in LOCOMOTION:
+                hold = min(int(ctl.cycles), home_steps - used)
+            for _ in range(hold):
+                obs, _, _ = sim.step(x)
+                yaw = sim.robot_pose()[2]
+                turned += abs(wrap(yaw - yaw_prev))
+                yaw_prev = yaw
+            used += hold
+        rx, ry, ryaw = sim.robot_pose()
+        perr = 100 * math.hypot(rx, ry)
+        yerr = abs(math.degrees(wrap(target_yaw(sim.gt()["gt_goals_xy"], tg) - ryaw)))
+        own_cm = 100 * float(np.hypot(*(sim.cans_xyz()[tc, :2] - own0)))
+        row.update(ok=perr <= TOL_CM and yerr <= TOL_DEG, pos_cm=round(perr, 1), yaw_deg=round(yerr, 1),
+                   own_moved_cm=round(own_cm, 1), turn_rev=round(turned / (2 * math.pi), 2))
+    c1 = sim.cans_xyz()[:, :2]
+    fm = [100 * float(np.hypot(*(c1[k] - c0[k]))) for k in others]
+    row.update(foreign_moved_cm=round(max(fm), 1), blocked=int(blocked))
+    sim.close()
+    return row
+
+
+def summarize(family, rows):
+    fm = np.array([r["foreign_moved_cm"] for r in rows])
+    out = {"n": len(rows), "foreign_moved_rate": round(float(np.mean(fm > 2.0)), 3),
+           "foreign_moved_cm_mean": round(float(fm.mean()), 1), "blocked_steps": int(sum(r["blocked"] for r in rows))}
+    if family in CAPTURE_FAMILIES:
+        th = [r["t_hit"] for r in rows if r["hit"]]
+        out.update(hit_rate=round(float(np.mean([r["hit"] for r in rows])), 3),
+                   steps_to_hit_median=float(np.median(th)) if th else None,
+                   touch_target_rate=round(float(np.mean([r["touch_steps"] > 0 for r in rows])), 3),
+                   touch_target_steps=int(sum(r["touch_steps"] for r in rows)),
+                   wrong_capture_rate=round(float(np.mean([r["wrong_capture"] for r in rows])), 3),
+                   n_vis0=int(sum(r["vis0"] for r in rows)))
+        for k, sel in (("vis0", True), ("hidden0", False)):
+            rs = [r["hit"] for r in rows if r["vis0"] == sel]
+            out[f"hit_rate_{k}"] = round(float(np.mean(rs)), 3) if rs else None
+        sides = sorted({r["side"] for r in rows if r["side"]})
+        for s in sides:
+            rs = [r for r in rows if r["side"] == s]
+            out[f"hit_rate_{s}"] = round(float(np.mean([r["hit"] for r in rs])), 3)
+            out[f"touch_target_rate_{s}"] = round(float(np.mean([r["touch_steps"] > 0 for r in rs])), 3)
+    else:
+        T = np.array([r["turn_rev"] for r in rows])
+        out.update(ok_rate=round(float(np.mean([r["ok"] for r in rows])), 3),
+                   pos_cm_median=round(float(np.median([r["pos_cm"] for r in rows])), 1),
+                   yaw_deg_median=round(float(np.median([r["yaw_deg"] for r in rows])), 1),
+                   own_can_moved_rate=round(float(np.mean([r["own_moved_cm"] > 2.0 for r in rows])), 3),
+                   turn_rev_median=round(float(np.median(T)), 2), turn_rev_max=round(float(T.max()), 2),
+                   spin_rate=round(float(np.mean(T > 2.0)), 3))
+    return out
+
+
+def evaluate(a):
+    from multiprocessing import Pool
+    res = []
+    init = (a.encoder, a.seed, a.threads, a.netresearch)
+    with Pool(a.procs, initializer=_init, initargs=init) as pool:
+        for fam in a.families:
+            players = a.players if fam in CAPTURE_FAMILIES else a.home_players
+            for pl in players:
+                cap = pl if fam in CAPTURE_FAMILIES else None
+                home = pl if fam in HOME_FAMILIES else None
+                jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec) for e in range(a.episodes)]
+                rows = pool.map(run_episode, jobs)
+                s = summarize(fam, rows)
+                print(fam, pl, json.dumps(s), flush=True)
+                res.append({"kind": "sim_obstacle_eval", "bench": BENCH_VERSION, "family": fam, "player": pl,
+                            "encoder": a.encoder, "scene_seed": a.scene_seed, "steps": a.steps,
+                            "home_steps": a.home_steps, "sim": a.spec, "summary": s, "episodes": rows})
+    if a.out:
+        with Path(a.out).open("a", encoding="utf-8") as f:
+            for r in res:
+                f.write(json.dumps(r) + "\n")
+    return res
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("cmd", choices=["eval", "scenes"])
+    ap.add_argument("--families", nargs="+", default=list(FAMILIES), choices=FAMILIES)
+    ap.add_argument("--players", nargs="+", default=[f"fsm:{HEXAPUSH / 'exports' / 'hexapush_fsm_v8_scan30.npz'}"],
+                    help="capture players (code v0)")
+    ap.add_argument("--home-players", nargs="+", default=[f"fsm:{HEXAPUSH / 'exports' / 'hexapush_home_h3bc3.npz'}"],
+                    help="homing players (h0)")
+    ap.add_argument("--encoder", default="v8live")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--episodes", type=int, default=80)
+    ap.add_argument("--steps", type=int, default=40, help="capture budget in gait cycles")
+    ap.add_argument("--home-steps", type=int, default=120)
+    ap.add_argument("--scene-seed", type=int, default=7)
+    ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--procs", type=int, default=4)
+    ap.add_argument("--spec", default="sim_s1_v5", choices=["sim_s1_v4", "sim_s1_v5"])
+    ap.add_argument("--netresearch", default=os.environ.get("NETRESEARCH_ROOT", str(HEXAPUSH.parent / "NetResearch")))
+    ap.add_argument("--out", default=None, help="append one JSON row per family and player (with per-episode rows)")
+    a = ap.parse_args(argv)
+    if a.cmd == "scenes":
+        print(json.dumps([make_scene(f, a.scene_seed, e) for f in a.families for e in range(a.episodes)], indent=1))
+        return
+    evaluate(a)
+
+
+if __name__ == "__main__":
+    main()
