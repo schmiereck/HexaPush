@@ -440,7 +440,7 @@ def main() -> None:
     np.savez_compressed(npz_path, **payload)
     if args.mirror == "alternate" and mirrors and not args.dry_run:
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        mirror_file.write_text("1" if mirrors[-1] else "0")
+        mirror_file.write_text("1" if mirrors[0] else "0")
     print(f"[live_fsm] episode -> {npz_path}")
 
     if frames_bgr:
