@@ -73,7 +73,7 @@ def run_episode(sim: HexaPushSim, policy, task_id=None, shield=True) -> tuple[di
 def _worker(args):
     seed, n, policy, out_dir, max_steps, shield, spec, can_look, scene_look, real_look = args
     # helle Deckel aus (Nutzer 2026-12-05: alle echten Dosen haben Deckel in Dosenfarbe); Baender bleiben
-    look = dict(can_bands_p=0.7, can_light_lid_p=0.0) if can_look else {}
+    look = dict(can_bands_p=0.7, can_light_lid_p=0.0, can_rim_p=0.9) if can_look else {}
     if scene_look or real_look:
         look.update(clutter_p=0.8, goal_look_p=0.8)
     if real_look:

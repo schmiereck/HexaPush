@@ -93,6 +93,8 @@ class Randomization:
     # und helle Deckel. 0 = aus (Standard; dann keine Zufallszuege, Szenen wie bisher). generate --can-look setzt sie.
     can_bands_p: float = 0.0             # je Dose: Wahrscheinlichkeit fuer 1-3 Baender (Hoehe, Breite, Farbe zufaellig)
     can_light_lid_p: float = 0.0         # je Dose: Wahrscheinlichkeit fuer einen hellen Deckel (Weiss/Silber/Gold)
+    can_rim_p: float = 0.0               # je Dose: grauer Metallring (~5 mm) um den farbigen Deckel, oben am Rand
+                                         # (Nutzer 2026-12-06: echte Dosen haben ihn); 0 = aus, keine Zufallszuege
     # Umgebung und Tore (NetResearch 2026-12-05, nur Optik): live hielt unser Encoder Loetstation, Holztuer und nahe
     # Dosen fuer Tor B. 0 = aus (Standard; keine Zufallszuege, Szenen wie bisher). generate --scene-look setzt sie.
     clutter_p: float = 0.0               # je Szene: Wahrscheinlichkeit fuer 2-7 Stoerobjekte knapp ausserhalb der Bande
@@ -356,7 +358,17 @@ def _can_look(rng, R, body_rgb, jit):
     lid = None
     if R.can_light_lid_p > 0 and rng.random() < R.can_light_lid_p:
         lid = _rgb(LID_RGB[int(rng.integers(len(LID_RGB)))], rng, jit)
-    return out, lid
+    rim = False
+    if R.can_rim_p > 0 and rng.random() < R.can_rim_p:
+        rim = True                       # Metall oben: Ring auf dem Deckelrand + schmaler Streifen am Mantel
+        g = rng.uniform(0.5, 0.82)
+        c = _rgb((g, g, g * rng.uniform(0.95, 1.05)), rng, jit)
+        hh = rng.uniform(0.0015, 0.003)
+        out.append(f'<geom type="cylinder" size="{CAN_R:.4f} 0.0004" pos="0 0 {CAN_H / 2:.4f}"'
+                   f' rgba="{c} 1" contype="0" conaffinity="0" mass="0"/>')
+        out.append(f'<geom type="cylinder" size="{CAN_R + 0.0008:.4f} {hh:.4f}" pos="0 0 {CAN_H / 2 - hh:.4f}"'
+                   f' rgba="{c} 1" contype="0" conaffinity="0" mass="0"/>')
+    return out, lid, rim
 
 
 def _rgb(c, rng, jit):
@@ -435,12 +447,13 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
     for i, (x, y, m) in enumerate(cans):
         body_rgb = _rgb(CAN_RGB[i], rng, jit)
         lid_rgb = _rgb(R.can_inside_rgb, rng, jit) if rng.random() < R.open_can_p else body_rgb
-        bands, light_lid = _can_look(rng, R, body_rgb, jit)
+        bands, light_lid, rim = _can_look(rng, R, body_rgb, jit)
         lid_rgb = light_lid or lid_rgb
+        lid_r = CAN_R - 0.005 if rim else CAN_R - 0.003
         lines.append(f'  <body name="can_{i}" pos="{x:.4f} {y:.4f} {CAN_H / 2}"><freejoint/>'
                      f'<geom type="cylinder" size="{CAN_R} {CAN_H / 2}" mass="{m:.3f}" rgba="{body_rgb} 1"'
                      f' friction="{fr:.3f} 0.005 0.0001"/>'
-                     f'<geom type="cylinder" size="{CAN_R - 0.003} 0.0005" pos="0 0 {CAN_H / 2}" rgba="{lid_rgb} 1"'
+                     f'<geom type="cylinder" size="{lid_r:.4f} 0.0005" pos="0 0 {CAN_H / 2}" rgba="{lid_rgb} 1"'
                      f' contype="0" conaffinity="0" mass="0"/>{"".join(bands)}</body>')
     for k, (kind, s, hgt, x, y, yaw, base) in enumerate(dis):
         size = f"{s:.3f} {hgt / 2:.3f}" if kind == "cylinder" else f"{s:.3f} {s * rng.uniform(0.5, 1.0):.3f} {hgt / 2:.3f}"
