@@ -302,32 +302,38 @@ class FlickerFreeCamera:
 # =====================================================================================================
 # 3) Detektion: 4 Spieldosen (Lab/HSV + Glanz-Kragen) & Roboter (ArUco + Chassis/Draehte-Fallback)
 # =====================================================================================================
-def _best_circular_can_candidate(
+def _find_can_candidates(
     mask: np.ndarray,
     scale: float,
     geom: TableGeometry,
-    min_r_mm: float = 26.0,
-    max_r_mm: float = 72.0,
-    min_circ: float = 0.36,
-    min_fill: float = 0.36,
-    min_area_mm2: float = 2250.0,
-) -> dict[str, Any] | None:
-    """Findet den rundesten dosen-grossen Kandidaten (Durchmesser ~75 mm) in einer Binaermaske."""
+    min_r_mm: float = 30.0,
+    max_r_mm: float = 88.0,
+    min_circ: float = 0.28,
+    min_fill: float = 0.34,
+    min_solidity: float = 0.75,
+    min_area_mm2: float = 3000.0,
+    max_area_mm2: float = 13500.0,
+) -> list[dict[str, Any]]:
+    """Liefert ALLE gueltigen Dosen-Kandidaten (absteigend nach Score) einer Farbmaske.
+
+    Physische 75-mm-Dose (Hoehe 110 mm) in der Draufsicht (Deckel + sichtbare Seitenwand):
+    - Mitte: ~4400 mm^2 (r ~ 42 mm), Ecklage unter Parallaxe: ~6500..8500 mm^2 (r ~ 55..75 mm),
+    - Konvexitaet (`solidity`) immer >= 0.85; kleine Werkzeugteile (< 3000 mm^2) oder unregelmaessige
+      Schatten (`solidity < 0.70`) werden damit sauber abgewiesen.
+    """
     k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     clean = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
     clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
     cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    best: dict[str, Any] | None = None
-    best_score = -1.0
+    cands: list[dict[str, Any]] = []
     for c in cnts:
         area_s = float(cv2.contourArea(c))
         if area_s < 120.0:
             continue
         area_mm2 = area_s * (scale * scale)
-        # Sollflaeche einer 75-mm-Dose (Deckel ~4418 mm^2 + Seitenkragen)
-        if not (min_area_mm2 <= area_mm2 <= 10500.0):
+        if not (min_area_mm2 <= area_mm2 <= max_area_mm2):
             continue
         (cx_s, cy_s), rad_s = cv2.minEnclosingCircle(c)
         rad_mm = float(rad_s) * scale
@@ -336,22 +342,22 @@ def _best_circular_can_candidate(
         perim = float(cv2.arcLength(c, True))
         circ = (4.0 * math.pi * area_s / (perim * perim)) if perim > 1e-3 else 0.0
         fill = area_s / max(math.pi * rad_s * rad_s, 1.0)
-        if circ < min_circ or fill < min_fill:
+        hull_a = float(cv2.contourArea(cv2.convexHull(c)))
+        solidity = area_s / max(1.0, hull_a)
+        if circ < min_circ or fill < min_fill or solidity < min_solidity:
             continue
 
-        # Schwerpunkt der Flaeche (robuster als minEnclosingCircle gegen Kragen-Ausbeulung)
         m = cv2.moments(c)
         u_mm = (m["m10"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cx_s) * scale
         v_mm = (m["m01"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cy_s) * scale
         wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=CAN_H_M)
         if geom.is_ignored(wx, wy):
             continue
-        # Rand-Werkzeugkisten nahe der extremen unteren rechten Ecke vermeiden, wenn deutlich unrund
-        size_err = abs(rad_mm - 39.0) / 39.0
-        score = circ * 0.55 + fill * 0.45 - 0.35 * size_err
-        if score > best_score:
-            best_score = score
-            best = {
+        # Ziel-Flaeche echte 75-mm-Dose (Deckel + Seitenwand) ~ 6200 mm^2; starke Belohnung fuer Konvexitaet
+        area_err = abs(area_mm2 - 6200.0) / 6200.0
+        score = solidity * 0.45 + circ * 0.30 + fill * 0.25 - 0.25 * min(1.0, area_err)
+        cands.append(
+            {
                 "u_mm": float(u_mm),
                 "v_mm": float(v_mm),
                 "r_mm": float(rad_mm),
@@ -360,17 +366,29 @@ def _best_circular_can_candidate(
                 "conf": float(max(0.0, min(1.0, score))),
                 "area_mm2": float(area_mm2),
                 "circ": float(circ),
+                "solidity": float(solidity),
             }
-    return best
+        )
+    cands.sort(key=lambda d: d["conf"], reverse=True)
+    return cands
 
 
-def detect_cans_bev(
+def _best_circular_can_candidate(
+    mask: np.ndarray,
+    scale: float,
+    geom: TableGeometry,
+    **kwargs: Any,
+) -> dict[str, Any] | None:
+    cands = _find_can_candidates(mask, scale, geom, **kwargs)
+    return cands[0] if cands else None
+
+
+def detect_can_candidates_bev(
     bev_bgr: np.ndarray,
     geom: TableGeometry,
     exclude_polys_bev: list[np.ndarray] | None = None,
-) -> dict[str, dict[str, Any] | None]:
-    """Erkennt die 4 Spieldosen (`red`, `green`, `blue`, `yellow`) in der 1500x800-Draufsicht."""
-    # Auf 750x400 (2 mm/px) herunterrechnen -> < 3 ms CPU und glattere Masken
+) -> dict[str, list[dict[str, Any]]]:
+    """Erkennt alle plausiblen Dosen-Kandidaten je Farbe (`red`, `green`, `blue`, `yellow`) in der Draufsicht."""
     scale = 2.0
     small = cv2.resize(bev_bgr, (BEV_W // 2, BEV_H // 2), interpolation=cv2.INTER_AREA)
     blur = cv2.GaussianBlur(small, (5, 5), 0)
@@ -389,7 +407,6 @@ def detect_cans_bev(
     ).astype(np.uint8) * 255
 
     # 2) BLAU / CYAN: im Hellen cyan-blau (S~125, B-R~111), im Schatten tiefblau (S~255, B-R~134)!
-    #    S >= 85 & B-R >= 45 schliesst weisses ArUco-Papier und blaeuliche Werkzeugkisten-Schatten sicher aus.
     mask_blue = (
         (b <= 122)
         & (H >= 75)
@@ -401,12 +418,12 @@ def detect_cans_bev(
 
     # 3) GELB (Ocker/Gelbgruen-Deckel): gemessen LAB=[97, 111, 159], HSV=[39, 159, 96] vs. Holz H~29, S~69!
     mask_yellow = (
-        (b >= 142)
-        & (a <= 124)
+        (b >= 138)
+        & (a <= 125)
         & (H >= 31)
         & (H <= 44)
-        & (S >= 75)
-        & (V >= 35)
+        & (S >= 65)
+        & (V >= 28)
     ).astype(np.uint8) * 255
 
     # 4) GRUEN (Mintgruen-Deckel, auch im hellen Lampen-Glanz & bei Gamma 140):
@@ -428,65 +445,55 @@ def detect_cans_bev(
             for msk in (mask_red, mask_blue, mask_yellow, green_core):
                 cv2.fillConvexPoly(msk, pts_pad, 0)
 
-    res: dict[str, dict[str, Any] | None] = {}
-    res["red"] = _best_circular_can_candidate(mask_red, scale, geom)
-    res["blue"] = _best_circular_can_candidate(mask_blue, scale, geom)
-    res["yellow"] = _best_circular_can_candidate(mask_yellow, scale, geom)
+    res: dict[str, list[dict[str, Any]]] = {}
+    res["red"] = _find_can_candidates(mask_red, scale, geom)
+    res["blue"] = _find_can_candidates(mask_blue, scale, geom)
+    res["yellow"] = _find_can_candidates(mask_yellow, scale, geom)
 
-    # Bereits gefundene Dosen aus Gruen ausstanzen (verhindert Doppel-Erkennung)
+    # Top-Kandidaten der anderen Farben aus Gruen ausstanzen (verhindert Doppel-Erkennung gelb/gruen)
     for other_name in ("yellow", "blue", "red"):
-        oc = res[other_name]
-        if oc is not None:
-            cv2.circle(green_core, (int(oc["u_mm"] / scale), int(oc["v_mm"] / scale)), 34, 0, -1)
+        if res[other_name]:
+            oc = res[other_name][0]
+            cv2.circle(green_core, (int(oc["u_mm"] / scale), int(oc["v_mm"] / scale)), 38, 0, -1)
 
-    # Gruen-Kandidat: erst direkt als voll sichtbare Dose pruefen (min_area=2900 filtert kleine Loetlitze-Spule);
-    # falls Deckel im Lampen-Glanz ausgebrannt ist, nur die engste kreisfoermige Glanz-Kappe ergaenzen.
-    res["green"] = _best_circular_can_candidate(green_core, scale, geom, min_circ=0.45, min_area_mm2=2900.0)
-    if res["green"] is None:
-        # Suche kompakten gruenen Kragen (1000..4500 mm^2) + direkt angrenzende runde helle Kappe (r ~ 35 mm)
+    res["green"] = _find_can_candidates(green_core, scale, geom)
+    if not res["green"]:
+        # Fallback nur fuer den Fall, dass die gruene Dose mitten im weissen Lampen-Glanz ausgebrannt ist:
+        # suche gruenen Kragen + direkt angrenzende helle Kappe (L >= 210)
         k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         g_clean = cv2.morphologyEx(green_core, cv2.MORPH_OPEN, k5)
         g_clean = cv2.morphologyEx(g_clean, cv2.MORPH_CLOSE, k5)
         cnts, _ = cv2.findContours(g_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        best_g: dict[str, Any] | None = None
-        best_gs = -1.0
+        glare_cands: list[dict[str, Any]] = []
         for c in cnts:
             area_mm2 = float(cv2.contourArea(c)) * (scale * scale)
             if not (650.0 <= area_mm2 <= 4500.0):
                 continue
             x, y, bw, bh = cv2.boundingRect(c)
-            if max(bw, bh) * scale > 100.0 or min(bw, bh) * scale < 16.0:
+            if max(bw, bh) * scale > 105.0 or min(bw, bh) * scale < 16.0:
                 continue
             m = cv2.moments(c)
             if m["m00"] <= 1e-3:
                 continue
             cu = (m["m10"] / m["m00"]) * scale
             cv_ = (m["m01"] / m["m00"]) * scale
-            # Pruefe in 65-mm-Umgebung auf hellen Glanz-Deckel (L >= 210) -> dessen Schwerpunkt verschiebt
-            # den Kragen sauber auf das wahre Deckelzentrum!
             rx0 = max(0, int((cu - 65) / scale))
             ry0 = max(0, int((cv_ - 65) / scale))
             rx1 = min(small.shape[1], int((cu + 65) / scale))
             ry1 = min(small.shape[0], int((cv_ + 65) / scale))
             roi_L = L[ry0:ry1, rx0:rx1]
-            # Schatten-Ring (dunkler Rand) oder sehr heller Deckel (L >= 210)
             lid_mask = (roi_L >= 210).astype(np.uint8)
             lid_area_mm2 = float(lid_mask.sum()) * (scale * scale)
-            if lid_area_mm2 >= 900.0:
-                # Kombiniere Kragen + runde helle Kappe innerhalb +-55 mm
+            if lid_area_mm2 >= 1200.0:
                 ys, xs = np.where(lid_mask > 0)
-                u_mm = (rx0 + float(xs.mean())) * scale
-                v_mm = (ry0 + float(ys.mean())) * scale
-                # Mitte zwischen Kragen und Glanz-Zentrum (Kragen liegt ~25 mm hinter dem Deckel)
-                u_mm = 0.35 * cu + 0.65 * u_mm
-                v_mm = 0.35 * cv_ + 0.65 * v_mm
+                u_mm = 0.35 * cu + 0.65 * ((rx0 + float(xs.mean())) * scale)
+                v_mm = 0.35 * cv_ + 0.65 * ((ry0 + float(ys.mean())) * scale)
                 wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=CAN_H_M)
                 if geom.is_ignored(wx, wy):
                     continue
                 score = min(1.0, area_mm2 / 2200.0) + min(1.0, lid_area_mm2 / 3500.0)
-                if score > best_gs:
-                    best_gs = score
-                    best_g = {
+                glare_cands.append(
+                    {
                         "u_mm": float(u_mm),
                         "v_mm": float(v_mm),
                         "r_mm": 37.5,
@@ -495,10 +502,22 @@ def detect_cans_bev(
                         "conf": float(min(0.9, 0.5 + 0.2 * score)),
                         "area_mm2": float(area_mm2 + lid_area_mm2),
                         "circ": 0.75,
+                        "solidity": 0.85,
                     }
-        res["green"] = best_g
-
+                )
+        glare_cands.sort(key=lambda d: d["conf"], reverse=True)
+        res["green"] = glare_cands
     return res
+
+
+def detect_cans_bev(
+    bev_bgr: np.ndarray,
+    geom: TableGeometry,
+    exclude_polys_bev: list[np.ndarray] | None = None,
+) -> dict[str, dict[str, Any] | None]:
+    """Kompatibilitaets-Helfer: liefert den Top-Kandidaten je Farbe (`red`, `green`, `blue`, `yellow`)."""
+    cands = detect_can_candidates_bev(bev_bgr, geom, exclude_polys_bev=exclude_polys_bev)
+    return {name: (lst[0] if lst else None) for name, lst in cands.items()}
 
 
 def _wrap_deg(angle_deg: float) -> float:
@@ -978,13 +997,18 @@ class OracleTracker:
         bump_thresh_m: float = 0.015,
         target_bump_thresh_m: float = 0.012,
         confirm_frames: int = 2,
+        can_gate_m: float = 0.08,
+        can_track_timeout_s: float = 4.0,
     ):
         self.target_can_id = int(target_can_id)
         self.bump_thresh_m = float(bump_thresh_m)
         self.target_bump_thresh_m = float(target_bump_thresh_m)
         self.confirm_frames = max(1, int(confirm_frames))
+        self.can_gate_m = float(can_gate_m)
+        self.can_track_timeout_s = float(can_track_timeout_s)
         self.prev_cans: dict[str, tuple[float, float]] = {}
         self.ref_cans: dict[str, tuple[float, float]] = {}
+        self.can_tracks: dict[str, tuple[float, float, float]] = {}
         self.bump_streaks: dict[str, int] = {}
         self.prev_robot: tuple[float, float] | None = None
         self.last_valid_body: dict[str, Any] | None = None
@@ -993,10 +1017,69 @@ class OracleTracker:
     def reset(self) -> None:
         self.prev_cans.clear()
         self.ref_cans.clear()
+        self.can_tracks.clear()
         self.bump_streaks.clear()
         self.prev_robot = None
         self.last_valid_body = None
         self.step_count = 0
+
+    def select_gated_cans(
+        self,
+        candidates: dict[str, list[dict[str, Any]]],
+        timestamp: float | None = None,
+    ) -> dict[str, dict[str, Any] | None]:
+        """Ordnet Dosen-Kandidaten zeitlich per Naehe-Gate (`<= 8 cm/Frame`) zu und weist Mehrdeutigkeit ab.
+
+        - Bestehender Track: nur Kandidaten innerhalb `gate_m = min(0.18, can_gate_m + 0.15 * dt)` sind zulaessig;
+          fehlt ein Kandidat im Gate, wird `None` (`cans_valid=False`) geliefert statt zu einem Stoerobjekt zu springen.
+        - Mehrdeutigkeit (zwei raeumlich getrennte Kandidaten `> 3 cm` mit aehnlichem Score >= 85 %): `None` (`cans_valid=False`).
+        """
+        ts = time.time() if timestamp is None else float(timestamp)
+        selected: dict[str, dict[str, Any] | None] = {}
+        for name in CAN_NAMES:
+            cands = list(candidates.get(name) or [])
+            if not cands:
+                selected[name] = None
+                continue
+            track = self.can_tracks.get(name)
+            if track is not None and (ts - track[2]) <= self.can_track_timeout_s:
+                dt = max(0.0, ts - track[2])
+                gate_m = min(0.18, self.can_gate_m + 0.15 * dt)
+                in_gate = [
+                    (math.hypot(c["x_m"] - track[0], c["y_m"] - track[1]), c)
+                    for c in cands
+                    if math.hypot(c["x_m"] - track[0], c["y_m"] - track[1]) <= gate_m
+                ]
+                if not in_gate:
+                    selected[name] = None
+                    continue
+                in_gate.sort(key=lambda pair: pair[0])
+                best_d, best_c = in_gate[0]
+                # Mehrdeutigkeit innerhalb des Gates pruefen
+                ambiguous = False
+                for other_d, other_c in in_gate[1:]:
+                    sep = math.hypot(other_c["x_m"] - best_c["x_m"], other_c["y_m"] - best_c["y_m"])
+                    if sep > 0.03 and other_d <= best_d + 0.025 and other_c.get("conf", 0.0) >= 0.85 * best_c.get("conf", 1.0):
+                        ambiguous = True
+                        break
+                if ambiguous:
+                    selected[name] = None
+                    continue
+                self.can_tracks[name] = (float(best_c["x_m"]), float(best_c["y_m"]), ts)
+                selected[name] = best_c
+            else:
+                # Kaltstart / nach /reset oder > 4 s Ausfall: nur eindeutigen Spitzenkandidaten akzeptieren
+                cands.sort(key=lambda c: float(c.get("conf", 0.0)), reverse=True)
+                best_c = cands[0]
+                if len(cands) >= 2:
+                    second_c = cands[1]
+                    sep = math.hypot(second_c["x_m"] - best_c["x_m"], second_c["y_m"] - best_c["y_m"])
+                    if sep > 0.03 and float(second_c.get("conf", 0.0)) >= 0.85 * float(best_c.get("conf", 1.0)):
+                        selected[name] = None
+                        continue
+                self.can_tracks[name] = (float(best_c["x_m"]), float(best_c["y_m"]), ts)
+                selected[name] = best_c
+        return selected
 
     def update(
         self,
@@ -1611,6 +1694,7 @@ class OverheadOracle:
 
     def analyze_raw(self, raw_bgr: np.ndarray, timestamp: float | None = None) -> tuple[dict[str, Any], np.ndarray]:
         """Analysiert ein Rohbild (z. B. offline oder frisch von der Kamera) -> `(state_dict, bev_bgr)`."""
+        ts = time.time() if timestamp is None else float(timestamp)
         bev = self.geom.warp_bev(raw_bgr)
         # Erst ArUco-Marker auf dem Roboter erkennen, dann deren Flaechen aus den Dosenmasken ausstanzen!
         aruco_robot = _detect_aruco_robot(bev, self.geom, prior_pose=self.tracker.last_valid_body)
@@ -1619,7 +1703,8 @@ class OverheadOracle:
             if aruco_robot is not None
             else None
         )
-        cans = detect_cans_bev(bev, self.geom, exclude_polys_bev=exclude_polys)
+        can_cands = detect_can_candidates_bev(bev, self.geom, exclude_polys_bev=exclude_polys)
+        cans = self.tracker.select_gated_cans(can_cands, timestamp=ts)
         if aruco_robot is not None:
             robot = aruco_robot
             self._aruco_seen = True
@@ -1634,7 +1719,7 @@ class OverheadOracle:
             )
             if robot is not None and str(robot.get("mode", "")).startswith("aruco"):
                 self._aruco_seen = True
-        state = self.tracker.update(robot, cans, timestamp=timestamp)
+        state = self.tracker.update(robot, cans, timestamp=ts)
         return state, bev
 
     def step(self) -> tuple[dict[str, Any], np.ndarray]:

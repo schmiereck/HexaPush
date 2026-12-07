@@ -278,3 +278,31 @@ def test_can_bump_hysteresis_rejects_flicker() -> None:
     assert sum(1 for e in s_b2["events"] if e["type"] == "foreign_can_bumped" and e["can"] == "yellow") == 1
     s_b3 = tracker.update(robot, {"yellow": {"x_m": -0.377, "y_m": -0.25}}, timestamp=1.7)
     assert not any(e["type"] == "foreign_can_bumped" for e in s_b3["events"])
+
+
+def test_can_gating_prevents_teleport_and_rejects_ambiguity() -> None:
+    """Lauf 48/49 Regression: Dosen duerfen nie zu Stoerobjekten am anderen Tischrand springen,
+    und mehrdeutige Kandidaten liefern `None` (`cans_valid=False`)."""
+    tracker = OracleTracker(target_can_id=0, can_gate_m=0.08, can_track_timeout_s=4.0)
+
+    # 1) Kaltstart mit 2 gleich starken mehrdeutigen blauen Objekten -> None (abgewiesen!)
+    amb = tracker.select_gated_cans(
+        {"blue": [{"x_m": 0.36, "y_m": -0.33, "conf": 0.80}, {"x_m": -0.45, "y_m": 0.33, "conf": 0.78}]},
+        timestamp=10.0,
+    )
+    assert amb["blue"] is None
+
+    # 2) Eindeutiger Kaltstart auf echter blauer Dose (+0.36, -0.33) -> rastet ein
+    ok1 = tracker.select_gated_cans({"blue": [{"x_m": 0.36, "y_m": -0.33, "conf": 0.85}]}, timestamp=10.1)
+    assert ok1["blue"] is not None and abs(ok1["blue"]["x_m"] - 0.36) < 1e-6
+
+    # 3) Echte Dose kurz verdeckt, nur blauer Loetgriff (-0.45, +0.33) sichtbar -> DARF NICHT springen -> None!
+    blocked = tracker.select_gated_cans({"blue": [{"x_m": -0.45, "y_m": 0.33, "conf": 0.90}]}, timestamp=10.2)
+    assert blocked["blue"] is None
+
+    # 4) Echte Dose taucht 3 cm weiter wieder auf -> sauber im 8-cm-Gate verfolgt!
+    moved = tracker.select_gated_cans(
+        {"blue": [{"x_m": -0.45, "y_m": 0.33, "conf": 0.95}, {"x_m": 0.33, "y_m": -0.33, "conf": 0.82}]},
+        timestamp=10.3,
+    )
+    assert moved["blue"] is not None and abs(moved["blue"]["x_m"] - 0.33) < 1e-6
