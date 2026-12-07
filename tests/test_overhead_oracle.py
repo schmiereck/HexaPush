@@ -23,6 +23,8 @@ from robot.overhead_oracle import (
     OracleTracker,
     TableGeometry,
     _detect_aruco_robot,
+    detect_can_candidates_bev,
+    from_robot_frame,
     generate_aruco_printable,
     start_overhead_http_server,
     to_robot_frame,
@@ -306,3 +308,96 @@ def test_can_gating_prevents_teleport_and_rejects_ambiguity() -> None:
         timestamp=10.3,
     )
     assert moved["blue"] is not None and abs(moved["blue"]["x_m"] - 0.33) < 1e-6
+
+
+def test_pusher_can_corotation_and_fast_reacquire() -> None:
+    """Regression fuer Drehung mit Dose im Schieber:
+    - Mitgedrehte Dose im Schieber bleibt auch bei >100 Grad Drehung (>18 cm Welt-Sehne!) gueltig,
+      waehrend ein entferntes Stoerobjekt ignoriert wird.
+    - Stehengelassene Dose bleibt am Weltpunkt stabil und loest sich vom Schieber-Track.
+    - Nach Verdeckung rastet ein eindeutiger Kandidat im Schieber sofort (ohne 4-s-Totzeit) ein."""
+    for r_xy, yaw in [((0.15, -0.22), 127.5), ((-0.31, 0.11), -64.0)]:
+        wx, wy = from_robot_frame((0.13, -0.02), r_xy, yaw)
+        rx, ry = to_robot_frame((wx, wy), r_xy, yaw)
+        assert math.isclose(rx, 0.13, abs_tol=1e-9)
+        assert math.isclose(ry, -0.02, abs_tol=1e-9)
+
+    tracker = OracleTracker(target_can_id=2, can_gate_m=0.08, can_track_timeout_s=4.0)
+    r0 = {"mode": "aruco_lr", "x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0, "conf": 1.0}
+
+    # 1) Blaue Dose im Schieber bei (0.13, 0.0)
+    s0 = tracker.select_gated_cans({"blue": [{"x_m": 0.13, "y_m": 0.0, "conf": 0.85}]}, timestamp=20.0, robot=r0)
+    assert s0["blue"] is not None and "blue" in tracker.can_rel_tracks
+
+    # 2) Roboter dreht auf der Stelle um +110 Grad (Welt-Sehne ~21.3 cm > 18 cm Maximal-Welt-Gate!),
+    #    gleichzeitig liegt am Rand ein blaues Stoerobjekt (-0.45, +0.33)
+    r_turn = {"mode": "aruco_lr", "x_m": 0.0, "y_m": 0.0, "yaw_deg": 110.0, "conf": 1.0}
+    bx, by = from_robot_frame((0.13, 0.01), (0.0, 0.0), 110.0)
+    s_turn = tracker.select_gated_cans(
+        {"blue": [{"x_m": -0.45, "y_m": 0.33, "conf": 0.92}, {"x_m": bx, "y_m": by, "conf": 0.65}]},
+        timestamp=20.4,
+        robot=r_turn,
+    )
+    assert s_turn["blue"] is not None
+    assert math.hypot(s_turn["blue"]["x_m"] - bx, s_turn["blue"]["y_m"] - by) < 1e-6
+
+    # 3) Roboter dreht weiter auf -40 Grad, laesst die Dose aber bei (bx, by) stehen -> bleibt am Weltpunkt & loest Co-Rotation
+    r_away = {"mode": "aruco_lr", "x_m": 0.0, "y_m": 0.0, "yaw_deg": -40.0, "conf": 1.0}
+    s_left = tracker.select_gated_cans({"blue": [{"x_m": bx, "y_m": by, "conf": 0.80}]}, timestamp=20.8, robot=r_away)
+    assert s_left["blue"] is not None
+    assert "blue" not in tracker.can_rel_tracks
+
+    # 4) Schnelle Wiedererfassung: Dose war weit weg, faellt kurz aus und erscheint 0.2 s spaeter als einziger
+    #    Kandidat direkt im Schieber von r_away -> sofort gueltig ohne 4-s-Wartezeit!
+    px, py = from_robot_frame((0.12, 0.0), (0.0, 0.0), -40.0)
+    s_reacq = tracker.select_gated_cans({"blue": [{"x_m": px, "y_m": py, "conf": 0.55}]}, timestamp=21.0, robot=r_away)
+    assert s_reacq["blue"] is not None and abs(s_reacq["blue"]["x_m"] - px) < 1e-6
+
+    # 5) Freier Tisch: nach >= 1.2 s rastet 1 eindeutiger Vollzylinder (>= 3500 mm^2, solidity >= 0.80) wieder ein,
+    #    2 mehrdeutige Vollzylinder werden weiterhin abgewiesen.
+    amb_reacq = tracker.select_gated_cans(
+        {
+            "blue": [
+                {"x_m": 0.40, "y_m": 0.20, "conf": 0.85, "area_mm2": 5800.0, "solidity": 0.90},
+                {"x_m": -0.35, "y_m": -0.20, "conf": 0.83, "area_mm2": 5600.0, "solidity": 0.89},
+            ]
+        },
+        timestamp=22.5,
+        robot=r_away,
+    )
+    assert amb_reacq["blue"] is None
+    ok_reacq = tracker.select_gated_cans(
+        {"blue": [{"x_m": 0.40, "y_m": 0.20, "conf": 0.85, "area_mm2": 5800.0, "solidity": 0.90}]},
+        timestamp=22.6,
+        robot=r_away,
+    )
+    assert ok_reacq["blue"] is not None and abs(ok_reacq["blue"]["x_m"] - 0.40) < 1e-6
+
+
+def test_shadowed_half_occluded_blue_can_in_pusher_bev() -> None:
+    """Simuliert eine halb vom Kamerakopf verdeckte UND stark beschattete blaue Dose im Schieber:
+    - Auf freiem Tisch (ohne `pusher_pose`) wird ein kleines ~1800-mm^2-Segment als Stoerobjekt verworfen.
+    - Im Schieber-Trichter einer bekannten ArUco-Pose (`pusher_pose`) wird der blaue Halbmond im Schatten erkannt."""
+    calib = OverheadCalib(camera_height_m=100.0)
+    geom = TableGeometry(calib)
+    # Holztisch-Hintergrund (warmes Braun)
+    bev = np.full((BEV_H, BEV_W, 3), (110, 145, 175), dtype=np.uint8)
+
+    # Dunkel beschattete blaue Dose (V=36 < 40, B-R=28 < 45, S~198) bei (0.125, 0.0), r=37 mm
+    u_c, v_c = geom.world_to_bev_px(0.125, 0.0, height_m=CAN_H_M)
+    cv2.circle(bev, (int(round(u_c)), int(round(v_c))), 37, (36, 20, 8), -1)
+
+    # Schwarzer Kamerakopf verdeckt die hintere Haelfte der Dose (x_world <= 0.122 -> rechts im BEV, da +X links liegt!)
+    u_occ, _ = geom.world_to_bev_px(0.122, 0.0, height_m=CAN_H_M)
+    cv2.rectangle(bev, (int(round(u_occ)), int(round(v_c - 50))), (int(round(u_occ + 90)), int(round(v_c + 50))), (18, 18, 18), -1)
+
+    # Ohne Roboter-Pose: < 3000 mm^2 -> verworfen (Schutz gegen kleine blaue Werkzeuge auf dem Tisch)
+    cands_open = detect_can_candidates_bev(bev, geom, pusher_pose=None)
+    assert cands_open["blue"] == []
+
+    # Mit vertrauenswuerdiger Roboter-Pose bei (0, 0), yaw=0: Halbmond liegt im Schieber -> erkannt!
+    cands_pusher = detect_can_candidates_bev(bev, geom, pusher_pose=((0.0, 0.0), 0.0))
+    assert len(cands_pusher["blue"]) == 1
+    bc = cands_pusher["blue"][0]
+    assert bc["in_pusher_pocket"] is True
+    assert 0.11 <= bc["x_m"] <= 0.16 and abs(bc["y_m"]) <= 0.02

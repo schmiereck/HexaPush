@@ -313,13 +313,15 @@ def _find_can_candidates(
     min_solidity: float = 0.75,
     min_area_mm2: float = 3000.0,
     max_area_mm2: float = 13500.0,
+    pusher_pose: tuple[tuple[float, float], float] | None = None,
 ) -> list[dict[str, Any]]:
     """Liefert ALLE gueltigen Dosen-Kandidaten (absteigend nach Score) einer Farbmaske.
 
     Physische 75-mm-Dose (Hoehe 110 mm) in der Draufsicht (Deckel + sichtbare Seitenwand):
-    - Mitte: ~4400 mm^2 (r ~ 42 mm), Ecklage unter Parallaxe: ~6500..8500 mm^2 (r ~ 55..75 mm),
-    - Konvexitaet (`solidity`) immer >= 0.85; kleine Werkzeugteile (< 3000 mm^2) oder unregelmaessige
-      Schatten (`solidity < 0.70`) werden damit sauber abgewiesen.
+    - Freier Tisch: ~4400..8500 mm^2 (`solidity >= 0.75`, `area >= 3000 mm^2`), weist kleine Werkzeuge/Kabel ab.
+    - Im Schieber-Trichter (`pusher_pose` bekannt, `0.045 <= x_rel <= 0.22 m`, `|y_rel| <= 0.085 m`):
+      der ueberhaengende Kamerakopf kann 35..55 % des Deckels verdecken/abschatten -> dort sind auch
+      Halbmond-Segmente ab `1100 mm^2` (`r >= 18 mm`, `solidity >= 0.58`) gueltig.
     """
     k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
@@ -327,34 +329,50 @@ def _find_can_candidates(
     clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
     cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+    floor_area_mm2 = min(min_area_mm2, 1100.0) if pusher_pose is not None else min_area_mm2
     cands: list[dict[str, Any]] = []
     for c in cnts:
         area_s = float(cv2.contourArea(c))
         if area_s < 120.0:
             continue
         area_mm2 = area_s * (scale * scale)
-        if not (min_area_mm2 <= area_mm2 <= max_area_mm2):
+        if not (floor_area_mm2 <= area_mm2 <= max_area_mm2):
             continue
         (cx_s, cy_s), rad_s = cv2.minEnclosingCircle(c)
-        rad_mm = float(rad_s) * scale
-        if not (min_r_mm <= rad_mm <= max_r_mm):
-            continue
-        perim = float(cv2.arcLength(c, True))
-        circ = (4.0 * math.pi * area_s / (perim * perim)) if perim > 1e-3 else 0.0
-        fill = area_s / max(math.pi * rad_s * rad_s, 1.0)
-        hull_a = float(cv2.contourArea(cv2.convexHull(c)))
-        solidity = area_s / max(1.0, hull_a)
-        if circ < min_circ or fill < min_fill or solidity < min_solidity:
-            continue
-
         m = cv2.moments(c)
         u_mm = (m["m10"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cx_s) * scale
         v_mm = (m["m01"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cy_s) * scale
         wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=CAN_H_M)
         if geom.is_ignored(wx, wy):
             continue
-        # Ziel-Flaeche echte 75-mm-Dose (Deckel + Seitenwand) ~ 6200 mm^2; starke Belohnung fuer Konvexitaet
-        area_err = abs(area_mm2 - 6200.0) / 6200.0
+
+        in_pusher_pocket = False
+        if pusher_pose is not None:
+            rx_p, ry_p = to_robot_frame((wx, wy), pusher_pose[0], pusher_pose[1])
+            in_pusher_pocket = (0.045 <= rx_p <= 0.22) and (abs(ry_p) <= 0.085)
+
+        eff_min_area = min(min_area_mm2, 1100.0) if in_pusher_pocket else min_area_mm2
+        eff_min_r = min(min_r_mm, 18.0) if in_pusher_pocket else min_r_mm
+        eff_min_circ = min(min_circ, 0.22) if in_pusher_pocket else min_circ
+        eff_min_fill = min(min_fill, 0.24) if in_pusher_pocket else min_fill
+        eff_min_solidity = min(min_solidity, 0.58) if in_pusher_pocket else min_solidity
+
+        if area_mm2 < eff_min_area:
+            continue
+        rad_mm = float(rad_s) * scale
+        if not (eff_min_r <= rad_mm <= max_r_mm):
+            continue
+        perim = float(cv2.arcLength(c, True))
+        circ = (4.0 * math.pi * area_s / (perim * perim)) if perim > 1e-3 else 0.0
+        fill = area_s / max(math.pi * rad_s * rad_s, 1.0)
+        hull_a = float(cv2.contourArea(cv2.convexHull(c)))
+        solidity = area_s / max(1.0, hull_a)
+        if circ < eff_min_circ or fill < eff_min_fill or solidity < eff_min_solidity:
+            continue
+
+        # Ziel-Flaeche echte 75-mm-Dose ~ 6200 mm^2 (im Schieber bei Teilverdeckung durch Kopf ~ 3600 mm^2)
+        ref_area = 3600.0 if (in_pusher_pocket and area_mm2 < 3600.0) else 6200.0
+        area_err = abs(area_mm2 - ref_area) / ref_area
         score = solidity * 0.45 + circ * 0.30 + fill * 0.25 - 0.25 * min(1.0, area_err)
         cands.append(
             {
@@ -367,6 +385,7 @@ def _find_can_candidates(
                 "area_mm2": float(area_mm2),
                 "circ": float(circ),
                 "solidity": float(solidity),
+                "in_pusher_pocket": bool(in_pusher_pocket),
             }
         )
     cands.sort(key=lambda d: d["conf"], reverse=True)
@@ -387,6 +406,7 @@ def detect_can_candidates_bev(
     bev_bgr: np.ndarray,
     geom: TableGeometry,
     exclude_polys_bev: list[np.ndarray] | None = None,
+    pusher_pose: tuple[tuple[float, float], float] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Erkennt alle plausiblen Dosen-Kandidaten je Farbe (`red`, `green`, `blue`, `yellow`) in der Draufsicht."""
     scale = 2.0
@@ -397,23 +417,25 @@ def detect_can_candidates_bev(
     L, a, b = cv2.split(lab)
     H, S, V = cv2.split(hsv)
     B, G, R = cv2.split(blur)
+    b_minus_r = B.astype(np.int16) - R.astype(np.int16)
+    g_minus_r = G.astype(np.int16) - R.astype(np.int16)
 
-    # 1) ROT: hohes Lab-a* (rot-magenta) & rote Hue (Holztisch hat a* ~122..132)
+    # 1) ROT: hohes Lab-a* (rot-magenta) & rote Hue (auch im Kopfschatten V >= 22 bei hoher Saettigung)
     mask_red = (
-        (a >= 140)
+        ((a >= 140) | ((V < 55) & (a >= 135) & (S >= 90)))
         & ((H <= 16) | (H >= 158))
         & (S >= 55)
-        & (V >= 32)
+        & ((V >= 32) | ((V >= 22) & (S >= 85)))
     ).astype(np.uint8) * 255
 
-    # 2) BLAU / CYAN: im Hellen cyan-blau (S~125, B-R~111), im Schatten tiefblau (S~255, B-R~134)!
+    # 2) BLAU / CYAN: im Hellen B-R >= 42; im dunklen Kopfschatten (V ~ 24..54) skaliert B-R mit V, S bleibt hoch!
     mask_blue = (
-        (b <= 122)
+        (b <= 124)
         & (H >= 75)
         & (H <= 135)
-        & (S >= 85)
-        & (V >= 40)
-        & (B.astype(np.int16) - R.astype(np.int16) >= 45)
+        & (S >= 80)
+        & (V >= 24)
+        & ((b_minus_r >= 42) | ((V < 55) & (S >= 110) & (b_minus_r >= 16)))
     ).astype(np.uint8) * 255
 
     # 3) GELB (Ocker/Gelbgruen-Deckel): gemessen LAB=[97, 111, 159], HSV=[39, 159, 96] vs. Holz H~29, S~69!
@@ -423,32 +445,31 @@ def detect_can_candidates_bev(
         & (H >= 31)
         & (H <= 44)
         & (S >= 65)
-        & (V >= 28)
+        & (V >= 24)
     ).astype(np.uint8) * 255
 
-    # 4) GRUEN (Mintgruen-Deckel, auch im hellen Lampen-Glanz & bei Gamma 140):
+    # 4) GRUEN (Mintgruen-Deckel, auch im hellen Lampen-Glanz, Kopfschatten & bei Gamma 140):
     green_core = (
         (a <= 118)
         & (H >= 42)
         & (H <= 85)
         & (S >= 36)
-        & (V >= 35)
-        & (G.astype(np.int16) - R.astype(np.int16) >= 10)
+        & (((V >= 35) & (g_minus_r >= 10)) | ((V >= 24) & (S >= 65) & (g_minus_r >= 7)))
     ).astype(np.uint8) * 255
 
-    # Erkannte ArUco-Marker auf dem Roboter aus allen Dosenmasken ausstanzen
+    # Erkannte ArUco-Marker (inkl. 5-mm-Weissrand -> Faktor 1.12, schneidet nicht in den Schieber-Trichter!) ausstanzen
     if exclude_polys_bev:
         for poly in exclude_polys_bev:
             pts = (np.asarray(poly, dtype=np.float32).reshape(-1, 2) / scale).astype(np.int32)
             ctr = pts.mean(axis=0)
-            pts_pad = np.round(ctr + 1.35 * (pts - ctr)).astype(np.int32)
+            pts_pad = np.round(ctr + 1.12 * (pts - ctr)).astype(np.int32)
             for msk in (mask_red, mask_blue, mask_yellow, green_core):
                 cv2.fillConvexPoly(msk, pts_pad, 0)
 
     res: dict[str, list[dict[str, Any]]] = {}
-    res["red"] = _find_can_candidates(mask_red, scale, geom)
-    res["blue"] = _find_can_candidates(mask_blue, scale, geom)
-    res["yellow"] = _find_can_candidates(mask_yellow, scale, geom)
+    res["red"] = _find_can_candidates(mask_red, scale, geom, pusher_pose=pusher_pose)
+    res["blue"] = _find_can_candidates(mask_blue, scale, geom, pusher_pose=pusher_pose)
+    res["yellow"] = _find_can_candidates(mask_yellow, scale, geom, pusher_pose=pusher_pose)
 
     # Top-Kandidaten der anderen Farben aus Gruen ausstanzen (verhindert Doppel-Erkennung gelb/gruen)
     for other_name in ("yellow", "blue", "red"):
@@ -456,7 +477,7 @@ def detect_can_candidates_bev(
             oc = res[other_name][0]
             cv2.circle(green_core, (int(oc["u_mm"] / scale), int(oc["v_mm"] / scale)), 38, 0, -1)
 
-    res["green"] = _find_can_candidates(green_core, scale, geom)
+    res["green"] = _find_can_candidates(green_core, scale, geom, pusher_pose=pusher_pose)
     if not res["green"]:
         # Fallback nur fuer den Fall, dass die gruene Dose mitten im weissen Lampen-Glanz ausgebrannt ist:
         # suche gruenen Kragen + direkt angrenzende helle Kappe (L >= 210)
@@ -514,9 +535,15 @@ def detect_cans_bev(
     bev_bgr: np.ndarray,
     geom: TableGeometry,
     exclude_polys_bev: list[np.ndarray] | None = None,
+    pusher_pose: tuple[tuple[float, float], float] | None = None,
 ) -> dict[str, dict[str, Any] | None]:
     """Kompatibilitaets-Helfer: liefert den Top-Kandidaten je Farbe (`red`, `green`, `blue`, `yellow`)."""
-    cands = detect_can_candidates_bev(bev_bgr, geom, exclude_polys_bev=exclude_polys_bev)
+    cands = detect_can_candidates_bev(
+        bev_bgr,
+        geom,
+        exclude_polys_bev=exclude_polys_bev,
+        pusher_pose=pusher_pose,
+    )
     return {name: (lst[0] if lst else None) for name, lst in cands.items()}
 
 
@@ -988,6 +1015,37 @@ def to_robot_frame(obj_xy: tuple[float, float], robot_xy: tuple[float, float], y
     return float(c * dx + s * dy), float(-s * dx + c * dy)
 
 
+def from_robot_frame(rel_xy: tuple[float, float], robot_xy: tuple[float, float], yaw_deg: float) -> tuple[float, float]:
+    """Roboterrahmen (x_vor, y_links) -> Welt-(X, Y) in Metern (Umkehrung von `to_robot_frame`)."""
+    rad = math.radians(yaw_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return (
+        float(robot_xy[0] + c * rel_xy[0] - s * rel_xy[1]),
+        float(robot_xy[1] + s * rel_xy[0] + c * rel_xy[1]),
+    )
+
+
+def _extract_body_pose(
+    robot: dict[str, Any] | None,
+    last_valid_body: dict[str, Any] | None = None,
+    now_ts: float | None = None,
+) -> tuple[tuple[float, float], float] | None:
+    """Extrahiert eine vertrauenswuerdige Rumpf-Pose `((x_m, y_m), yaw_deg)` fuer Schieber-Prior & Co-Rotation."""
+    if robot is not None and robot.get("yaw_deg") is not None:
+        mode = str(robot.get("mode", ""))
+        if mode in ("aruco_lr", "aruco_l", "aruco_r", "aruco"):
+            return (float(robot["x_m"]), float(robot["y_m"])), float(robot["yaw_deg"])
+        if mode == "aruco_head_only" and last_valid_body is not None:
+            last_pan = last_valid_body.get("head_pan_deg")
+            est_yaw = _wrap_deg(float(robot["yaw_deg"]) - (0.0 if last_pan is None else float(last_pan)))
+            return (float(robot["x_m"]), float(robot["y_m"])), float(est_yaw)
+    if robot is None and last_valid_body is not None and last_valid_body.get("yaw_deg") is not None:
+        last_ts = last_valid_body.get("timestamp")
+        if now_ts is not None and last_ts is not None and 0.0 <= (float(now_ts) - float(last_ts)) <= 0.5:
+            return (float(last_valid_body["x_m"]), float(last_valid_body["y_m"])), float(last_valid_body["yaw_deg"])
+    return None
+
+
 class OracleTracker:
     """Verfolgt Roboter + Dosen ueber die Zeit und meldet Kollisionen, Knoechel-Treffer und Fang in Echtzeit."""
 
@@ -1009,6 +1067,7 @@ class OracleTracker:
         self.prev_cans: dict[str, tuple[float, float]] = {}
         self.ref_cans: dict[str, tuple[float, float]] = {}
         self.can_tracks: dict[str, tuple[float, float, float]] = {}
+        self.can_rel_tracks: dict[str, tuple[float, float]] = {}
         self.bump_streaks: dict[str, int] = {}
         self.prev_robot: tuple[float, float] | None = None
         self.last_valid_body: dict[str, Any] | None = None
@@ -1018,23 +1077,46 @@ class OracleTracker:
         self.prev_cans.clear()
         self.ref_cans.clear()
         self.can_tracks.clear()
+        self.can_rel_tracks.clear()
         self.bump_streaks.clear()
         self.prev_robot = None
         self.last_valid_body = None
         self.step_count = 0
 
+    def _record_can_track(
+        self,
+        name: str,
+        cand: dict[str, Any],
+        ts: float,
+        body_pose: tuple[tuple[float, float], float] | None,
+    ) -> None:
+        wx, wy = float(cand["x_m"]), float(cand["y_m"])
+        self.can_tracks[name] = (wx, wy, ts)
+        if body_pose is not None:
+            rx, ry = to_robot_frame((wx, wy), body_pose[0], body_pose[1])
+            if (-0.02 <= rx <= 0.24) and (abs(ry) <= 0.11):
+                self.can_rel_tracks[name] = (rx, ry)
+            elif rx < -0.05 or rx > 0.28 or abs(ry) > 0.14:
+                self.can_rel_tracks.pop(name, None)
+
     def select_gated_cans(
         self,
         candidates: dict[str, list[dict[str, Any]]],
         timestamp: float | None = None,
+        robot: dict[str, Any] | None = None,
     ) -> dict[str, dict[str, Any] | None]:
-        """Ordnet Dosen-Kandidaten zeitlich per Naehe-Gate (`<= 8 cm/Frame`) zu und weist Mehrdeutigkeit ab.
+        """Ordnet Dosen-Kandidaten zeitlich per Welt- + Schieber-Co-Rotations-Gate zu und weist Mehrdeutigkeit ab.
 
-        - Bestehender Track: nur Kandidaten innerhalb `gate_m = min(0.18, can_gate_m + 0.15 * dt)` sind zulaessig;
-          fehlt ein Kandidat im Gate, wird `None` (`cans_valid=False`) geliefert statt zu einem Stoerobjekt zu springen.
+        - Bestehender Track: zulaessig sind Kandidaten innerhalb `gate_m = min(0.18, can_gate_m + 0.15 * dt)` um den
+          letzten Weltpunkt ODER (falls die Dose zuvor im Schieber-Bereich lag) um den mit der aktuellen Roboter-Pose
+          mitgedrehten Schieber-Punkt (`from_robot_frame`). Damit bleibt eine gehaltene Dose auch bei 60..180-Grad-Drehung
+          stabil eingerastet, waehrend eine stehengelassene Dose am Weltpunkt verbleibt.
+        - Schnelle Wiedererfassung nach Verdeckung ohne 4-s-Totzeit: liegt genau 1 Kandidat direkt im Schieber-Trichter
+          (oder nach >= 1.2 s genau 1 eindeutiger Vollzylinder `>= 3500 mm^2`, `solidity >= 0.80`), rastet der Track sofort wieder ein.
         - Mehrdeutigkeit (zwei raeumlich getrennte Kandidaten `> 3 cm` mit aehnlichem Score >= 85 %): `None` (`cans_valid=False`).
         """
         ts = time.time() if timestamp is None else float(timestamp)
+        body_pose = _extract_body_pose(robot, self.last_valid_body, now_ts=ts)
         selected: dict[str, dict[str, Any] | None] = {}
         for name in CAN_NAMES:
             cands = list(candidates.get(name) or [])
@@ -1045,14 +1127,46 @@ class OracleTracker:
             if track is not None and (ts - track[2]) <= self.can_track_timeout_s:
                 dt = max(0.0, ts - track[2])
                 gate_m = min(0.18, self.can_gate_m + 0.15 * dt)
-                in_gate = [
-                    (math.hypot(c["x_m"] - track[0], c["y_m"] - track[1]), c)
-                    for c in cands
-                    if math.hypot(c["x_m"] - track[0], c["y_m"] - track[1]) <= gate_m
-                ]
+                corot_xy: tuple[float, float] | None = None
+                rel_prev = self.can_rel_tracks.get(name)
+                if rel_prev is not None and body_pose is not None:
+                    corot_xy = from_robot_frame(rel_prev, body_pose[0], body_pose[1])
+
+                in_gate: list[tuple[float, dict[str, Any]]] = []
+                for c in cands:
+                    cx, cy = float(c["x_m"]), float(c["y_m"])
+                    d_eff = math.hypot(cx - track[0], cy - track[1])
+                    if corot_xy is not None:
+                        d_eff = min(d_eff, math.hypot(cx - corot_xy[0], cy - corot_xy[1]))
+                    if d_eff <= gate_m:
+                        in_gate.append((d_eff, c))
+
                 if not in_gate:
-                    selected[name] = None
+                    reacquire_cand: dict[str, Any] | None = None
+                    if len(cands) == 1:
+                        only_c = cands[0]
+                        in_pocket = False
+                        if body_pose is not None:
+                            rx_c, ry_c = to_robot_frame(
+                                (float(only_c["x_m"]), float(only_c["y_m"])),
+                                body_pose[0],
+                                body_pose[1],
+                            )
+                            in_pocket = (0.045 <= rx_c <= 0.22) and (abs(ry_c) <= 0.085)
+                        full_cyl = (
+                            dt >= 1.2
+                            and float(only_c.get("area_mm2", 0.0)) >= 3500.0
+                            and float(only_c.get("solidity", 0.0)) >= 0.80
+                        )
+                        if in_pocket or full_cyl:
+                            reacquire_cand = only_c
+                    if reacquire_cand is None:
+                        selected[name] = None
+                        continue
+                    self._record_can_track(name, reacquire_cand, ts, body_pose)
+                    selected[name] = reacquire_cand
                     continue
+
                 in_gate.sort(key=lambda pair: pair[0])
                 best_d, best_c = in_gate[0]
                 # Mehrdeutigkeit innerhalb des Gates pruefen
@@ -1065,10 +1179,10 @@ class OracleTracker:
                 if ambiguous:
                     selected[name] = None
                     continue
-                self.can_tracks[name] = (float(best_c["x_m"]), float(best_c["y_m"]), ts)
+                self._record_can_track(name, best_c, ts, body_pose)
                 selected[name] = best_c
             else:
-                # Kaltstart / nach /reset oder > 4 s Ausfall: nur eindeutigen Spitzenkandidaten akzeptieren
+                # Kaltstart / nach /reset oder Timeout: nur eindeutigen Spitzenkandidaten akzeptieren
                 cands.sort(key=lambda c: float(c.get("conf", 0.0)), reverse=True)
                 best_c = cands[0]
                 if len(cands) >= 2:
@@ -1077,7 +1191,7 @@ class OracleTracker:
                     if sep > 0.03 and float(second_c.get("conf", 0.0)) >= 0.85 * float(best_c.get("conf", 1.0)):
                         selected[name] = None
                         continue
-                self.can_tracks[name] = (float(best_c["x_m"]), float(best_c["y_m"]), ts)
+                self._record_can_track(name, best_c, ts, body_pose)
                 selected[name] = best_c
         return selected
 
@@ -1703,8 +1817,14 @@ class OverheadOracle:
             if aruco_robot is not None
             else None
         )
-        can_cands = detect_can_candidates_bev(bev, self.geom, exclude_polys_bev=exclude_polys)
-        cans = self.tracker.select_gated_cans(can_cands, timestamp=ts)
+        body_pose = _extract_body_pose(aruco_robot, self.tracker.last_valid_body, now_ts=ts)
+        can_cands = detect_can_candidates_bev(
+            bev,
+            self.geom,
+            exclude_polys_bev=exclude_polys,
+            pusher_pose=body_pose,
+        )
+        cans = self.tracker.select_gated_cans(can_cands, timestamp=ts, robot=aruco_robot)
         if aruco_robot is not None:
             robot = aruco_robot
             self._aruco_seen = True
