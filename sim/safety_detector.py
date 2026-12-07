@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 
-SAFETY_SPEC_VERSION = "safety_v2"
+SAFETY_SPEC_VERSION = "safety_v2.1"   # v2.1: stricter saturation in the yellow/wood hue band (live run 50)
 
 # Aktions-IDs gemaess spec/SPEC.md Section 3 (actions_v1)
 ACTION_STOP = 0
@@ -72,14 +72,18 @@ class SafetyDetectorConfig:
     can_sat_min: float = 50.0
     can_hsv_sat_min: float = 0.50
     can_in_pusher_frac: float = 0.55
+    # safety_v2.1 (live run 50, 2026-12-07): warm lamp light makes the beech table read hue 45-55 deg at HSV sat
+    # 0.49-0.51; in this hue band a can pixel needs more saturation (real yellow can ~0.79, table <= 0.53)
+    can_yellow_hue_deg: tuple[float, float] = (35.0, 70.0)
+    can_yellow_hsv_sat_min: float = 0.58
     # servo_or_tilt_limit: nahe mechanischem Kopf-Anschlag
     pan_limit_deg: float = 58.0
     tilt_min_deg: float = -43.0
     tilt_max_deg: float = 28.0
 
 
-def _can_hue_mask(rgb_patch: np.ndarray) -> np.ndarray:
-    """Filtert Fremdfarben (Cyan 165-198 Grad, Lila/Magenta 272-335 Grad) aus Hintergrundmoebeln heraus."""
+def _hue_deg(rgb_patch: np.ndarray) -> np.ndarray:
+    """HSV-Farbwinkel in Grad (0..360) je Pixel eines (3, H, W)-Ausschnitts."""
     r = rgb_patch[0]
     g = rgb_patch[1]
     b = rgb_patch[2]
@@ -95,8 +99,12 @@ def _can_hue_mask(rgb_patch: np.ndarray) -> np.ndarray:
     h6[m_r] = np.mod((g[m_r] - b[m_r]) / safe_d[m_r], 6.0)
     h6[m_g] = ((b[m_g] - r[m_g]) / safe_d[m_g]) + 2.0
     h6[m_b] = ((r[m_b] - g[m_b]) / safe_d[m_b]) + 4.0
-    hue_deg = np.mod(h6 * 60.0, 360.0)
+    return np.mod(h6 * 60.0, 360.0)
 
+
+def _can_hue_mask(rgb_patch: np.ndarray) -> np.ndarray:
+    """Filtert Fremdfarben (Cyan 165-198 Grad, Lila/Magenta 272-335 Grad) aus Hintergrundmoebeln heraus."""
+    hue_deg = _hue_deg(rgb_patch)
     is_cyan = (hue_deg >= 165.0) & (hue_deg <= 198.0)
     is_purple = (hue_deg >= 272.0) & (hue_deg <= 335.0)
     return ~(is_cyan | is_purple)
@@ -130,7 +138,10 @@ def compute_safety_bits_v1(
     p_sat = p_max - pocket.min(axis=0)
     p_hsv_s = p_sat / np.maximum(p_max, 1.0)
     hue_ok = _can_hue_mask(pocket)
-    can_frac = float(np.mean((p_sat >= c.can_sat_min) & (p_hsv_s >= c.can_hsv_sat_min) & hue_ok))
+    p_hue = _hue_deg(pocket)
+    y0, y1 = c.can_yellow_hue_deg
+    sat_need = np.where((p_hue >= y0) & (p_hue <= y1), max(c.can_hsv_sat_min, c.can_yellow_hsv_sat_min), c.can_hsv_sat_min)
+    can_frac = float(np.mean((p_sat >= c.can_sat_min) & (p_hsv_s >= sat_need) & hue_ok))
     has_can_in_pusher = can_frac >= c.can_in_pusher_frac
 
     # 3) wall_near: neigungsgesteuert verschobenes Bandenband + relativer Lichtkontrast
