@@ -318,76 +318,89 @@ def _find_can_candidates(
     """Liefert ALLE gueltigen Dosen-Kandidaten (absteigend nach Score) einer Farbmaske.
 
     Physische 75-mm-Dose (Hoehe 110 mm) in der Draufsicht (Deckel + sichtbare Seitenwand):
-    - Freier Tisch: ~4400..8500 mm^2 (`solidity >= 0.75`, `area >= 3000 mm^2`), weist kleine Werkzeuge/Kabel ab.
-    - Im Schieber-Trichter (`pusher_pose` bekannt, `0.045 <= x_rel <= 0.22 m`, `|y_rel| <= 0.085 m`):
-      der ueberhaengende Kamerakopf kann 35..55 % des Deckels verdecken/abschatten -> dort sind auch
-      Halbmond-Segmente ab `1100 mm^2` (`r >= 18 mm`, `solidity >= 0.58`) gueltig.
+    - Freier Tisch: ~4400..8500 mm^2 (`5x5` Opening, `solidity >= 0.75`, `area >= 3000 mm^2`), weist Werkzeuge/Kabel ab.
+    - Im Schieber-Trichter (`pusher_pose` bekannt, `0.04 <= x_rel <= 0.22 m`, `|y_rel| <= 0.085 m`):
+      nahe dem Kameranadir entfällt die Seitenwand-Parallaxe und der ueberhaengende Kamerakopf (inkl. 70x70-mm-ArUco)
+      verdeckt 45..70 % des Deckels -> dort werden mit feinerem `3x3`-Opening auch Halbmond-Segmente ab `550 mm^2`
+      (`r >= 13 mm`, `solidity >= 0.50`) erkannt.
     """
-    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    clean = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
-    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
-    cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    k_open5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    clean_open = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open5)
+    clean_open = cv2.morphologyEx(clean_open, cv2.MORPH_CLOSE, k_close3)
+    cnts_open, _ = cv2.findContours(clean_open, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    floor_area_mm2 = min(min_area_mm2, 1100.0) if pusher_pose is not None else min_area_mm2
-    cands: list[dict[str, Any]] = []
-    for c in cnts:
-        area_s = float(cv2.contourArea(c))
-        if area_s < 120.0:
-            continue
-        area_mm2 = area_s * (scale * scale)
-        if not (floor_area_mm2 <= area_mm2 <= max_area_mm2):
-            continue
-        (cx_s, cy_s), rad_s = cv2.minEnclosingCircle(c)
-        m = cv2.moments(c)
-        u_mm = (m["m10"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cx_s) * scale
-        v_mm = (m["m01"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cy_s) * scale
-        wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=CAN_H_M)
-        if geom.is_ignored(wx, wy):
-            continue
+    def _collect(cnts: Any, pocket_only: bool) -> list[dict[str, Any]]:
+        floor_area = min(min_area_mm2, 550.0) if (pusher_pose is not None) else min_area_mm2
+        out: list[dict[str, Any]] = []
+        for c in cnts:
+            area_s = float(cv2.contourArea(c))
+            if area_s < 70.0:
+                continue
+            area_mm2 = area_s * (scale * scale)
+            if not (floor_area <= area_mm2 <= max_area_mm2):
+                continue
+            (cx_s, cy_s), rad_s = cv2.minEnclosingCircle(c)
+            m = cv2.moments(c)
+            u_mm = (m["m10"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cx_s) * scale
+            v_mm = (m["m01"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cy_s) * scale
+            wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=CAN_H_M)
+            if geom.is_ignored(wx, wy):
+                continue
 
-        in_pusher_pocket = False
-        if pusher_pose is not None:
-            rx_p, ry_p = to_robot_frame((wx, wy), pusher_pose[0], pusher_pose[1])
-            in_pusher_pocket = (0.045 <= rx_p <= 0.22) and (abs(ry_p) <= 0.085)
+            in_pusher_pocket = False
+            if pusher_pose is not None:
+                rx_p, ry_p = to_robot_frame((wx, wy), pusher_pose[0], pusher_pose[1])
+                in_pusher_pocket = (0.04 <= rx_p <= 0.22) and (abs(ry_p) <= 0.085)
+            if pocket_only and not in_pusher_pocket:
+                continue
 
-        eff_min_area = min(min_area_mm2, 1100.0) if in_pusher_pocket else min_area_mm2
-        eff_min_r = min(min_r_mm, 18.0) if in_pusher_pocket else min_r_mm
-        eff_min_circ = min(min_circ, 0.22) if in_pusher_pocket else min_circ
-        eff_min_fill = min(min_fill, 0.24) if in_pusher_pocket else min_fill
-        eff_min_solidity = min(min_solidity, 0.58) if in_pusher_pocket else min_solidity
+            eff_min_area = min(min_area_mm2, 550.0) if in_pusher_pocket else min_area_mm2
+            eff_min_r = min(min_r_mm, 13.0) if in_pusher_pocket else min_r_mm
+            eff_min_circ = min(min_circ, 0.18) if in_pusher_pocket else min_circ
+            eff_min_fill = min(min_fill, 0.20) if in_pusher_pocket else min_fill
+            eff_min_solidity = min(min_solidity, 0.50) if in_pusher_pocket else min_solidity
 
-        if area_mm2 < eff_min_area:
-            continue
-        rad_mm = float(rad_s) * scale
-        if not (eff_min_r <= rad_mm <= max_r_mm):
-            continue
-        perim = float(cv2.arcLength(c, True))
-        circ = (4.0 * math.pi * area_s / (perim * perim)) if perim > 1e-3 else 0.0
-        fill = area_s / max(math.pi * rad_s * rad_s, 1.0)
-        hull_a = float(cv2.contourArea(cv2.convexHull(c)))
-        solidity = area_s / max(1.0, hull_a)
-        if circ < eff_min_circ or fill < eff_min_fill or solidity < eff_min_solidity:
-            continue
+            if area_mm2 < eff_min_area:
+                continue
+            rad_mm = float(rad_s) * scale
+            if not (eff_min_r <= rad_mm <= max_r_mm):
+                continue
+            perim = float(cv2.arcLength(c, True))
+            circ = (4.0 * math.pi * area_s / (perim * perim)) if perim > 1e-3 else 0.0
+            fill = area_s / max(math.pi * rad_s * rad_s, 1.0)
+            hull_a = float(cv2.contourArea(cv2.convexHull(c)))
+            solidity = area_s / max(1.0, hull_a)
+            if circ < eff_min_circ or fill < eff_min_fill or solidity < eff_min_solidity:
+                continue
 
-        # Ziel-Flaeche echte 75-mm-Dose ~ 6200 mm^2 (im Schieber bei Teilverdeckung durch Kopf ~ 3600 mm^2)
-        ref_area = 3600.0 if (in_pusher_pocket and area_mm2 < 3600.0) else 6200.0
-        area_err = abs(area_mm2 - ref_area) / ref_area
-        score = solidity * 0.45 + circ * 0.30 + fill * 0.25 - 0.25 * min(1.0, area_err)
-        cands.append(
-            {
-                "u_mm": float(u_mm),
-                "v_mm": float(v_mm),
-                "r_mm": float(rad_mm),
-                "x_m": float(wx),
-                "y_m": float(wy),
-                "conf": float(max(0.0, min(1.0, score))),
-                "area_mm2": float(area_mm2),
-                "circ": float(circ),
-                "solidity": float(solidity),
-                "in_pusher_pocket": bool(in_pusher_pocket),
-            }
-        )
+            ref_area = 2600.0 if (in_pusher_pocket and area_mm2 < 3600.0) else 6200.0
+            area_err = abs(area_mm2 - ref_area) / ref_area
+            score = solidity * 0.45 + circ * 0.30 + fill * 0.25 - 0.25 * min(1.0, area_err)
+            out.append(
+                {
+                    "u_mm": float(u_mm),
+                    "v_mm": float(v_mm),
+                    "r_mm": float(rad_mm),
+                    "x_m": float(wx),
+                    "y_m": float(wy),
+                    "conf": float(max(0.0, min(1.0, score))),
+                    "area_mm2": float(area_mm2),
+                    "circ": float(circ),
+                    "solidity": float(solidity),
+                    "in_pusher_pocket": bool(in_pusher_pocket),
+                }
+            )
+        return out
+
+    cands = _collect(cnts_open, pocket_only=False)
+    if pusher_pose is not None and not any(d.get("in_pusher_pocket") for d in cands):
+        # Schonendes 3x3-Opening exklusiv fuer schmale Halbmonde im Schieber-Trichter nahe Kameranadir
+        clean_pocket = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_close3)
+        clean_pocket = cv2.morphologyEx(clean_pocket, cv2.MORPH_CLOSE, k_close3)
+        cnts_pocket, _ = cv2.findContours(clean_pocket, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cands.extend(_collect(cnts_pocket, pocket_only=True))
+
     cands.sort(key=lambda d: d["conf"], reverse=True)
     return cands
 
@@ -438,23 +451,30 @@ def detect_can_candidates_bev(
         & ((b_minus_r >= 42) | ((V < 55) & (S >= 110) & (b_minus_r >= 16)))
     ).astype(np.uint8) * 255
 
-    # 3) GELB (Ocker/Gelbgruen-Deckel): gemessen LAB=[97, 111, 159], HSV=[39, 159, 96] vs. Holz H~29, S~69!
+    # 3) GELB (Ocker/Gelbgruen-Deckel): G > R (a <= 120) trennt scharf vom warmen Holztisch (R > G, a >= 121);
+    #    im hellen Lampenkegel clippen G und R beide bei 255 -> H faellt exakt auf 30 und S auf ~42..80 bei b* >= 152!
     mask_yellow = (
-        (b >= 138)
-        & (a <= 125)
-        & (H >= 31)
-        & (H <= 44)
-        & (S >= 65)
-        & (V >= 24)
+        (a >= 100)
+        & (a <= 120)
+        & (V >= 22)
+        & (
+            ((b >= 134) & (H >= 29) & ((H <= 48) | ((V < 95) & (H <= 58))) & (S >= 50) & (g_minus_r >= 3))
+            | ((L >= 175) & (a <= 118) & (b >= 140) & (H >= 28) & (H <= 48) & (S >= 36) & (g_minus_r >= 4))
+            | ((L >= 210) & (a <= 120) & (b >= 152) & (H >= 27) & (H <= 48) & (S >= 42) & (g_minus_r >= -3))
+        )
     ).astype(np.uint8) * 255
 
-    # 4) GRUEN (Mintgruen-Deckel, auch im hellen Lampen-Glanz, Kopfschatten & bei Gamma 140):
+    # 4) GRUEN (Mintgruen-Deckel, ueber H >= 52 bzw. a <= 102 sauber von Gelb getrennt; inkl. Lampenkegel & Kopfschatten,
+    #    OHNE den alten L>=210-Kasten-Fallback, der die Loetspule mit der weissen Kastenwand bei (-0.21,+0.25) verschmolz!):
     green_core = (
-        (a <= 118)
-        & (H >= 42)
-        & (H <= 85)
-        & (S >= 36)
-        & (((V >= 35) & (g_minus_r >= 10)) | ((V >= 24) & (S >= 65) & (g_minus_r >= 7)))
+        (a <= 116)
+        & ((H >= 52) | ((H >= 45) & (a <= 102)))
+        & (H <= 90)
+        & (
+            ((V >= 35) & (S >= 36) & (g_minus_r >= 10))
+            | ((V >= 22) & (S >= 65) & (g_minus_r >= 7))
+            | ((V >= 200) & (a <= 112) & (S >= 24) & (g_minus_r >= 14))
+        )
     ).astype(np.uint8) * 255
 
     # Erkannte ArUco-Marker (inkl. 5-mm-Weissrand -> Faktor 1.12, schneidet nicht in den Schieber-Trichter!) ausstanzen
@@ -470,64 +490,30 @@ def detect_can_candidates_bev(
     res["red"] = _find_can_candidates(mask_red, scale, geom, pusher_pose=pusher_pose)
     res["blue"] = _find_can_candidates(mask_blue, scale, geom, pusher_pose=pusher_pose)
     res["yellow"] = _find_can_candidates(mask_yellow, scale, geom, pusher_pose=pusher_pose)
-
-    # Top-Kandidaten der anderen Farben aus Gruen ausstanzen (verhindert Doppel-Erkennung gelb/gruen)
-    for other_name in ("yellow", "blue", "red"):
-        if res[other_name]:
-            oc = res[other_name][0]
-            cv2.circle(green_core, (int(oc["u_mm"] / scale), int(oc["v_mm"] / scale)), 38, 0, -1)
-
     res["green"] = _find_can_candidates(green_core, scale, geom, pusher_pose=pusher_pose)
-    if not res["green"]:
-        # Fallback nur fuer den Fall, dass die gruene Dose mitten im weissen Lampen-Glanz ausgebrannt ist:
-        # suche gruenen Kragen + direkt angrenzende helle Kappe (L >= 210)
-        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        g_clean = cv2.morphologyEx(green_core, cv2.MORPH_OPEN, k5)
-        g_clean = cv2.morphologyEx(g_clean, cv2.MORPH_CLOSE, k5)
-        cnts, _ = cv2.findContours(g_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        glare_cands: list[dict[str, Any]] = []
-        for c in cnts:
-            area_mm2 = float(cv2.contourArea(c)) * (scale * scale)
-            if not (650.0 <= area_mm2 <= 4500.0):
-                continue
-            x, y, bw, bh = cv2.boundingRect(c)
-            if max(bw, bh) * scale > 105.0 or min(bw, bh) * scale < 16.0:
-                continue
-            m = cv2.moments(c)
-            if m["m00"] <= 1e-3:
-                continue
-            cu = (m["m10"] / m["m00"]) * scale
-            cv_ = (m["m01"] / m["m00"]) * scale
-            rx0 = max(0, int((cu - 65) / scale))
-            ry0 = max(0, int((cv_ - 65) / scale))
-            rx1 = min(small.shape[1], int((cu + 65) / scale))
-            ry1 = min(small.shape[0], int((cv_ + 65) / scale))
-            roi_L = L[ry0:ry1, rx0:rx1]
-            lid_mask = (roi_L >= 210).astype(np.uint8)
-            lid_area_mm2 = float(lid_mask.sum()) * (scale * scale)
-            if lid_area_mm2 >= 1200.0:
-                ys, xs = np.where(lid_mask > 0)
-                u_mm = 0.35 * cu + 0.65 * ((rx0 + float(xs.mean())) * scale)
-                v_mm = 0.35 * cv_ + 0.65 * ((ry0 + float(ys.mean())) * scale)
-                wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=CAN_H_M)
-                if geom.is_ignored(wx, wy):
-                    continue
-                score = min(1.0, area_mm2 / 2200.0) + min(1.0, lid_area_mm2 / 3500.0)
-                glare_cands.append(
-                    {
-                        "u_mm": float(u_mm),
-                        "v_mm": float(v_mm),
-                        "r_mm": 37.5,
-                        "x_m": float(wx),
-                        "y_m": float(wy),
-                        "conf": float(min(0.9, 0.5 + 0.2 * score)),
-                        "area_mm2": float(area_mm2 + lid_area_mm2),
-                        "circ": 0.75,
-                        "solidity": 0.85,
-                    }
-                )
-        glare_cands.sort(key=lambda d: d["conf"], reverse=True)
-        res["green"] = glare_cands
+
+    # Symmetrische Gelb/Gruen-Entflechtung nach Flaeche (verhindert, dass ein kleiner Rand-Saum die echte Dose ausstanzt)
+    if res["yellow"] and res["green"]:
+        keep_y: list[dict[str, Any]] = []
+        for cy in res["yellow"]:
+            dominated_by_green = any(
+                math.hypot(cy["u_mm"] - cg["u_mm"], cy["v_mm"] - cg["v_mm"]) < 45.0
+                and cg["area_mm2"] > cy["area_mm2"]
+                for cg in res["green"]
+            )
+            if not dominated_by_green:
+                keep_y.append(cy)
+        keep_g: list[dict[str, Any]] = []
+        for cg in res["green"]:
+            dominated_by_yellow = any(
+                math.hypot(cg["u_mm"] - cy["u_mm"], cg["v_mm"] - cy["v_mm"]) < 45.0
+                and cy["area_mm2"] >= cg["area_mm2"]
+                for cy in keep_y
+            )
+            if not dominated_by_yellow:
+                keep_g.append(cg)
+        res["yellow"] = keep_y
+        res["green"] = keep_g
     return res
 
 
@@ -1124,11 +1110,12 @@ class OracleTracker:
                 selected[name] = None
                 continue
             track = self.can_tracks.get(name)
-            if track is not None and (ts - track[2]) <= self.can_track_timeout_s:
+            rel_prev = self.can_rel_tracks.get(name)
+            eff_timeout_s = max(self.can_track_timeout_s, 15.0) if rel_prev is not None else self.can_track_timeout_s
+            if track is not None and (ts - track[2]) <= eff_timeout_s:
                 dt = max(0.0, ts - track[2])
                 gate_m = min(0.18, self.can_gate_m + 0.15 * dt)
                 corot_xy: tuple[float, float] | None = None
-                rel_prev = self.can_rel_tracks.get(name)
                 if rel_prev is not None and body_pose is not None:
                     corot_xy = from_robot_frame(rel_prev, body_pose[0], body_pose[1])
 
@@ -1143,22 +1130,29 @@ class OracleTracker:
 
                 if not in_gate:
                     reacquire_cand: dict[str, Any] | None = None
-                    if len(cands) == 1:
-                        only_c = cands[0]
-                        in_pocket = False
-                        if body_pose is not None:
+                    pocket_cands: list[dict[str, Any]] = []
+                    if body_pose is not None:
+                        for c in cands:
                             rx_c, ry_c = to_robot_frame(
-                                (float(only_c["x_m"]), float(only_c["y_m"])),
+                                (float(c["x_m"]), float(c["y_m"])),
                                 body_pose[0],
                                 body_pose[1],
                             )
-                            in_pocket = (0.045 <= rx_c <= 0.22) and (abs(ry_c) <= 0.085)
-                        full_cyl = (
+                            if (0.04 <= rx_c <= 0.22) and (abs(ry_c) <= 0.085):
+                                pocket_cands.append(c)
+                    # (a) Einziger Kandidat im Schieber-Trichter (auch wenn am Tischrand ein Stoerobjekt liegt,
+                    #     oder wenn zuvor keine Dose im Schieber war und nur 1 Gesamtkandidat existiert)
+                    if len(pocket_cands) == 1 and (rel_prev is not None or len(cands) == 1):
+                        reacquire_cand = pocket_cands[0]
+                    # (b) Freier Tisch (NUR wenn Dose zuletzt NICHT im Schieber gehalten wurde!):
+                    #     verhindert Teleport aus dem Schieber auf entfernte Tischobjekte wie (-0.21, +0.25)
+                    elif rel_prev is None and len(cands) == 1:
+                        only_c = cands[0]
+                        if (
                             dt >= 1.2
                             and float(only_c.get("area_mm2", 0.0)) >= 3500.0
                             and float(only_c.get("solidity", 0.0)) >= 0.80
-                        )
-                        if in_pocket or full_cyl:
+                        ):
                             reacquire_cand = only_c
                     if reacquire_cand is None:
                         selected[name] = None

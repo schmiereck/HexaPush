@@ -352,26 +352,43 @@ def test_pusher_can_corotation_and_fast_reacquire() -> None:
     px, py = from_robot_frame((0.12, 0.0), (0.0, 0.0), -40.0)
     s_reacq = tracker.select_gated_cans({"blue": [{"x_m": px, "y_m": py, "conf": 0.55}]}, timestamp=21.0, robot=r_away)
     assert s_reacq["blue"] is not None and abs(s_reacq["blue"]["x_m"] - px) < 1e-6
+    assert "blue" in tracker.can_rel_tracks
 
-    # 5) Freier Tisch: nach >= 1.2 s rastet 1 eindeutiger Vollzylinder (>= 3500 mm^2, solidity >= 0.80) wieder ein,
-    #    2 mehrdeutige Vollzylinder werden weiterhin abgewiesen.
+    # 5) Anti-Teleport-Sperre fuer gehaltene Schieber-Dose (Live-Gruen-Bug bei (-0.21, +0.25)):
+    #    Solange die Dose zuletzt im Schieber war, darf sie weder nach 2 s noch nach 8 s auf ein fernes Objekt springen!
+    for t_occ in (23.0, 29.0):
+        s_hold = tracker.select_gated_cans(
+            {"blue": [{"x_m": -0.21, "y_m": 0.25, "conf": 0.88, "area_mm2": 5800.0, "solidity": 0.90}]},
+            timestamp=t_occ,
+            robot=r_away,
+        )
+        assert s_hold["blue"] is None
+
+    # 6) Freier Tisch (Dose NICHT im Schieber, z. B. "red" bei (-0.35, -0.25)): nach >= 1.2 s rastet 1 eindeutiger
+    #    Vollzylinder (>= 3500 mm^2, solidity >= 0.80) wieder ein; 2 mehrdeutige Vollzylinder werden abgewiesen.
+    s_red0 = tracker.select_gated_cans(
+        {"red": [{"x_m": -0.35, "y_m": -0.25, "conf": 0.85, "area_mm2": 6000.0, "solidity": 0.90}]},
+        timestamp=30.0,
+        robot=r_away,
+    )
+    assert s_red0["red"] is not None and "red" not in tracker.can_rel_tracks
     amb_reacq = tracker.select_gated_cans(
         {
-            "blue": [
+            "red": [
                 {"x_m": 0.40, "y_m": 0.20, "conf": 0.85, "area_mm2": 5800.0, "solidity": 0.90},
-                {"x_m": -0.35, "y_m": -0.20, "conf": 0.83, "area_mm2": 5600.0, "solidity": 0.89},
+                {"x_m": -0.35, "y_m": 0.20, "conf": 0.83, "area_mm2": 5600.0, "solidity": 0.89},
             ]
         },
-        timestamp=22.5,
+        timestamp=31.5,
         robot=r_away,
     )
-    assert amb_reacq["blue"] is None
+    assert amb_reacq["red"] is None
     ok_reacq = tracker.select_gated_cans(
-        {"blue": [{"x_m": 0.40, "y_m": 0.20, "conf": 0.85, "area_mm2": 5800.0, "solidity": 0.90}]},
-        timestamp=22.6,
+        {"red": [{"x_m": 0.40, "y_m": 0.20, "conf": 0.85, "area_mm2": 5800.0, "solidity": 0.90}]},
+        timestamp=31.6,
         robot=r_away,
     )
-    assert ok_reacq["blue"] is not None and abs(ok_reacq["blue"]["x_m"] - 0.40) < 1e-6
+    assert ok_reacq["red"] is not None and abs(ok_reacq["red"]["x_m"] - 0.40) < 1e-6
 
 
 def test_shadowed_half_occluded_blue_can_in_pusher_bev() -> None:
@@ -401,3 +418,42 @@ def test_shadowed_half_occluded_blue_can_in_pusher_bev() -> None:
     bc = cands_pusher["blue"][0]
     assert bc["in_pusher_pocket"] is True
     assert 0.11 <= bc["x_m"] <= 0.16 and abs(bc["y_m"]) <= 0.02
+
+
+def test_yellow_lamp_clipped_and_green_no_box_glare_jump() -> None:
+    """Live-360-Grad-Regression fuer Gelb & Gruen:
+    - Gelb im hellen Lampenkegel (G=R=255 -> H=30) + ~65 % Kopfverdeckung (~800 mm^2 Halbmond) wird im Schieber erkannt,
+      waehrend heller Lampenglanz auf dem Holztisch ignoriert wird.
+    - Kleine gruene Loetspule (~2100 mm^2) neben weisser Kastenwand (L >= 210) bei (-0.21, +0.25) erzeugt KEINEN
+      falschen Gruen-Kandidaten."""
+    calib = OverheadCalib(camera_height_m=100.0)
+    geom = TableGeometry(calib)
+    bev = np.full((BEV_H, BEV_W, 3), (110, 145, 175), dtype=np.uint8)
+
+    # Heller weisser Lampen-Reflex auf dem Holztisch nahe der Mitte
+    cv2.circle(bev, (730, 560), 90, (242, 246, 250), -1)
+
+    # 1) Lampen-geclippte gelbe Dose (BGR=(174, 255, 255) -> H=30, S=81) im Schieber bei (0.13, 0.0),
+    #    zu ~65 % vom schwarzen Kamerakopf verdeckt (~750..950 mm^2 Rest-Halbmond)
+    u_y, v_y = geom.world_to_bev_px(0.13, 0.0, height_m=CAN_H_M)
+    cv2.circle(bev, (int(round(u_y)), int(round(v_y))), 32, (174, 255, 255), -1)
+    u_head, _ = geom.world_to_bev_px(0.138, 0.0, height_m=CAN_H_M)
+    cv2.rectangle(
+        bev,
+        (int(round(u_head)), int(round(v_y - 45))),
+        (int(round(u_head + 90)), int(round(v_y + 45))),
+        (20, 20, 20),
+        -1,
+    )
+
+    # 2) Gruene Loetspule (r=25 mm -> ~1960 mm^2 < 3000 mm^2) direkt neben weisser Kastenwand bei (-0.21, +0.25)
+    u_g, v_g = geom.world_to_bev_px(-0.21, 0.25, height_m=CAN_H_M)
+    cv2.rectangle(bev, (int(round(u_g - 55)), int(round(v_g - 40))), (int(round(u_g + 55)), int(round(v_g + 40))), (240, 240, 240), -1)
+    cv2.circle(bev, (int(round(u_g)), int(round(v_g))), 25, (110, 195, 95), -1)
+
+    cands = detect_can_candidates_bev(bev, geom, pusher_pose=((0.0, 0.0), 0.0))
+    assert cands["green"] == []
+    assert len(cands["yellow"]) == 1
+    yc = cands["yellow"][0]
+    assert yc["in_pusher_pocket"] is True
+    assert 0.13 <= yc["x_m"] <= 0.18 and abs(yc["y_m"]) <= 0.02

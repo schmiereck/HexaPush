@@ -158,3 +158,15 @@ Zusätzlich schreibt `live_fsm.py --overhead` die Orakel-Ereignisse (`foreign_ca
 - **64-Zustands-Automat als reine Daten (`FSM-as-DATA`, primäres Austauschformat):** `exports/<name>.npz` mit Arrays `next_state[n_states, 65536]` und `action[n_states, 65536]` (optional `amount[n_states, 65536]`), Startzustand `0` — keine Code-Ausführung über Projektgrenzen.
 - **Zustandslose Wahrheitstabelle:** `exports/<name>.csv` (`65.536` Zeilen `code,action`).
 - **Zertifiziertes Bare-Metal-C99 & Zertifikat:** `exports/<name>.c` (`0` Bit-Abweichungen) und `exports/<name>_cert.json` (Ticks, ROM-Bytes, `PROVED`-Verdict aller Theoreme).
+
+---
+
+## 6. Architektonischer Fahrplan (`Kompass-minus-Veto`: Übergang `code_v0`/`h0` → `code_v1`/`h1`)
+
+Für den Ausbau der Hindernis- und Knöchelvermeidung gilt über `HexaPush`, `ProveNet` und `NetResearch` hinweg die verbindliche Reihenfolge aus der Architekturnotiz [ProveNet/wiki/18_Kompass_und_Veto_Architektur.md](file:///C:/Users/thomas/Projekte/ProveNet/wiki/18_Kompass_und_Veto_Architektur.md):
+
+1. **Stufe 0 — Bit-Freeze laufender Baselines:** `code_v0` und `h0` bleiben bitgenau eingefroren; bestehende Encoder, 64-Zustands-Automaten und Live-/Sim-Auswertungen bleiben auf unverändertem Port jederzeit reproduzierbar.
+2. **Stufe A — Reproduzierbarer Hindernis-Benchmark:** Fortschritt bei Ausweich- und Nahfeldverhalten wird auf [bench/sim_obstacle.py](file:///C:/Users/thomas/Projekte/HexaPush/bench/sim_obstacle.py) (Fremddosen im Laufkorridor, Vor-Kontakt-Knöchellagen `15–30 cm`, Banden-Randlagen sowie Heimkehr an abgelegter Zieldose vorbei) mit strikt getrennten Test-Seeds gegen die eingefrorenen `code_v0`/`h0`-Baselines gemessen.
+3. **Stufe B — Latent-Validierung vor Port-Umbau:** Mit Vorab-Forecast im `LOGBUCH.md` wird zuerst der klassen- und aufgabenunabhängige Aktions-Veto-Kopf `V_Nicht[13]` (trainiert per kontrafaktischem `mj_copyData`-Rollout) zusammen mit einem weichen Fern-Kompass direkt auf dem kontinuierlichen Encoder-Latent validiert — noch **ohne** Port-Umbau — und die Rand-Trennschärfe vor dem Bein-Totwinkel (`15–30 cm`) mitgemessen.
+4. **Stufe C — Evidenzbasierter Port-Schnitt & Beweis:** Erst nach gemeinsamem Review der Ergebnisse aus Stufe B werden auf Basis der nachweislich wirksamen Signale `code_v1` / `h1` geschnitten, als kompakte `Ring1D(4)`-Verbotsmaske mit formalen Clearance-Beweisen kompiliert und mit Versionssprung in dieser `SPEC.md` festgeschrieben.
+
