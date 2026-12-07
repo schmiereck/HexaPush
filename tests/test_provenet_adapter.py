@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pytest
 
 HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
 if str(HEXAPUSH_ROOT) not in sys.path:
@@ -524,5 +525,29 @@ def test_hexapush_home_h4_step_amounts_search_turns_two_cycles_15_of_15() -> Non
         assert a_comp["sample_mismatches"] == 0
         formal = h.verify_home_formal(genome, ticks, None, a_genome, a_ticks)
         assert formal["all_proved"] is True and len(formal["theorems"]) == 15
+    finally:
+        h.configure(5)
+
+
+def test_hexapush_home_n_back_decouples_backup_count_from_n_mid() -> None:
+    """n_back (Live 51-53): weniger Zaehlschritte nach B-Bin 2 (n_mid 1), Zurueckzaehlen bleibt bei 6 Schritten.
+    Gegen h3bc3 (n_mid 6) aendern sich nur die Zaehlzustaende; alle anderen Zeilen der Tabellen sind gleich."""
+    import provenet.hexapush_home_fsm as h
+
+    kw = dict(b_confirm=3, fast=True, back_max=4, close_confirm=True, ignore_close_search=True)
+    try:
+        h.configure(6, **kw)
+        n6, a6 = h.build_home_tables()
+        count6 = set(h.COUNT)
+        h.configure(1, n_back=6, **kw)
+        n1, a1 = h.build_home_tables()
+        assert len(h.COUNT) == 1 and len(h.BCOUNT) == 6 and h.N_BACK == 6
+        changed = {s for s in range(n1.shape[0]) if not (np.array_equal(n6[s], n1[s]) and np.array_equal(a6[s], a1[s]))}
+        assert changed and changed <= count6
+        assert set(np.unique(n1[h.COUNT[0]]).tolist()) <= {h.COUNT[0], h.DONE}  # nach dem einen Schritt: STOP
+        with pytest.raises(ValueError):
+            h.configure(1, n_back=0, **kw)
+        h.configure(6, **kw)
+        assert h.N_BACK == 6  # Standard: n_back = n_mid wie bisher
     finally:
         h.configure(5)

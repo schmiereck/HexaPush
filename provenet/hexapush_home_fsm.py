@@ -79,6 +79,7 @@ APP_AL_FAST = (60, 61, 62)   # h3: Annaeherung A, Tor zuletzt links gesehen (APP
 APP_BL_FAST = (45, 46, 47)
 
 N_MID = 5
+N_BACK = 5
 A_EXTRA = 0
 B_CONFIRM = 1
 B_PEND: tuple[int, ...] = ()
@@ -105,13 +106,16 @@ UNUSED: tuple[int, ...] = ()
 
 def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool = False, back_max: int = 0,
               amounts: bool = False, close_confirm: bool = False, ignore_close_search: bool = False,
-              blocked_backup: bool = False) -> None:
+              blocked_backup: bool = False, n_back: int | None = None) -> None:
     """n_mid: Schritte nach B-Distanz 0.90 m; a_extra (h2): Schritte weiter auf A zu nach A < 0.40 m (Querversatz);
     b_confirm (h2): so viele B-Bilder in Folge mit Distanz-Bin 2, bevor gezaehlt wird (Encoder liest 3->2 zu frueh);
     fast (h3): auf langen Strecken geradeaus, sobald das Tor die Mitte kreuzt (Seitenwechsel), sonst Bogen;
     back_max (h2b, Nutzer 2026-12-05): hoechstens so viele Schritte zurueck, wenn B zu nah scheint (0 = unbegrenzt wie
-    h1/h2); danach umdrehen und neu orientieren (Tor A suchen), statt sich rueckwaerts an der Bande festzulaufen."""
+    h1/h2); danach umdrehen und neu orientieren (Tor A suchen), statt sich rueckwaerts an der Bande festzulaufen.
+    n_back (Live 51-53): Schritte zurueck nach 'B wieder 0.60..0.90 m' beim Zuruecksetzen (None = n_mid wie bisher);
+    getrennt von n_mid, weil der Encoder die 0.90-Grenze beim Anfahren zu spaet, die 0.60-Grenze aber zu frueh liest."""
     global N_MID, A_EXTRA, B_CONFIRM, B_PEND, ACLOSE, COUNT, BCOUNT, USED, UNUSED, FSM_NAME, B_SEEKERS, A_SEEKERS
+    global N_BACK
     global FAST, APP_AL, APP_BL, APP_AX, APP_BX, BACK_MAX, BACKUP_CH, AMOUNTS, CLOSE_CONFIRM
     AMOUNTS = bool(amounts)
     if close_confirm and b_confirm < 2:
@@ -131,7 +135,10 @@ def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool =
         raise ValueError("a_extra in 0..8")
     if not 1 <= b_confirm <= 3:
         raise ValueError("b_confirm in 1..3")
-    N_MID, A_EXTRA, B_CONFIRM = n_mid, a_extra, b_confirm
+    n_back = n_mid if n_back is None else n_back
+    if not 1 <= n_back <= 10:
+        raise ValueError("n_back in 1..10")
+    N_MID, N_BACK, A_EXTRA, B_CONFIRM = n_mid, n_back, a_extra, b_confirm
     FSM_NAME = ("home_h3" if fast else "home_h1" if (a_extra, b_confirm) == (0, 1) else "home_h2") + (
         "b" if back_max else "") + ("c" if close_confirm else "") + ("i" if ignore_close_search else "") + ("k" if blocked_backup else "")
     if amounts:
@@ -144,7 +151,7 @@ def configure(n_mid: int = 5, a_extra: int = 0, b_confirm: int = 1, fast: bool =
     B_SEEKERS = (TURN_B, FIND_B_R, *APP_BX, *B_PEND)
     ACLOSE = tuple(range(ACLOSE_BASE, ACLOSE_BASE + a_extra))
     COUNT = tuple(range(COUNT_BASE, COUNT_BASE + n_mid))
-    BCOUNT = tuple(range(BCOUNT_BASE, BCOUNT_BASE + n_mid))
+    BCOUNT = tuple(range(BCOUNT_BASE, BCOUNT_BASE + n_back))
     USED = tuple(sorted({INIT, FIND_A, FIND_A_R, *APP_A, *ESC_A, TURN_B, FIND_B_R, *APP_B, *ESC_B,
                          *COUNT, *BACKUP_CH, *BCOUNT, *DONE_ST, DONE_SEARCH, *ACLOSE, *B_PEND, *APP_AL, *APP_BL}))
     UNUSED = tuple(s for s in range(64) if s not in USED)
@@ -646,7 +653,7 @@ def build_and_export_home(out_dir: Path, name: str, export_c99: bool = True, che
                 genome=a_genome, ticks=a_ticks, nxt_table=hold_nxt, act_table=amt, out_c_path=out / f"{name}_amount.c",
                 func_name=f"hexapush_provenet_{FSM_NAME}_amount", provenet_root=provenet_root,
             )
-    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "fast": FAST, "back_max": BACK_MAX, "amounts": AMOUNTS, "close_confirm": CLOSE_CONFIRM, "ignore_close_search": IGNORE_CLOSE_SEARCH, "blocked_backup": BLOCKED_BACKUP,
+    cert = {"name": name, "fsm": FSM_NAME, "code_version": "h0", "n_mid": N_MID, "n_back": N_BACK, "a_extra": A_EXTRA, "b_confirm": B_CONFIRM, "fast": FAST, "back_max": BACK_MAX, "amounts": AMOUNTS, "close_confirm": CLOSE_CONFIRM, "ignore_close_search": IGNORE_CLOSE_SEARCH, "blocked_backup": BLOCKED_BACKUP,
             "amount_unit_cycles": AMT_UNIT if AMOUNTS else None, "amount_vs_scalar_mismatches_4194304": a_mism,
             "amount_compile": a_comp, "states_used": list(USED),
             "rules_vs_scalar_mismatches_4194304": mism, "compile": comp, "formal_verification": formal, "c99": c99,
@@ -660,6 +667,7 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "exports")
     ap.add_argument("--name", default="hexapush_home_h1")
     ap.add_argument("--n-mid", type=int, default=5)
+    ap.add_argument("--n-back", type=int, default=None, help="Schritte zurueck nach B 0.60..0.90 (Standard = n_mid)")
     ap.add_argument("--b-confirm", type=int, default=1, help="h2: B-Bin-2-Bilder in Folge vor dem Zaehlen")
     ap.add_argument("--back-max", type=int, default=0, help="h2b: hoechstens so viele Schritte zurueck (0 = unbegrenzt)")
     ap.add_argument("--amounts", action="store_true", help="h4: Schrittmenge je Entscheidung (Suchdrehung 2 Zyklen)")
@@ -673,12 +681,12 @@ def main() -> None:
     ap.add_argument("--no-scalar-check", action="store_true")
     args = ap.parse_args()
     configure(args.n_mid, args.a_extra, args.b_confirm, args.fast, args.back_max, args.amounts, args.close_confirm, args.ignore_close_search,
-              args.blocked_backup)
+              args.blocked_backup, args.n_back)
     has_gcc = shutil.which("gcc") is not None and shutil.which("size") is not None
     res = build_and_export_home(args.out_dir, args.name, export_c99=(not args.no_c99) and has_gcc,
                                 check_scalar=not args.no_scalar_check)
     comp, formal = res["compile"], res["formal_verification"]
-    print(f"[home {FSM_NAME}] n_mid={N_MID} ticks={comp['ticks']} rules next/act={comp['next_state_rules_expanded']}/"
+    print(f"[home {FSM_NAME}] n_mid={N_MID} n_back={N_BACK} ticks={comp['ticks']} rules next/act={comp['next_state_rules_expanded']}/"
           f"{comp['action_rules_expanded']} scalar_mismatches={res['rules_vs_scalar_mismatches_4194304']} "
           f"proved={sum(t['status'] == 'PROVED' for t in formal['theorems'].values())}/{len(formal['theorems'])}")
     for k, t in formal["theorems"].items():
