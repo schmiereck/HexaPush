@@ -73,8 +73,9 @@ class SafetyDetectorConfig:
     can_hsv_sat_min: float = 0.50
     can_in_pusher_frac: float = 0.55
     # safety_v2.1 (live run 50, 2026-12-07): warm lamp light makes the beech table read hue 45-55 deg at HSV sat
-    # 0.49-0.51; in this hue band a can pixel needs more saturation (real yellow can ~0.79, table <= 0.53)
-    can_yellow_hue_deg: tuple[float, float] = (35.0, 70.0)
+    # 0.49-0.51; in this hue band a can pixel needs more saturation. The band ends at 57 deg: the real ochre yellow
+    # can reads hue 62-65 deg at sat ~0.54 in the pusher (live scan 1796553537), so it keeps the 0.50 threshold
+    can_yellow_hue_deg: tuple[float, float] = (35.0, 57.0)
     can_yellow_hsv_sat_min: float = 0.58
     # servo_or_tilt_limit: nahe mechanischem Kopf-Anschlag
     pan_limit_deg: float = 58.0

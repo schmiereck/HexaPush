@@ -51,6 +51,16 @@ def test_live_run50_false_alarm_gone():
     assert all(_live_bit(d, i) == 0 for i in range(27, 33))
 
 
+def test_live_yellow_scan_still_fires():
+    """Real ochre yellow can centred in the pusher (live scan, head straight): hue 62-65 deg, sat ~0.54."""
+    f = glob.glob("data/episodes/live_scan/*can_yellow_pusher_centre_1796553537.npz")
+    if not f:
+        pytest.skip("live scan not present locally")
+    d = np.load(f[0])
+    idx = [i for i in range(len(d["head_pan_deg"])) if abs(d["head_pan_deg"][i]) < 1 and d["head_tilt_deg"][i] > -1]
+    assert idx and any(_live_bit(d, i) for i in idx)
+
+
 def test_live_red_captures_unchanged():
     """Runs 43-47: every frame where safety_v2 saw the red can that the overhead camera put in the pusher still fires."""
     n = 0
