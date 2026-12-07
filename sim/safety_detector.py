@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 
-SAFETY_SPEC_VERSION = "safety_v2.1"   # v2.1: stricter saturation in the yellow/wood hue band (live run 50)
+SAFETY_SPEC_VERSION = "safety_v2.2"   # v2.1: yellow/wood band (live run 50); v2.2: mint-green and sky-blue cans
 
 # Aktions-IDs gemaess spec/SPEC.md Section 3 (actions_v1)
 ACTION_STOP = 0
@@ -77,6 +77,15 @@ class SafetyDetectorConfig:
     # can reads hue 62-65 deg at sat ~0.54 in the pusher (live scan 1796553537), so it keeps the 0.50 threshold
     can_yellow_hue_deg: tuple[float, float] = (35.0, 57.0)
     can_yellow_hsv_sat_min: float = 0.58
+    # safety_v2.2 (pusher scans 2026-12-07, 4 cans x 4 headings x lamp on/off): the real mint-green can reads hue
+    # 83-98 deg at sat 0.35-0.50 and the sky-blue can lies in the cyan band excluded above; extra pixel rules for both
+    can_green_hue_deg: tuple[float, float] = (75.0, 160.0)
+    can_green_hsv_sat_min: float = 0.30
+    can_green_sat_min: float = 25.0
+    can_green_value_min: float = 0.0
+    can_cyan_hue_deg: tuple[float, float] = (165.0, 215.0)
+    can_cyan_hsv_sat_min: float = 0.60
+    can_cyan_value_min: float = 150.0
     # servo_or_tilt_limit: nahe mechanischem Kopf-Anschlag
     pan_limit_deg: float = 58.0
     tilt_min_deg: float = -43.0
@@ -142,7 +151,13 @@ def compute_safety_bits_v1(
     p_hue = _hue_deg(pocket)
     y0, y1 = c.can_yellow_hue_deg
     sat_need = np.where((p_hue >= y0) & (p_hue <= y1), max(c.can_hsv_sat_min, c.can_yellow_hsv_sat_min), c.can_hsv_sat_min)
-    can_frac = float(np.mean((p_sat >= c.can_sat_min) & (p_hsv_s >= sat_need) & hue_ok))
+    can_px = (p_sat >= c.can_sat_min) & (p_hsv_s >= sat_need) & hue_ok
+    g0, g1 = c.can_green_hue_deg
+    can_px |= ((p_hue >= g0) & (p_hue <= g1) & (p_hsv_s >= c.can_green_hsv_sat_min) & (p_sat >= c.can_green_sat_min)
+               & (p_max >= c.can_green_value_min))
+    b0, b1 = c.can_cyan_hue_deg
+    can_px |= (p_hue >= b0) & (p_hue <= b1) & (p_hsv_s >= c.can_cyan_hsv_sat_min) & (p_max >= c.can_cyan_value_min)
+    can_frac = float(np.mean(can_px))
     has_can_in_pusher = can_frac >= c.can_in_pusher_frac
 
     # 3) wall_near: neigungsgesteuert verschobenes Bandenband + relativer Lichtkontrast
