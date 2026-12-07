@@ -85,7 +85,12 @@ class OverheadCalib:
     camera_index: int = 1
     frame_w: int = 1280
     frame_h: int = 720
+    # Ausgewogenes ISP-Profil: Gamma 140 hebt Schatten-Marker (ID 1 im Kopfschatten) deutlich an,
+    # ohne bei exp=-8 & contrast=32 die Dosensaettigung auszuwaschen (12/12 aruco_lr + 4/4 Dosen!).
     exposure: float = -8.0
+    gamma: float = 140.0
+    contrast: float = 32.0
+    brightness: float = 0.0
     median_frames: int = 4
     focal_scale: float = 0.75
     k1: float = -0.50
@@ -213,6 +218,9 @@ class FlickerFreeCamera:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(self.calib.frame_h))
         cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
         cap.set(cv2.CAP_PROP_EXPOSURE, float(self.calib.exposure))
+        cap.set(cv2.CAP_PROP_GAMMA, float(self.calib.gamma))
+        cap.set(cv2.CAP_PROP_CONTRAST, float(self.calib.contrast))
+        cap.set(cv2.CAP_PROP_BRIGHTNESS, float(self.calib.brightness))
         time.sleep(0.25)
         # Warmlauf-Frames verwerfen, damit Belichtung sicher eingerastet ist
         for _ in range(6):
@@ -302,11 +310,13 @@ def _best_circular_can_candidate(
     max_r_mm: float = 72.0,
     min_circ: float = 0.36,
     min_fill: float = 0.36,
+    min_area_mm2: float = 2250.0,
 ) -> dict[str, Any] | None:
     """Findet den rundesten dosen-grossen Kandidaten (Durchmesser ~75 mm) in einer Binaermaske."""
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    clean = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
-    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k)
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    clean = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
     cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     best: dict[str, Any] | None = None
@@ -316,8 +326,8 @@ def _best_circular_can_candidate(
         if area_s < 120.0:
             continue
         area_mm2 = area_s * (scale * scale)
-        # Sollflaeche einer 75-mm-Dose (Deckel + leichter Seitenkragen) ~ 4400 mm^2 (filtert Kleinteile < 2300 mm^2)
-        if not (2350.0 <= area_mm2 <= 10500.0):
+        # Sollflaeche einer 75-mm-Dose (Deckel ~4418 mm^2 + Seitenkragen)
+        if not (min_area_mm2 <= area_mm2 <= 10500.0):
             continue
         (cx_s, cy_s), rad_s = cv2.minEnclosingCircle(c)
         rad_mm = float(rad_s) * scale
@@ -354,7 +364,11 @@ def _best_circular_can_candidate(
     return best
 
 
-def detect_cans_bev(bev_bgr: np.ndarray, geom: TableGeometry) -> dict[str, dict[str, Any] | None]:
+def detect_cans_bev(
+    bev_bgr: np.ndarray,
+    geom: TableGeometry,
+    exclude_polys_bev: list[np.ndarray] | None = None,
+) -> dict[str, dict[str, Any] | None]:
     """Erkennt die 4 Spieldosen (`red`, `green`, `blue`, `yellow`) in der 1500x800-Draufsicht."""
     # Auf 750x400 (2 mm/px) herunterrechnen -> < 3 ms CPU und glattere Masken
     scale = 2.0
@@ -366,44 +380,53 @@ def detect_cans_bev(bev_bgr: np.ndarray, geom: TableGeometry) -> dict[str, dict[
     H, S, V = cv2.split(hsv)
     B, G, R = cv2.split(blur)
 
-    # 1) ROT: sehr hohes Lab-a* (rot-magenta) & rote Hue (Holztisch hat a* ~122..138, Rot > 145)
+    # 1) ROT: hohes Lab-a* (rot-magenta) & rote Hue (Holztisch hat a* ~122..132)
     mask_red = (
-        (a >= 145)
-        & ((H <= 16) | (H >= 160))
-        & (S >= 65)
+        (a >= 140)
+        & ((H <= 16) | (H >= 158))
+        & (S >= 55)
         & (V >= 32)
     ).astype(np.uint8) * 255
 
-    # 2) BLAU / CYAN: im Hellen cyan-blau (LAB b~119, H~89), im Schatten tiefblau (LAB a~134, b~88, H~104)!
+    # 2) BLAU / CYAN: im Hellen cyan-blau (S~125, B-R~111), im Schatten tiefblau (S~255, B-R~134)!
+    #    S >= 85 & B-R >= 45 schliesst weisses ArUco-Papier und blaeuliche Werkzeugkisten-Schatten sicher aus.
     mask_blue = (
-        (b <= 128)
+        (b <= 122)
         & (H >= 75)
         & (H <= 135)
-        & (S >= 38)
+        & (S >= 85)
         & (V >= 40)
-        & (B.astype(np.int16) - R.astype(np.int16) >= 22)
+        & (B.astype(np.int16) - R.astype(np.int16) >= 45)
     ).astype(np.uint8) * 255
 
     # 3) GELB (Ocker/Gelbgruen-Deckel): gemessen LAB=[97, 111, 159], HSV=[39, 159, 96] vs. Holz H~29, S~69!
     mask_yellow = (
-        (b >= 146)
-        & (a <= 123)
+        (b >= 142)
+        & (a <= 124)
         & (H >= 31)
         & (H <= 44)
-        & (S >= 85)
+        & (S >= 75)
         & (V >= 35)
     ).astype(np.uint8) * 255
 
-    # 4) GRUEN (Mintgruen-Deckel, auch im hellen Lampen-Glanz!):
-    #    Gemessen: Kragen LAB=[94, 107, 157], HSV=[45, 150, 95], G-R=+27; Deckel im Glanz L~244.
+    # 4) GRUEN (Mintgruen-Deckel, auch im hellen Lampen-Glanz & bei Gamma 140):
     green_core = (
         (a <= 118)
         & (H >= 42)
         & (H <= 85)
-        & (S >= 38)
+        & (S >= 36)
         & (V >= 35)
         & (G.astype(np.int16) - R.astype(np.int16) >= 10)
     ).astype(np.uint8) * 255
+
+    # Erkannte ArUco-Marker auf dem Roboter aus allen Dosenmasken ausstanzen
+    if exclude_polys_bev:
+        for poly in exclude_polys_bev:
+            pts = (np.asarray(poly, dtype=np.float32).reshape(-1, 2) / scale).astype(np.int32)
+            ctr = pts.mean(axis=0)
+            pts_pad = np.round(ctr + 1.35 * (pts - ctr)).astype(np.int32)
+            for msk in (mask_red, mask_blue, mask_yellow, green_core):
+                cv2.fillConvexPoly(msk, pts_pad, 0)
 
     res: dict[str, dict[str, Any] | None] = {}
     res["red"] = _best_circular_can_candidate(mask_red, scale, geom)
@@ -416,9 +439,9 @@ def detect_cans_bev(bev_bgr: np.ndarray, geom: TableGeometry) -> dict[str, dict[
         if oc is not None:
             cv2.circle(green_core, (int(oc["u_mm"] / scale), int(oc["v_mm"] / scale)), 34, 0, -1)
 
-    # Gruen-Kandidat: erst direkt als voll sichtbare Dose pruefen; falls Deckel im Lampen-Glanz
-    # ausgebrannt ist, nur die engste kreisfoermige Glanz-Kappe direkt an einem gruenen Kragen ergaenzen.
-    res["green"] = _best_circular_can_candidate(green_core, scale, geom, min_circ=0.45)
+    # Gruen-Kandidat: erst direkt als voll sichtbare Dose pruefen (min_area=2900 filtert kleine Loetlitze-Spule);
+    # falls Deckel im Lampen-Glanz ausgebrannt ist, nur die engste kreisfoermige Glanz-Kappe ergaenzen.
+    res["green"] = _best_circular_can_candidate(green_core, scale, geom, min_circ=0.45, min_area_mm2=2900.0)
     if res["green"] is None:
         # Suche kompakten gruenen Kragen (1000..4500 mm^2) + direkt angrenzende runde helle Kappe (r ~ 35 mm)
         k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -674,7 +697,7 @@ def _detect_aruco_robot(
         prior_u, prior_v = float(pu), float(pv)
         prior_rot_deg = _world_yaw_to_template_rot_deg(float(prior_pose["yaw_deg"]), geom)
 
-    # Fehlende Rumpf-Marker (Links/Rechts) per Prior-gestuetztem Template-Match nachsuchen!
+    # Fehlende Rumpf-Marker (Links/Rechts) per Prior-gestuetztem Template-Match auf schattenaufgehelltem CLAHE nachsuchen!
     template_recovered: list[int] = []
     if prior_u is not None and prior_v is not None:
         for missing_id in (ARUCO_ID_LEFT, ARUCO_ID_RIGHT):
@@ -682,7 +705,7 @@ def _detect_aruco_robot(
                 continue
             mask_polys = [c for c in found.values()]
             matched = _template_match_marker(
-                gray=gray,
+                gray=clahe,
                 aruco_dict=aruco_dict,
                 marker_id=missing_id,
                 prior_u=prior_u,
@@ -1589,17 +1612,28 @@ class OverheadOracle:
     def analyze_raw(self, raw_bgr: np.ndarray, timestamp: float | None = None) -> tuple[dict[str, Any], np.ndarray]:
         """Analysiert ein Rohbild (z. B. offline oder frisch von der Kamera) -> `(state_dict, bev_bgr)`."""
         bev = self.geom.warp_bev(raw_bgr)
-        cans = detect_cans_bev(bev, self.geom)
-        # Sobald ArUco einmal eingerastet ist, bei kurzen Aussetzern nicht auf Rand-Stoerobjekte teleportieren
-        robot = detect_robot_bev(
-            bev,
-            self.geom,
-            cans,
-            allow_fallback=not self._aruco_seen,
-            prior_pose=self.tracker.last_valid_body,
+        # Erst ArUco-Marker auf dem Roboter erkennen, dann deren Flaechen aus den Dosenmasken ausstanzen!
+        aruco_robot = _detect_aruco_robot(bev, self.geom, prior_pose=self.tracker.last_valid_body)
+        exclude_polys = (
+            [np.asarray(pts, dtype=np.float32) for pts in aruco_robot.get("markers_bev", {}).values()]
+            if aruco_robot is not None
+            else None
         )
-        if robot is not None and str(robot.get("mode", "")).startswith("aruco"):
+        cans = detect_cans_bev(bev, self.geom, exclude_polys_bev=exclude_polys)
+        if aruco_robot is not None:
+            robot = aruco_robot
             self._aruco_seen = True
+        else:
+            # Sobald ArUco einmal eingerastet ist, bei kurzen Aussetzern nicht auf Rand-Stoerobjekte teleportieren
+            robot = detect_robot_bev(
+                bev,
+                self.geom,
+                cans,
+                allow_fallback=not self._aruco_seen,
+                prior_pose=self.tracker.last_valid_body,
+            )
+            if robot is not None and str(robot.get("mode", "")).startswith("aruco"):
+                self._aruco_seen = True
         state = self.tracker.update(robot, cans, timestamp=timestamp)
         return state, bev
 
