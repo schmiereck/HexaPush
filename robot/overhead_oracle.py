@@ -1,0 +1,1486 @@
+"""Echtwelt-Deckenkamera-Orakel fuer HexaPush (USB-Kamera ueber dem 1.50 x 0.80 m Tisch).
+
+Liefert in Echtzeit (0 Tokens, < 10 ms/Frame auf CPU) dieselbe Grundwahrheit wie `sim.gt()` in MuJoCo:
+- `robot_xy`, `robot_yaw_deg` (bevorzugt ueber aufgeklebten ArUco-Marker ID 0; Fallback: Chassis + Schieber-Draehte)
+- `cans_xy` fuer die 4 Spieldosen (`red`, `green`, `blue`, `yellow`) inkl. Hoehen-Parallaxekorrektur (`h = 0.11 m`)
+- Relative Geometrie im Roboterrahmen (`in_pusher_funnel`, `in_knuckle_zone`, Distanz, Sektor)
+- Echtzeit-Ereignisse fuer Training & Veto (`foreign_can_bumped`, `target_can_knuckle_hit`, `target_can_captured`, `wall_near`)
+- Anti-Ueberstrahlungs- & Anti-50-Hz-Flacker-Erfassung (manuelle Belichtung `exp=-8` + 5-Frame-Median)
+
+Koordinatensystem (identisch zu `SPEC v0.1.4` & `sim/hexapush_sim.py`, rechtshaendig, +Z nach oben):
+- Tor A (2x3-Schachbrett): `X = -0.75 m, Y = 0.00 m` (im aktuellen Kamerabild rechts)
+- Tor B (Zielscheibe):     `X = +0.75 m, Y = 0.00 m` (im aktuellen Kamerabild links)
+- `+Y` zeigt im Bild nach unten (`X x Y = +Z` zur Deckenkamera), `yaw = 0 deg` blickt auf Tor B (`+X`).
+
+Aufrufbeispiele (mit `ProveNet\\.venv\\Scripts\\python.exe`, wo `cv2` + `aruco` installiert sind):
+    python robot/overhead_oracle.py --once --save-vis data/calib/overhead_check.jpg
+    python robot/overhead_oracle.py --serve --port 5560 --preview
+    python robot/overhead_oracle.py --make-aruco spec/goal_templates/aruco_robot_marker.png
+    python robot/overhead_oracle.py --preview --target-can 0
+    python robot/overhead_oracle.py --log data/episodes/overhead_live.jsonl --hz 5 --target-can 0
+    python robot/overhead_oracle.py --calibrate
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import asdict, dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import cv2
+import numpy as np
+
+HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CALIB_PATH = HEXAPUSH_ROOT / "data" / "calib" / "overhead_calib.json"
+DEFAULT_ARUCO_PATH = HEXAPUSH_ROOT / "spec" / "goal_templates" / "aruco_robot_marker.png"
+DEFAULT_HTTP_HOST = "127.0.0.1"
+DEFAULT_HTTP_PORT = 5560
+OVERHEAD_API_SCHEMA = "overhead_v1"
+
+TABLE_W_M = 1.50
+TABLE_H_M = 0.80
+HALF_X = TABLE_W_M / 2.0  # 0.75 m
+HALF_Y = TABLE_H_M / 2.0  # 0.40 m
+BEV_W = 1500              # 1 px = 1 mm
+BEV_H = 800
+CAN_H_M = 0.11
+CAN_R_M = 0.0375
+ROBOT_BODY_MARKER_H_M = 0.095
+ROBOT_HEAD_MARKER_H_M = 0.145
+
+# ArUco-Belegung auf dem RaspClaws (DICT_4X4_50, je 6x6 cm mit ~5 mm weissem Rand, live verifiziert):
+#   ID 0: Rumpf LINKS  (+y_rel, Abstand zur Mitte = lr_half_span_m)
+#   ID 1: Rumpf RECHTS (-y_rel, Abstand zur Mitte = lr_half_span_m)
+#   ID 2: schwenkbarer Kopf (1,5 cm hinter Rumpfmitte)
+ARUCO_ID_LEFT = 0
+ARUCO_ID_RIGHT = 1
+ARUCO_ID_HEAD = 2
+
+CAN_NAMES: tuple[str, ...] = ("red", "green", "blue", "yellow")
+CAN_BGR_DRAW: dict[str, tuple[int, int, int]] = {
+    "red": (40, 40, 240),
+    "green": (50, 210, 60),
+    "blue": (240, 175, 30),
+    "yellow": (30, 220, 235),
+}
+GOALS_XY = np.array([[-HALF_X, 0.0], [HALF_X, 0.0]], dtype=np.float64)
+
+
+# =====================================================================================================
+# 1) Kalibrierung, Entzerrung & Weltkoordinaten
+# =====================================================================================================
+@dataclass
+class OverheadCalib:
+    """Kamera- & Tischkalibrierung fuer die feste USB-Deckenkamera."""
+
+    camera_index: int = 1
+    frame_w: int = 1280
+    frame_h: int = 720
+    exposure: float = -8.0
+    median_frames: int = 4
+    focal_scale: float = 0.75
+    k1: float = -0.50
+    # 4 innere Bandenecken im Rohbild (1280x720):
+    # [0]=TL (Tor B +0.75, -0.40), [1]=TR (Tor A -0.75, -0.40),
+    # [2]=BR (Tor A -0.75, +0.40), [3]=BL (Tor B +0.75, +0.40)
+    raw_corners_px: list[list[float]] = field(
+        default_factory=lambda: [
+            [188.0, 140.0],
+            [1088.0, 198.0],
+            [1048.0, 672.0],
+            [188.0, 608.0],
+        ]
+    )
+    goal_b_on_left: bool = True
+    camera_height_m: float = 1.45
+    nadir_xy_m: list[float] = field(default_factory=lambda: [0.02, 0.05])
+    # Optionale Ausschlusszonen [x_min, x_max, y_min, y_max] in Metern (z. B. Werkzeugkiste am Rand)
+    ignore_boxes_m: list[list[float]] = field(default_factory=list)
+    # ArUco-Montagegeometrie am RaspClaws (Meter im Roboterrahmen):
+    # L/R (ID 0 / ID 1) je 6x6 cm mit 8,5 cm lichtem Abstand -> Mittenabstand 14,5 cm -> +-0.0725 m
+    aruco_lr_half_span_m: float = 0.0725
+    # Kopf-Marker (ID 2) 1,5 cm hinter der Rumpfmitte
+    aruco_head_x_offset_m: float = -0.015
+    # Drehoffset zwischen ArUco-Oberkante (c0->c1) und Roboter-Vorwaertsrichtung (180 deg = Unterkante zeigt nach vorn)
+    aruco_marker_yaw_offset_deg: float = 180.0
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> "OverheadCalib":
+        if not path.exists():
+            return cls()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+class TableGeometry:
+    """Entzerrt Rohbilder (Weitwinkel k1) und transformiert exakt in 1-mm/px-Draufsicht & Weltmeter."""
+
+    def __init__(self, calib: OverheadCalib):
+        self.calib = calib
+        w, h = int(calib.frame_w), int(calib.frame_h)
+        f = float(calib.focal_scale) * w
+        self.K = np.array([[f, 0.0, w / 2.0], [0.0, f, h / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        self.dist = np.array([float(calib.k1), 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        self.newK, _ = cv2.getOptimalNewCameraMatrix(self.K, self.dist, (w, h), 0.3, (w, h))
+        self.map1, self.map2 = cv2.initUndistortRectifyMap(
+            self.K, self.dist, None, self.newK, (w, h), cv2.CV_16SC2
+        )
+
+        raw = np.asarray(calib.raw_corners_px, dtype=np.float64).reshape(4, 1, 2)
+        self.und_corners = cv2.undistortPoints(raw, self.K, self.dist, P=self.newK).reshape(4, 2)
+        dst = np.array([[0.0, 0.0], [BEV_W, 0.0], [BEV_W, BEV_H], [0.0, BEV_H]], dtype=np.float32)
+        self.H = cv2.getPerspectiveTransform(self.und_corners.astype(np.float32), dst)
+        self.nadir = np.asarray(calib.nadir_xy_m, dtype=np.float64)
+
+    def warp_bev(self, raw_bgr: np.ndarray) -> np.ndarray:
+        """Rohbild -> entzerrte 1500x800 Draufsicht (1 px = 1 mm)."""
+        if raw_bgr.shape[1] != self.calib.frame_w or raw_bgr.shape[0] != self.calib.frame_h:
+            raw_bgr = cv2.resize(raw_bgr, (self.calib.frame_w, self.calib.frame_h))
+        und = cv2.remap(raw_bgr, self.map1, self.map2, cv2.INTER_LINEAR)
+        return cv2.warpPerspective(und, self.H, (BEV_W, BEV_H))
+
+    def bev_px_to_world(self, u: float, v: float, height_m: float = 0.0) -> tuple[float, float]:
+        """BEV-Pixel `(u, v)` -> Weltkoordinaten `(X, Y)` in Metern inkl. optionaler Hoehen-Parallaxe."""
+        if self.calib.goal_b_on_left:
+            wx = HALF_X - (float(u) / 1000.0)
+            wy = -HALF_Y + (float(v) / 1000.0)
+        else:
+            wx = -HALF_X + (float(u) / 1000.0)
+            wy = HALF_Y - (float(v) / 1000.0)
+        if height_m > 0.0 and self.calib.camera_height_m > height_m:
+            scale = 1.0 - float(height_m) / float(self.calib.camera_height_m)
+            wx = float(self.nadir[0] + scale * (wx - self.nadir[0]))
+            wy = float(self.nadir[1] + scale * (wy - self.nadir[1]))
+        return wx, wy
+
+    def world_to_bev_px(self, wx: float, wy: float, height_m: float = 0.0) -> tuple[float, float]:
+        """Weltkoordinaten `(X, Y)` in Metern -> BEV-Pixel `(u, v)`."""
+        x, y = float(wx), float(wy)
+        if height_m > 0.0 and self.calib.camera_height_m > height_m:
+            inv_scale = 1.0 / (1.0 - float(height_m) / float(self.calib.camera_height_m))
+            x = float(self.nadir[0] + inv_scale * (x - self.nadir[0]))
+            y = float(self.nadir[1] + inv_scale * (y - self.nadir[1]))
+        if self.calib.goal_b_on_left:
+            u = (HALF_X - x) * 1000.0
+            v = (y + HALF_Y) * 1000.0
+        else:
+            u = (x + HALF_X) * 1000.0
+            v = (HALF_Y - y) * 1000.0
+        return u, v
+
+    def is_ignored(self, wx: float, wy: float) -> bool:
+        for box in self.calib.ignore_boxes_m:
+            if len(box) == 4 and box[0] <= wx <= box[1] and box[2] <= wy <= box[3]:
+                return True
+        return False
+
+
+# =====================================================================================================
+# 2) Flackerfreie USB-Kamera-Erfassung (exp=-8 + rollender 5-Frame-Median)
+# =====================================================================================================
+class FlickerFreeCamera:
+    """Liest die USB-Kamera mit fester Belichtung und bildet einen rollenden 5-Frame-Median gegen 50-Hz-LED-Banding."""
+
+    def __init__(self, calib: OverheadCalib, threaded: bool = False):
+        self.calib = calib
+        self.threaded = bool(threaded)
+        self.cap: cv2.VideoCapture | None = None
+        self._buf: deque[np.ndarray] = deque(maxlen=max(1, int(calib.median_frames)))
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def open(self) -> None:
+        cap = cv2.VideoCapture(int(self.calib.camera_index), cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            raise RuntimeError(f"Konnte USB-Kamera index={self.calib.camera_index} nicht oeffnen.")
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(self.calib.frame_w))
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(self.calib.frame_h))
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+        cap.set(cv2.CAP_PROP_EXPOSURE, float(self.calib.exposure))
+        time.sleep(0.25)
+        # Warmlauf-Frames verwerfen, damit Belichtung sicher eingerastet ist
+        for _ in range(6):
+            cap.read()
+        self.cap = cap
+        if self.threaded:
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+            # Warten bis Puffer gefuellt ist (max 1 s)
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 1.0:
+                with self._lock:
+                    if len(self._buf) >= self._buf.maxlen:
+                        break
+                time.sleep(0.02)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set() and self.cap is not None:
+            ok, frm = self.cap.read()
+            if ok and frm is not None:
+                with self._lock:
+                    self._buf.append(frm)
+            else:
+                time.sleep(0.01)
+
+    def grab_clean(self) -> np.ndarray:
+        """Liefert ein flackerfreies BGR-Bild (Median ueber `median_frames` Aufnahmen)."""
+        if self.cap is None:
+            raise RuntimeError("Kamera nicht geoeffnet.")
+        if self.threaded:
+            with self._lock:
+                frames = list(self._buf)
+            if not frames:
+                ok, frm = self.cap.read()
+                if not ok or frm is None:
+                    raise RuntimeError("Kein Kamerabild erhalten.")
+                return frm
+            if len(frames) == 1:
+                return frames[0].copy()
+            # Schnelles 75%-Perzentil in uint8 (np.partition statt float64-sort -> ~5x schneller!)
+            stack = np.stack(frames, axis=0)
+            k_idx = max(0, min(len(frames) - 1, int(round(0.75 * (len(frames) - 1)))))
+            return np.partition(stack, k_idx, axis=0)[k_idx]
+
+        n = max(1, int(self.calib.median_frames))
+        frames = []
+        for _ in range(n):
+            ok, frm = self.cap.read()
+            if ok and frm is not None:
+                frames.append(frm)
+            if n > 1:
+                time.sleep(0.010)
+        if not frames:
+            raise RuntimeError("Kein Kamerabild erhalten.")
+        if len(frames) == 1:
+            return frames[0]
+        stack = np.stack(frames, axis=0)
+        k_idx = max(0, min(len(frames) - 1, int(round(0.75 * (len(frames) - 1)))))
+        return np.partition(stack, k_idx, axis=0)[k_idx]
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+
+    def __enter__(self) -> "FlickerFreeCamera":
+        self.open()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+# =====================================================================================================
+# 3) Detektion: 4 Spieldosen (Lab/HSV + Glanz-Kragen) & Roboter (ArUco + Chassis/Draehte-Fallback)
+# =====================================================================================================
+def _best_circular_can_candidate(
+    mask: np.ndarray,
+    scale: float,
+    geom: TableGeometry,
+    min_r_mm: float = 26.0,
+    max_r_mm: float = 72.0,
+    min_circ: float = 0.36,
+    min_fill: float = 0.36,
+) -> dict[str, Any] | None:
+    """Findet den rundesten dosen-grossen Kandidaten (Durchmesser ~75 mm) in einer Binaermaske."""
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    clean = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k)
+    cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    best: dict[str, Any] | None = None
+    best_score = -1.0
+    for c in cnts:
+        area_s = float(cv2.contourArea(c))
+        if area_s < 120.0:
+            continue
+        area_mm2 = area_s * (scale * scale)
+        # Sollflaeche einer 75-mm-Dose (Deckel + leichter Seitenkragen) ~ 4400 mm^2 (filtert Kleinteile < 2300 mm^2)
+        if not (2350.0 <= area_mm2 <= 10500.0):
+            continue
+        (cx_s, cy_s), rad_s = cv2.minEnclosingCircle(c)
+        rad_mm = float(rad_s) * scale
+        if not (min_r_mm <= rad_mm <= max_r_mm):
+            continue
+        perim = float(cv2.arcLength(c, True))
+        circ = (4.0 * math.pi * area_s / (perim * perim)) if perim > 1e-3 else 0.0
+        fill = area_s / max(math.pi * rad_s * rad_s, 1.0)
+        if circ < min_circ or fill < min_fill:
+            continue
+
+        # Schwerpunkt der Flaeche (robuster als minEnclosingCircle gegen Kragen-Ausbeulung)
+        m = cv2.moments(c)
+        u_mm = (m["m10"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cx_s) * scale
+        v_mm = (m["m01"] / m["m00"]) * scale if m["m00"] > 1e-3 else float(cy_s) * scale
+        wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=CAN_H_M)
+        if geom.is_ignored(wx, wy):
+            continue
+        # Rand-Werkzeugkisten nahe der extremen unteren rechten Ecke vermeiden, wenn deutlich unrund
+        size_err = abs(rad_mm - 39.0) / 39.0
+        score = circ * 0.55 + fill * 0.45 - 0.35 * size_err
+        if score > best_score:
+            best_score = score
+            best = {
+                "u_mm": float(u_mm),
+                "v_mm": float(v_mm),
+                "r_mm": float(rad_mm),
+                "x_m": float(wx),
+                "y_m": float(wy),
+                "conf": float(max(0.0, min(1.0, score))),
+                "area_mm2": float(area_mm2),
+                "circ": float(circ),
+            }
+    return best
+
+
+def detect_cans_bev(bev_bgr: np.ndarray, geom: TableGeometry) -> dict[str, dict[str, Any] | None]:
+    """Erkennt die 4 Spieldosen (`red`, `green`, `blue`, `yellow`) in der 1500x800-Draufsicht."""
+    # Auf 750x400 (2 mm/px) herunterrechnen -> < 3 ms CPU und glattere Masken
+    scale = 2.0
+    small = cv2.resize(bev_bgr, (BEV_W // 2, BEV_H // 2), interpolation=cv2.INTER_AREA)
+    blur = cv2.GaussianBlur(small, (5, 5), 0)
+    lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB)
+    hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
+    L, a, b = cv2.split(lab)
+    H, S, V = cv2.split(hsv)
+    B, G, R = cv2.split(blur)
+
+    # 1) ROT: sehr hohes Lab-a* (rot-magenta) & rote Hue (Holztisch hat a* ~122..138, Rot > 145)
+    mask_red = (
+        (a >= 145)
+        & ((H <= 16) | (H >= 160))
+        & (S >= 65)
+        & (V >= 32)
+    ).astype(np.uint8) * 255
+
+    # 2) BLAU / CYAN: gemessen LAB=[219, 95, 119], HSV=[89, 125, 233], B-R=+111!
+    mask_blue = (
+        (b <= 130)
+        & (a <= 118)
+        & (H >= 75)
+        & (H <= 135)
+        & (S >= 38)
+        & (V >= 45)
+        & (B.astype(np.int16) - R.astype(np.int16) >= 22)
+    ).astype(np.uint8) * 255
+
+    # 3) GELB (Ocker/Gelbgruen-Deckel): gemessen LAB=[97, 111, 159], HSV=[39, 159, 96] vs. Holz H~29, S~69!
+    mask_yellow = (
+        (b >= 146)
+        & (a <= 123)
+        & (H >= 31)
+        & (H <= 44)
+        & (S >= 85)
+        & (V >= 35)
+    ).astype(np.uint8) * 255
+
+    # 4) GRUEN (Mintgruen-Deckel, auch im hellen Lampen-Glanz!):
+    #    Gemessen: Kragen LAB=[94, 107, 157], HSV=[45, 150, 95], G-R=+27; Deckel im Glanz L~244.
+    green_core = (
+        (a <= 118)
+        & (H >= 42)
+        & (H <= 85)
+        & (S >= 38)
+        & (V >= 35)
+        & (G.astype(np.int16) - R.astype(np.int16) >= 10)
+    ).astype(np.uint8) * 255
+
+    res: dict[str, dict[str, Any] | None] = {}
+    res["red"] = _best_circular_can_candidate(mask_red, scale, geom)
+    res["blue"] = _best_circular_can_candidate(mask_blue, scale, geom)
+    res["yellow"] = _best_circular_can_candidate(mask_yellow, scale, geom)
+
+    # Bereits gefundene Dosen aus Gruen ausstanzen (verhindert Doppel-Erkennung)
+    for other_name in ("yellow", "blue", "red"):
+        oc = res[other_name]
+        if oc is not None:
+            cv2.circle(green_core, (int(oc["u_mm"] / scale), int(oc["v_mm"] / scale)), 34, 0, -1)
+
+    # Gruen-Kandidat: erst direkt als voll sichtbare Dose pruefen; falls Deckel im Lampen-Glanz
+    # ausgebrannt ist, nur die engste kreisfoermige Glanz-Kappe direkt an einem gruenen Kragen ergaenzen.
+    res["green"] = _best_circular_can_candidate(green_core, scale, geom, min_circ=0.45)
+    if res["green"] is None:
+        # Suche kompakten gruenen Kragen (1000..4500 mm^2) + direkt angrenzende runde helle Kappe (r ~ 35 mm)
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        g_clean = cv2.morphologyEx(green_core, cv2.MORPH_OPEN, k5)
+        g_clean = cv2.morphologyEx(g_clean, cv2.MORPH_CLOSE, k5)
+        cnts, _ = cv2.findContours(g_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best_g: dict[str, Any] | None = None
+        best_gs = -1.0
+        for c in cnts:
+            area_mm2 = float(cv2.contourArea(c)) * (scale * scale)
+            if not (650.0 <= area_mm2 <= 4500.0):
+                continue
+            x, y, bw, bh = cv2.boundingRect(c)
+            if max(bw, bh) * scale > 100.0 or min(bw, bh) * scale < 16.0:
+                continue
+            m = cv2.moments(c)
+            if m["m00"] <= 1e-3:
+                continue
+            cu = (m["m10"] / m["m00"]) * scale
+            cv_ = (m["m01"] / m["m00"]) * scale
+            # Pruefe in 65-mm-Umgebung auf hellen Glanz-Deckel (L >= 210) -> dessen Schwerpunkt verschiebt
+            # den Kragen sauber auf das wahre Deckelzentrum!
+            rx0 = max(0, int((cu - 65) / scale))
+            ry0 = max(0, int((cv_ - 65) / scale))
+            rx1 = min(small.shape[1], int((cu + 65) / scale))
+            ry1 = min(small.shape[0], int((cv_ + 65) / scale))
+            roi_L = L[ry0:ry1, rx0:rx1]
+            # Schatten-Ring (dunkler Rand) oder sehr heller Deckel (L >= 210)
+            lid_mask = (roi_L >= 210).astype(np.uint8)
+            lid_area_mm2 = float(lid_mask.sum()) * (scale * scale)
+            if lid_area_mm2 >= 900.0:
+                # Kombiniere Kragen + runde helle Kappe innerhalb +-55 mm
+                ys, xs = np.where(lid_mask > 0)
+                u_mm = (rx0 + float(xs.mean())) * scale
+                v_mm = (ry0 + float(ys.mean())) * scale
+                # Mitte zwischen Kragen und Glanz-Zentrum (Kragen liegt ~25 mm hinter dem Deckel)
+                u_mm = 0.35 * cu + 0.65 * u_mm
+                v_mm = 0.35 * cv_ + 0.65 * v_mm
+                wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=CAN_H_M)
+                if geom.is_ignored(wx, wy):
+                    continue
+                score = min(1.0, area_mm2 / 2200.0) + min(1.0, lid_area_mm2 / 3500.0)
+                if score > best_gs:
+                    best_gs = score
+                    best_g = {
+                        "u_mm": float(u_mm),
+                        "v_mm": float(v_mm),
+                        "r_mm": 37.5,
+                        "x_m": float(wx),
+                        "y_m": float(wy),
+                        "conf": float(min(0.9, 0.5 + 0.2 * score)),
+                        "area_mm2": float(area_mm2 + lid_area_mm2),
+                        "circ": 0.75,
+                    }
+        res["green"] = best_g
+
+    return res
+
+
+def _wrap_deg(angle_deg: float) -> float:
+    return float((angle_deg + 180.0) % 360.0 - 180.0)
+
+
+def _marker_pose_world(
+    corners: np.ndarray,
+    geom: TableGeometry,
+    height_m: float,
+) -> tuple[float, float, float]:
+    """Berechnet `(x_m, y_m, yaw_deg)` eines einzelnen ArUco-Markers im Weltkoordinatensystem."""
+    c = corners.reshape(4, 2)
+    center = c.mean(axis=0)
+    back = 0.5 * (c[2] + c[3])
+    front = 0.5 * (c[0] + c[1])
+    x0, y0 = geom.bev_px_to_world(back[0], back[1], height_m=height_m)
+    x1, y1 = geom.bev_px_to_world(front[0], front[1], height_m=height_m)
+    xc, yc = geom.bev_px_to_world(center[0], center[1], height_m=height_m)
+    yaw_deg = _wrap_deg(math.degrees(math.atan2(y1 - y0, x1 - x0)) + float(geom.calib.aruco_marker_yaw_offset_deg))
+    return float(xc), float(yc), float(yaw_deg)
+
+
+def _detect_aruco_robot(bev_bgr: np.ndarray, geom: TableGeometry) -> dict[str, Any] | None:
+    """3-Marker-ArUco-Fusion (DICT_4X4_50): ID 0 = Kopf, ID 1 = Rumpf Links, ID 2 = Rumpf Rechts.
+
+    Nutzt sowohl Roh-Graubild als auch schattenaufgehelltes CLAHE-Bild, damit auch Marker im Lampenschatten
+    zuverlaessig gelesen werden (erfordert ~5-8 mm weissen Rand um das schwarze Marker-Quadrat).
+    """
+    aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    params = cv2.aruco.DetectorParameters()
+    params.adaptiveThreshWinSizeMin = 5
+    params.adaptiveThreshWinSizeMax = 35
+    params.adaptiveThreshWinSizeStep = 6
+    detector = cv2.aruco.ArucoDetector(aruco_dict, params)
+
+    gray = cv2.cvtColor(bev_bgr, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+
+    found: dict[int, np.ndarray] = {}
+    for img_g in (gray, clahe):
+        corners_list, ids, _ = detector.detectMarkers(img_g)
+        if ids is None:
+            continue
+        for corners, mid in zip(corners_list, ids.flatten()):
+            m = int(mid)
+            if m in (ARUCO_ID_HEAD, ARUCO_ID_LEFT, ARUCO_ID_RIGHT) and m not in found:
+                found[m] = corners.reshape(4, 2)
+
+    if not found:
+        return None
+
+    half_span = float(geom.calib.aruco_lr_half_span_m)
+    head_x_off = float(geom.calib.aruco_head_x_offset_m)
+    has_l = ARUCO_ID_LEFT in found
+    has_r = ARUCO_ID_RIGHT in found
+    has_h = ARUCO_ID_HEAD in found
+
+    p_l = _marker_pose_world(found[ARUCO_ID_LEFT], geom, ROBOT_BODY_MARKER_H_M) if has_l else None
+    p_r = _marker_pose_world(found[ARUCO_ID_RIGHT], geom, ROBOT_BODY_MARKER_H_M) if has_r else None
+    p_h = _marker_pose_world(found[ARUCO_ID_HEAD], geom, ROBOT_HEAD_MARKER_H_M) if has_h else None
+
+    if p_l is not None and p_r is not None:
+        # Goldstandard: Beide Rumpf-Marker (1=Links, 2=Rechts) sichtbar!
+        # Mittelpunkt = exaktes Rumpfzentrum; Verbindung R -> L zeigt nach +y_robot (links),
+        # also zeigt VORNE (+x_robot) genau 90 Grad im Uhrzeigersinn davon (yaw_rl - 90 deg)!
+        xc = 0.5 * (p_l[0] + p_r[0])
+        yc = 0.5 * (p_l[1] + p_r[1])
+        yaw_from_pair = _wrap_deg(math.degrees(math.atan2(p_l[1] - p_r[1], p_l[0] - p_r[0])) - 90.0)
+        # Fein-Mittelung mit Einzelmarker-Winkeln (gegen eventuellen schiefen Schnitt)
+        s_vec = (
+            2.0 * math.sin(math.radians(yaw_from_pair))
+            + math.sin(math.radians(p_l[2]))
+            + math.sin(math.radians(p_r[2]))
+        )
+        c_vec = (
+            2.0 * math.cos(math.radians(yaw_from_pair))
+            + math.cos(math.radians(p_l[2]))
+            + math.cos(math.radians(p_r[2]))
+        )
+        yaw_deg = math.degrees(math.atan2(s_vec, c_vec))
+        mode = "aruco_lr"
+        conf = 1.0
+    elif p_l is not None:
+        # Nur linker Rumpf-Marker sichtbar -> um -half_span entlang +y_robot (also nach rechts) zur Mitte verschieben
+        yaw_deg = p_l[2]
+        rad = math.radians(yaw_deg)
+        # +y_robot in Weltkoordinaten ist (-sin(rad), +cos(rad))
+        xc = p_l[0] - half_span * (-math.sin(rad))
+        yc = p_l[1] - half_span * (math.cos(rad))
+        mode = "aruco_l"
+        conf = 0.95
+    elif p_r is not None:
+        # Nur rechter Rumpf-Marker sichtbar -> um +half_span entlang +y_robot (nach links) zur Mitte verschieben
+        yaw_deg = p_r[2]
+        rad = math.radians(yaw_deg)
+        xc = p_r[0] + half_span * (-math.sin(rad))
+        yc = p_r[1] + half_span * (math.cos(rad))
+        mode = "aruco_r"
+        conf = 0.95
+    else:
+        # Nur Kopf-Marker (ID 0) sichtbar -> Position um -head_x_off nach vorn verschieben;
+        # Hinweis im Mode: yaw entspricht der Kopfrichtung (nicht zwingend der Rumpfrichtung bei geschwenktem Kopf)
+        assert p_h is not None
+        yaw_deg = p_h[2]
+        rad = math.radians(yaw_deg)
+        xc = p_h[0] - head_x_off * math.cos(rad)
+        yc = p_h[1] - head_x_off * math.sin(rad)
+        mode = "aruco_head_only"
+        conf = 0.85
+
+    head_pan_deg: float | None = None
+    if p_h is not None and (has_l or has_r):
+        head_pan_deg = _wrap_deg(p_h[2] - yaw_deg)
+
+    u_mm, v_mm = geom.world_to_bev_px(xc, yc, height_m=0.0)
+    return {
+        "mode": mode,
+        "x_m": float(xc),
+        "y_m": float(yc),
+        "yaw_deg": float(yaw_deg),
+        "head_pan_deg": head_pan_deg,
+        "marker_ids": sorted(found.keys()),
+        "markers_bev": {mid: c.tolist() for mid, c in found.items()},
+        "u_mm": float(u_mm),
+        "v_mm": float(v_mm),
+        "conf": float(conf),
+    }
+
+
+def _estimate_yaw_from_prongs(bev_bgr: np.ndarray, u_mm: float, v_mm: float, geom: TableGeometry) -> tuple[float | None, float]:
+    """Schaetzt die Blickrichtung ohne ArUco anhand der beiden hellen Federdraht-Schieberzinken (+9..+19 cm)."""
+    # Umgebungsausschnitt +-220 mm um den Roboter-Schwerpunkt
+    rad = 220
+    x0 = max(0, int(u_mm) - rad)
+    y0 = max(0, int(v_mm) - rad)
+    x1 = min(BEV_W, int(u_mm) + rad)
+    y1 = min(BEV_H, int(v_mm) + rad)
+    roi = bev_bgr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None, 0.0
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    # Top-Hat hebt helle duenne Linien (Federdraehte ~3-5 mm breit) gegen das Holz hervor!
+    k_th = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, k_th)
+    # Schwarzer Roboter + helles USB-Kabel koennen auch hell sein: wir testen auf Linien-Paar im 100..210 mm Ring
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    du = xx - u_mm
+    dv = yy - v_mm
+    dist = np.hypot(du, dv)
+    annulus = (dist >= 100.0) & (dist <= 205.0)
+
+    # Winkel-Histogramm ueber alle starken TopHat-Kandidaten (360 Bins a 1 Grad)
+    strong = (tophat >= 28) & (gray >= 145) & annulus
+    if int(strong.sum()) < 25:
+        return None, 0.0
+
+    angles = np.degrees(np.arctan2(dv[strong], du[strong]))  # -180..+180 im BEV-Bild
+    weights = tophat[strong].astype(np.float64)
+    # Schieber-Draehte liegen bei theta +- 17..26 Grad (zwei parallele Strahlen bei +-45 mm Abstand auf r~145 mm)
+    # Wir suchen den Winkel theta0, bei dem BEIDE Seiten (+15..+28 deg UND -28..-15 deg) starke Linien haben!
+    hist = np.zeros(360, dtype=np.float64)
+    bins = np.mod(np.round(angles).astype(int), 360)
+    np.add.at(hist, bins, weights)
+    # Glaetten (5 Grad Fenster)
+    hist_ext = np.concatenate([hist[-5:], hist, hist[:5]])
+    hist_s = np.convolve(hist_ext, np.ones(5) / 5.0, mode="same")[5:-5]
+
+    best_deg = None
+    best_pair = 0.0
+    for deg in range(360):
+        # Linker Draht ca. deg + 21 deg, rechter Draht ca. deg - 21 deg
+        s_pos = float(np.max(hist_s[[(deg + d) % 360 for d in range(14, 29)]]))
+        s_neg = float(np.max(hist_s[[(deg - d) % 360 for d in range(14, 29)]]))
+        # Geometrisches Mittel belohnt nur SYMMETRISCHE Zinken-Paare (filtert einzelnes weisses USB-Kabel aus!)
+        pair_score = math.sqrt(s_pos * s_neg)
+        if pair_score > best_pair:
+            best_pair = pair_score
+            best_deg = deg
+
+    if best_deg is None or best_pair < 120.0:
+        return None, 0.0
+
+    # BEV-Richtungsvektor in Welt-Yaw umrechnen
+    rad_a = math.radians(best_deg)
+    x_c, y_c = geom.bev_px_to_world(u_mm, v_mm, height_m=0.06)
+    x_f, y_f = geom.bev_px_to_world(u_mm + 120.0 * math.cos(rad_a), v_mm + 120.0 * math.sin(rad_a), height_m=0.06)
+    yaw_world = math.degrees(math.atan2(y_f - y_c, x_f - x_c))
+    conf = min(0.85, best_pair / 800.0)
+    return float(yaw_world), float(conf)
+
+
+def detect_robot_bev(
+    bev_bgr: np.ndarray,
+    geom: TableGeometry,
+    cans: dict[str, dict[str, Any] | None],
+    allow_fallback: bool = True,
+) -> dict[str, Any] | None:
+    """Erkennt den Roboter (zuerst ArUco 0/1/2, optional Fallback ueber dunkles Chassis + Federdraht-Schieber)."""
+    aruco_pose = _detect_aruco_robot(bev_bgr, geom)
+    if aruco_pose is not None or not allow_fallback:
+        return aruco_pose
+
+    # Fallback: Dunkles Hexapod-Chassis (~17x22 cm) ueber Kanten-Dichte im dunklen Kern!
+    # Vorteil gegenueber reiner Schatten-Segmentierung: auch wenn der Schatten des Roboters mit der Bande
+    # verschmilzt, sind hohe Kanten- & Glanzpunkt-Dichte (Servos, Schrauben, Kabel) NUR im Roboter selbst!
+    scale = 2.0
+    small = cv2.resize(bev_bgr, (BEV_W // 2, BEV_H // 2), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    _, S, V = cv2.split(hsv)
+
+    # Sehr dunkler Kern (Servos/Platinen) + Kanten innerhalb dieses Kerns
+    dark_core = ((V <= 55) & (S <= 170)).astype(np.float32)
+    edges = (cv2.Canny(gray, 55, 150) > 0).astype(np.float32)
+    # Roboter hat extrem dichte Kanten direkt auf/neben dunklem Chassis (Schatten auf Holz ist glatt!)
+    dark_dil = cv2.dilate(dark_core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    robot_signal = edges * dark_dil
+
+    # Rand (45 mm) & erkannte Dosen (r=58 mm) ausblenden
+    m_px = int(45 / scale)
+    robot_signal[:m_px, :] = 0.0
+    robot_signal[-m_px:, :] = 0.0
+    robot_signal[:, :m_px] = 0.0
+    robot_signal[:, -m_px:] = 0.0
+    for c in cans.values():
+        if c is not None:
+            cv2.circle(robot_signal, (int(c["u_mm"] / scale), int(c["v_mm"] / scale)), int(58 / scale), 0.0, -1)
+
+    # Glaetten auf Roboter-Groesse (~150 mm Durchmesser -> sigma ~ 34 px bei 2 mm/px)
+    heatmap = cv2.GaussianBlur(robot_signal, (0, 0), sigmaX=32.0, sigmaY=32.0)
+    # Optional Ausschlussboxen ausmaskieren
+    if geom.calib.ignore_boxes_m:
+        for box in geom.calib.ignore_boxes_m:
+            if len(box) == 4:
+                u0, v0 = geom.world_to_bev_px(box[1], box[2])
+                u1, v1 = geom.world_to_bev_px(box[0], box[3])
+                x0, x1 = int(min(u0, u1) / scale), int(max(u0, u1) / scale)
+                y0, y1 = int(min(v0, v1) / scale), int(max(v0, v1) / scale)
+                heatmap[max(0, y0) : min(heatmap.shape[0], y1), max(0, x0) : min(heatmap.shape[1], x1)] = 0.0
+
+    # Suche Top-Kandidaten (bevorzugt jenen mit erkannten Schieber-Draehten!)
+    best: dict[str, Any] | None = None
+    best_total = 0.0
+    hm_work = heatmap.copy()
+    for _ in range(4):
+        _, max_val, _, max_loc = cv2.minMaxLoc(hm_work)
+        if max_val < 0.045:
+            break
+        u_mm = float(max_loc[0]) * scale
+        v_mm = float(max_loc[1]) * scale
+        # Nachbarschaft loeschen fuer naechsten Kandidaten
+        cv2.circle(hm_work, max_loc, int(130 / scale), 0.0, -1)
+        wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=0.07)
+        if geom.is_ignored(wx, wy):
+            continue
+        yaw_deg, yaw_conf = _estimate_yaw_from_prongs(bev_bgr, u_mm, v_mm, geom)
+        # Schieber-Draehte sind ein starkes Echtheitsmerkmal gegen Werkzeugkisten am Tischrand!
+        total = float(max_val) * 3.0 + (4.0 * yaw_conf if yaw_deg is not None else 0.0)
+        if total > best_total:
+            best_total = total
+            best = {
+                "mode": "chassis_prongs",
+                "x_m": float(wx),
+                "y_m": float(wy),
+                "yaw_deg": yaw_deg,
+                "head_pan_deg": None,
+                "u_mm": float(u_mm),
+                "v_mm": float(v_mm),
+                "conf": float(max(0.45, yaw_conf)),
+            }
+
+    return best
+
+
+# =====================================================================================================
+# 4) Relative Geometrie & Echtzeit-Kollisions- / Knoechel-Orakel
+# =====================================================================================================
+def to_robot_frame(obj_xy: tuple[float, float], robot_xy: tuple[float, float], yaw_deg: float) -> tuple[float, float]:
+    """Welt-(X, Y) -> Roboterrahmen (x_vor, y_links) in Metern (identisch zu `hexa_percept.to_robot`)."""
+    dx = obj_xy[0] - robot_xy[0]
+    dy = obj_xy[1] - robot_xy[1]
+    rad = math.radians(yaw_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return float(c * dx + s * dy), float(-s * dx + c * dy)
+
+
+class OracleTracker:
+    """Verfolgt Roboter + Dosen ueber die Zeit und meldet Kollisionen, Knoechel-Treffer und Fang in Echtzeit."""
+
+    def __init__(self, target_can_id: int = 0, bump_thresh_m: float = 0.010):
+        self.target_can_id = int(target_can_id)
+        self.bump_thresh_m = float(bump_thresh_m)
+        self.prev_cans: dict[str, tuple[float, float]] = {}
+        self.prev_robot: tuple[float, float] | None = None
+        self.step_count: int = 0
+
+    def reset(self) -> None:
+        self.prev_cans.clear()
+        self.prev_robot = None
+        self.step_count = 0
+
+    def update(
+        self,
+        robot: dict[str, Any] | None,
+        cans: dict[str, dict[str, Any] | None],
+        timestamp: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if timestamp is None else float(timestamp)
+        self.step_count += 1
+        target_name = CAN_NAMES[self.target_can_id] if 0 <= self.target_can_id < len(CAN_NAMES) else "red"
+
+        events: list[dict[str, Any]] = []
+        rel_cans: dict[str, dict[str, Any]] = {}
+        can_in_pusher_gt = False
+        target_in_pusher_gt = False
+
+        r_xy = (robot["x_m"], robot["y_m"]) if robot is not None else None
+        r_yaw = robot.get("yaw_deg") if robot is not None else None
+        robot_trusted = (robot is not None) and (robot.get("mode") in ("aruco_lr", "aruco_l", "aruco_r", "aruco"))
+
+        # Wand-Naehe nur bei sicherer Rumpf-ArUco-Pose melden (verhindert Fehlalarme durch chassis_prongs-Fallback
+        # auf dunkle Randobjekte wie den Loethalter bei y ~ +0.29 m!)
+        if r_xy is not None and robot_trusted:
+            dists = {
+                "goal_A": HALF_X + r_xy[0],
+                "goal_B": HALF_X - r_xy[0],
+                "top_-Y": HALF_Y + r_xy[1],
+                "bottom_+Y": HALF_Y - r_xy[1],
+            }
+            nearest_rail, d_rail = min(dists.items(), key=lambda kv: kv[1])
+            if d_rail < 0.13:
+                events.append({"type": "wall_near", "rail": nearest_rail, "dist_m": round(d_rail, 3)})
+
+        for name in CAN_NAMES:
+            c = cans.get(name)
+            if c is None:
+                continue
+            c_xy = (c["x_m"], c["y_m"])
+            prev_xy = self.prev_cans.get(name)
+            disp_m = math.hypot(c_xy[0] - prev_xy[0], c_xy[1] - prev_xy[1]) if prev_xy is not None else 0.0
+
+            info: dict[str, Any] = {
+                "x_m": round(c_xy[0], 4),
+                "y_m": round(c_xy[1], 4),
+                "disp_mm": round(disp_m * 1000.0, 1),
+            }
+
+            in_funnel = False
+            knuckle_side: str | None = None
+            if r_xy is not None and r_yaw is not None:
+                rx, ry = to_robot_frame(c_xy, r_xy, r_yaw)
+                bearing_deg = math.degrees(math.atan2(ry, rx))
+                dist_front_m = math.hypot(rx, ry) - 0.085
+                in_funnel = (0.06 <= rx <= 0.195) and (abs(ry) <= 0.055)
+                if (-0.02 <= rx <= 0.17) and (0.055 < abs(ry) <= 0.15):
+                    knuckle_side = "left" if ry > 0 else "right"
+                info.update(
+                    {
+                        "x_rel_m": round(rx, 4),
+                        "y_rel_m": round(ry, 4),
+                        "dist_front_m": round(dist_front_m, 4),
+                        "bearing_deg": round(bearing_deg, 1),
+                        "in_pusher_funnel": in_funnel,
+                        "knuckle_side": knuckle_side,
+                    }
+                )
+                if in_funnel:
+                    can_in_pusher_gt = True
+                    if name == target_name:
+                        target_in_pusher_gt = True
+
+            rel_cans[name] = info
+
+            # Kollisions- & Knoechel-Ereignisse aus echter Dosenbewegung (> bump_thresh_m)
+            if prev_xy is not None and disp_m >= self.bump_thresh_m:
+                if name != target_name:
+                    events.append(
+                        {
+                            "type": "foreign_can_bumped",
+                            "can": name,
+                            "disp_mm": round(disp_m * 1000.0, 1),
+                            "knuckle_side": knuckle_side,
+                        }
+                    )
+                elif not in_funnel:
+                    events.append(
+                        {
+                            "type": "target_can_knuckle_hit",
+                            "can": name,
+                            "disp_mm": round(disp_m * 1000.0, 1),
+                            "side": knuckle_side or "unknown",
+                        }
+                    )
+
+            self.prev_cans[name] = c_xy
+
+        if target_in_pusher_gt:
+            events.append({"type": "target_can_captured", "can": target_name})
+
+        robot_disp_mm = 0.0
+        if r_xy is not None and self.prev_robot is not None:
+            robot_disp_mm = math.hypot(r_xy[0] - self.prev_robot[0], r_xy[1] - self.prev_robot[1]) * 1000.0
+        if r_xy is not None:
+            self.prev_robot = r_xy
+
+        return {
+            "timestamp": round(ts, 3),
+            "step": self.step_count,
+            "target_can": target_name,
+            "robot": None
+            if robot is None
+            else {
+                "mode": robot["mode"],
+                "x_m": round(robot["x_m"], 4),
+                "y_m": round(robot["y_m"], 4),
+                "yaw_deg": None if robot["yaw_deg"] is None else round(robot["yaw_deg"], 1),
+                "head_pan_deg": None if robot.get("head_pan_deg") is None else round(robot["head_pan_deg"], 1),
+                "marker_ids": robot.get("marker_ids", []),
+                "markers_bev": robot.get("markers_bev", {}),
+                "disp_mm": round(robot_disp_mm, 1),
+                "conf": round(robot["conf"], 2),
+            },
+            "cans": rel_cans,
+            "can_in_pusher_gt": can_in_pusher_gt,
+            "target_in_pusher_gt": target_in_pusher_gt,
+            "events": events,
+        }
+
+
+# =====================================================================================================
+# 5) Visualisierung, Druckvorlage (ArUco) & Interaktive Kalibrierung
+# =====================================================================================================
+def render_overlay(bev_bgr: np.ndarray, geom: TableGeometry, state: dict[str, Any]) -> np.ndarray:
+    """Zeichnet Weltgitter, erkannte Dosen, Roboter-Pose, Schieber-Trichter, Knoechel-Zonen und Events ein."""
+    vis = bev_bgr.copy()
+
+    # 25-cm-Gitter
+    for mm_x in range(0, BEV_W + 1, 250):
+        cv2.line(vis, (mm_x, 0), (mm_x, BEV_H), (70, 90, 90), 1)
+    for mm_y in range(0, BEV_H + 1, 200):
+        cv2.line(vis, (0, mm_y), (BEV_W, mm_y), (70, 90, 90), 1)
+
+    # Tor-Beschriftungen
+    cv2.putText(vis, "TOR B (+0.75m)", (12, 395), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 0), 2)
+    cv2.putText(vis, "TOR A (-0.75m)", (BEV_W - 210, 395), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 0), 2)
+
+    # Dosen (auf Tisch-Basisebene h=0 gezeichnet -> zeigt Parallaxekorrektur!)
+    for name, c in state["cans"].items():
+        u, v = geom.world_to_bev_px(c["x_m"], c["y_m"], height_m=0.0)
+        col = CAN_BGR_DRAW.get(name, (255, 255, 255))
+        cv2.circle(vis, (int(u), int(v)), 38, col, 3)
+        cv2.circle(vis, (int(u), int(v)), 4, col, -1)
+        label = f"{name} ({c['x_m']:+.2f},{c['y_m']:+.2f})"
+        if "dist_front_m" in c:
+            label += f" d={c['dist_front_m']:.2f}m"
+        cv2.putText(vis, label, (int(u) - 70, max(24, int(v) - 46)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+
+    # Roboter + erkannte ArUco-Marker + Schieber-Trichter + Knoechel-Zonen
+    rob = state["robot"]
+    if rob is not None:
+        id_labels = {ARUCO_ID_LEFT: "0:L", ARUCO_ID_RIGHT: "1:R", ARUCO_ID_HEAD: "2:HEAD"}
+        for mid_key, pts in rob.get("markers_bev", {}).items():
+            mid_int = int(mid_key)
+            arr = np.asarray(pts, dtype=np.int32).reshape(4, 2)
+            col_m = (255, 0, 255) if mid_int == ARUCO_ID_HEAD else (0, 255, 0)
+            cv2.polylines(vis, [arr], True, col_m, 2)
+            ctr_m = arr.mean(axis=0).astype(int)
+            cv2.putText(vis, id_labels.get(mid_int, str(mid_int)), (ctr_m[0] - 28, ctr_m[1] + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col_m, 2)
+        ru, rv = geom.world_to_bev_px(rob["x_m"], rob["y_m"], height_m=0.0)
+        cv2.circle(vis, (int(ru), int(rv)), 12, (0, 255, 255), 3)
+        r_txt = f"ROBOT [{rob['mode']}] ({rob['x_m']:+.2f},{rob['y_m']:+.2f})"
+        if rob["yaw_deg"] is not None:
+            r_txt += f" yaw={rob['yaw_deg']:+.0f}deg"
+        if rob.get("head_pan_deg") is not None:
+            r_txt += f" pan={rob['head_pan_deg']:+.0f}deg"
+        if rob["yaw_deg"] is not None:
+            rad = math.radians(rob["yaw_deg"])
+            # Blickrichtungs-Pfeil (24 cm)
+            fx = rob["x_m"] + 0.24 * math.cos(rad)
+            fy = rob["y_m"] + 0.24 * math.sin(rad)
+            fu, fv = geom.world_to_bev_px(fx, fy, height_m=0.0)
+            cv2.arrowedLine(vis, (int(ru), int(rv)), (int(fu), int(fv)), (0, 255, 255), 3, tipLength=0.22)
+
+            # Schieber-Trichter (gruen: x in [0.085, 0.185], |y| <= 0.05) + Knoechel-Zonen (orange)
+            def _poly_robot(pts_rel: list[tuple[float, float]]) -> np.ndarray:
+                c_, s_ = math.cos(rad), math.sin(rad)
+                out_pts = []
+                for rx, ry in pts_rel:
+                    wx = rob["x_m"] + c_ * rx - s_ * ry
+                    wy = rob["y_m"] + s_ * rx + c_ * ry
+                    pu, pv = geom.world_to_bev_px(wx, wy, height_m=0.0)
+                    out_pts.append([int(pu), int(pv)])
+                return np.array(out_pts, dtype=np.int32)
+
+            funnel = _poly_robot([(0.085, -0.045), (0.185, -0.055), (0.185, 0.055), (0.085, 0.045)])
+            kn_left = _poly_robot([(0.0, 0.055), (0.16, 0.055), (0.16, 0.13), (0.0, 0.13)])
+            kn_right = _poly_robot([(0.0, -0.13), (0.16, -0.13), (0.16, -0.055), (0.0, -0.055)])
+            cv2.polylines(vis, [funnel], True, (0, 255, 0), 2)
+            cv2.polylines(vis, [kn_left], True, (0, 140, 255), 2)
+            cv2.polylines(vis, [kn_right], True, (0, 140, 255), 2)
+        cv2.putText(vis, r_txt, (max(10, int(ru) - 140), max(28, int(rv) - 85)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+    # Event-Banner oben links
+    y_ev = 32
+    for ev in state["events"]:
+        col = (0, 255, 0) if ev["type"] == "target_can_captured" else (0, 60, 255)
+        cv2.putText(vis, f"EVENT: {ev}", (14, y_ev), cv2.FONT_HERSHEY_SIMPLEX, 0.65, col, 2)
+        y_ev += 28
+    return vis
+
+
+def generate_aruco_printable(out_path: Path, dpi: int = 300) -> Path:
+    """Erzeugt eine A4-Druckvorlage (300 DPI) mit ArUco-Markern (ID 0: Rumpf, ID 1: Kopf) in 35/45/55 mm."""
+    aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    # 180 x 120 mm kompaktes Druckblatt (passt sicher auf A4 bei 100 % Skalierung!)
+    px_per_mm = dpi / 25.4
+    W = int(round(180 * px_per_mm))
+    H = int(round(130 * px_per_mm))
+    canvas = np.full((H, W, 3), 255, dtype=np.uint8)
+
+    cv2.putText(
+        canvas,
+        "HexaPush Overhead-Orakel: ArUco DICT_4X4_50 (100% drucken, nicht skalieren!)",
+        (int(10 * px_per_mm), int(12 * px_per_mm)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.1,
+        (0, 0, 0),
+        3,
+    )
+    cv2.putText(
+        canvas,
+        "Pfeil VORNE muss exakt nach vorn (Richtung Schieber-Draehte) zeigen. Weissen Rand (~5 mm) stehen lassen!",
+        (int(10 * px_per_mm), int(20 * px_per_mm)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        (40, 40, 40),
+        2,
+    )
+
+    specs = [
+        (0, 45, 18, 36, "ID 0: RUMPF (45 mm, Empfohlen)"),
+        (0, 35, 82, 36, "ID 0: RUMPF (35 mm, Kompakt)"),
+        (1, 25, 134, 36, "ID 1: KOPF (25 mm, opt.)"),
+    ]
+    for marker_id, size_mm, x_mm, y_mm, title in specs:
+        sz_px = int(round(size_mm * px_per_mm))
+        pad_px = int(round(6 * px_per_mm))
+        x0 = int(round(x_mm * px_per_mm))
+        y0 = int(round(y_mm * px_per_mm))
+        # Schnitt-Rahmen inkl. weisser Ruhezone
+        cv2.rectangle(canvas, (x0 - pad_px, y0 - pad_px - int(8 * px_per_mm)), (x0 + sz_px + pad_px, y0 + sz_px + pad_px), (160, 160, 160), 2)
+        # Pfeil "VORNE ^"
+        cx = x0 + sz_px // 2
+        cv2.arrowedLine(canvas, (cx, y0 - int(2 * px_per_mm)), (cx, y0 - int(11 * px_per_mm)), (0, 0, 220), 4, tipLength=0.45)
+        cv2.putText(canvas, "VORNE", (cx + int(3 * px_per_mm), y0 - int(4 * px_per_mm)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 220), 2)
+
+        marker = cv2.aruco.generateImageMarker(aruco_dict, marker_id, sz_px)
+        canvas[y0 : y0 + sz_px, x0 : x0 + sz_px] = cv2.cvtColor(marker, cv2.COLOR_GRAY2BGR)
+        cv2.putText(canvas, title, (x0 - pad_px, y0 + sz_px + pad_px + int(7 * px_per_mm)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 2)
+
+    # 100-mm-Kontrolllineal unten
+    ry = int(114 * px_per_mm)
+    rx0 = int(18 * px_per_mm)
+    rx1 = int(118 * px_per_mm)
+    cv2.line(canvas, (rx0, ry), (rx1, ry), (0, 0, 0), 4)
+    for mm in range(0, 101, 10):
+        tx = int(round((18 + mm) * px_per_mm))
+        tick = int(4 * px_per_mm) if mm % 50 == 0 else int(2 * px_per_mm)
+        cv2.line(canvas, (tx, ry - tick), (tx, ry + tick), (0, 0, 0), 3)
+    cv2.putText(canvas, "Kontrollmass: exakt 100 mm (10 cm)", (rx1 + int(5 * px_per_mm), ry + int(2 * px_per_mm)), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 2)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), canvas)
+    return out_path
+
+
+def run_interactive_calibration(calib_path: Path, calib: OverheadCalib) -> OverheadCalib:
+    """Interaktive 4-Ecken-Kalibrierung per Mausklick auf dem Live-Bild der USB-Kamera."""
+    with FlickerFreeCamera(calib, threaded=False) as cam:
+        frm = cam.grab_clean()
+
+    pts: list[list[float]] = []
+    names = [
+        "1/4: Innenecke OBEN-LINKS (Tor B, -Y)",
+        "2/4: Innenecke OBEN-RECHTS (Tor A, -Y)",
+        "3/4: Innenecke UNTEN-RECHTS (Tor A, +Y)",
+        "4/4: Innenecke UNTEN-LINKS (Tor B, +Y)",
+    ]
+    win = "HexaPush Overhead Kalibrierung (4 Innenecken anklicken, R=Reset, ESC=Abbruch)"
+
+    def on_click(event: int, x: int, y: int, _flags: int, _param: Any) -> None:
+        if event == cv2.EVENT_LBUTTONDOWN and len(pts) < 4:
+            pts.append([float(x), float(y)])
+
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback(win, on_click)
+    while True:
+        vis = frm.copy()
+        for i, p in enumerate(pts):
+            cv2.circle(vis, (int(p[0]), int(p[1])), 7, (0, 255, 0), -1)
+            cv2.putText(vis, str(i + 1), (int(p[0]) + 8, int(p[1]) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        if len(pts) >= 2:
+            cv2.polylines(vis, [np.array(pts, dtype=np.int32)], len(pts) == 4, (0, 255, 255), 2)
+        prompt = names[len(pts)] if len(pts) < 4 else "Fertig! ENTER zum Speichern, R zum Neu-Klicken"
+        cv2.putText(vis, prompt, (18, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2)
+        cv2.imshow(win, vis)
+        key = cv2.waitKey(30) & 0xFF
+        if key == 27:
+            cv2.destroyAllWindows()
+            raise SystemExit("Kalibrierung abgebrochen.")
+        if key in (ord("r"), ord("R")):
+            pts.clear()
+        if key in (13, 10, 32) and len(pts) == 4:
+            break
+    cv2.destroyAllWindows()
+    calib.raw_corners_px = pts
+    calib.save(calib_path)
+    return calib
+
+
+# =====================================================================================================
+# 6) HTTP-JSON-Dienst (`overhead_v1`) mit Zeitstempel-Ringpuffer (`?t=` fuer |dt| <= 60 ms)
+# =====================================================================================================
+def format_api_snapshot(
+    state: dict[str, Any],
+    query_t: float | None = None,
+    now_t: float | None = None,
+) -> dict[str, Any]:
+    """Konvertiert einen internen Orakel-Zustand in das stabile `overhead_v1`-HTTP-JSON-Schema.
+
+    Konvention (identisch zu MuJoCo `sim/hexapush_sim.py`, ungespiegelt im physischen Tischrahmen):
+    - `world_frame = "raw_goal_b_plus_x"`: Mitte (0, 0), Tor A = (-0.75, 0), Tor B = (+0.75, 0), +Z nach oben.
+    - `robot_xy_yaw`: `[x_m, y_m, yaw_rad]` (yaw in Radiant, 0 = +X Richtung Tor B, CCW positiv) oder `null`.
+    - `cans_xy`: Liste der Laenge 4 in fester Reihenfolge `[red, green, blue, yellow]` (`[x_m, y_m]` oder `null`).
+    """
+    t_now = time.time() if now_t is None else float(now_t)
+    t_cap = float(state["timestamp"])
+    rob = state.get("robot")
+    robot_xy_yaw: list[float] | None = None
+    robot_yaw_deg: float | None = None
+    robot_mode: str | None = None
+    head_pan_deg: float | None = None
+    markers_seen: list[int] = []
+    gt_valid = False
+
+    if rob is not None:
+        robot_mode = str(rob.get("mode", ""))
+        markers_seen = [int(m) for m in rob.get("marker_ids", [])]
+        head_pan_deg = rob.get("head_pan_deg")
+        if rob.get("yaw_deg") is not None:
+            robot_yaw_deg = float(rob["yaw_deg"])
+            robot_xy_yaw = [
+                round(float(rob["x_m"]), 4),
+                round(float(rob["y_m"]), 4),
+                round(math.radians(robot_yaw_deg), 5),
+            ]
+        # Roboter-Pose gilt als vollwertige Grundwahrheit, sobald mindestens ein fester Rumpf-Marker (L/R) sitzt
+        gt_valid = robot_mode in ("aruco_lr", "aruco_l", "aruco_r")
+
+    cans_dict = state.get("cans", {})
+    cans_xy: list[list[float] | None] = []
+    cans_valid: list[bool] = []
+    can_in_pusher: list[bool] = []
+    for name in CAN_NAMES:
+        c = cans_dict.get(name)
+        if c is None:
+            cans_xy.append(None)
+            cans_valid.append(False)
+            can_in_pusher.append(False)
+        else:
+            cans_xy.append([round(float(c["x_m"]), 4), round(float(c["y_m"]), 4)])
+            cans_valid.append(True)
+            can_in_pusher.append(bool(c.get("in_pusher_funnel", False)))
+
+    dt_ms = None if query_t is None else round((t_cap - float(query_t)) * 1000.0, 2)
+    return {
+        "schema": OVERHEAD_API_SCHEMA,
+        "world_frame": "raw_goal_b_plus_x",
+        "step": int(state.get("step", 0)),
+        "t_capture": round(t_cap, 4),
+        "age_ms": round((t_now - t_cap) * 1000.0, 2),
+        "dt_ms": dt_ms,
+        "robot_xy_yaw": robot_xy_yaw,
+        "robot_yaw_deg": None if robot_yaw_deg is None else round(robot_yaw_deg, 2),
+        "robot_mode": robot_mode,
+        "gt_valid": gt_valid,
+        "head_pan_deg": None if head_pan_deg is None else round(float(head_pan_deg), 2),
+        "markers_seen": markers_seen,
+        "cans_xy": cans_xy,
+        "cans_valid": cans_valid,
+        "can_in_pusher": can_in_pusher,
+        "goals_xy": [[-HALF_X, 0.0], [HALF_X, 0.0]],
+        "events": list(state.get("events", [])),
+    }
+
+
+class OverheadHistory:
+    """Thread-sicherer Ringpuffer der letzten Orakel-Aufnahmen (~10 s) fuer zeitsynchrone HTTP-Abfragen."""
+
+    def __init__(self, maxlen: int = 160, event_maxlen: int = 1000):
+        self._lock = threading.Lock()
+        self._states: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._events: deque[dict[str, Any]] = deque(maxlen=event_maxlen)
+        self._started_at = time.time()
+        self._fps_ema: float = 0.0
+        self._last_t: float | None = None
+
+    def push(self, state: dict[str, Any]) -> None:
+        t_cap = float(state["timestamp"])
+        with self._lock:
+            if self._last_t is not None and t_cap > self._last_t:
+                inst = 1.0 / (t_cap - self._last_t)
+                self._fps_ema = inst if self._fps_ema <= 0.0 else (0.8 * self._fps_ema + 0.2 * inst)
+            self._last_t = t_cap
+            self._states.append(state)
+            for ev in state.get("events", []):
+                rec = dict(ev)
+                rec["t_capture"] = round(t_cap, 4)
+                rec["step"] = int(state.get("step", 0))
+                self._events.append(rec)
+
+    def get_state(self, query_t: float | None = None, now_t: float | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            if not self._states:
+                return None
+            if query_t is None:
+                chosen = self._states[-1]
+            else:
+                q = float(query_t)
+                chosen = min(self._states, key=lambda s: abs(float(s["timestamp"]) - q))
+        return format_api_snapshot(chosen, query_t=query_t, now_t=now_t)
+
+    def get_events(self, since_t: float = 0.0) -> list[dict[str, Any]]:
+        s = float(since_t)
+        with self._lock:
+            return [ev for ev in self._events if float(ev["t_capture"]) > s]
+
+    def health(self) -> dict[str, Any]:
+        with self._lock:
+            n = len(self._states)
+            last = self._states[-1] if n else None
+            fps = self._fps_ema
+        return {
+            "ok": last is not None,
+            "schema": OVERHEAD_API_SCHEMA,
+            "frames_buffered": n,
+            "fps": round(fps, 2),
+            "age_ms": None if last is None else round((time.time() - float(last["timestamp"])) * 1000.0, 2),
+            "uptime_s": round(time.time() - self._started_at, 1),
+        }
+
+
+def start_overhead_http_server(
+    history: OverheadHistory,
+    host: str = DEFAULT_HTTP_HOST,
+    port: int = DEFAULT_HTTP_PORT,
+    on_reset: Any = None,
+) -> ThreadingHTTPServer:
+    """Startet einen nicht-blockierenden HTTP-JSON-Server (`GET /health`, `/state`, `/state?t=...`, `/events`, `/reset`)."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if parsed.path == "/health":
+                self._send_json(200, history.health())
+                return
+            if parsed.path in ("/", "/state"):
+                query_t: float | None = None
+                if "t" in qs and qs["t"]:
+                    try:
+                        query_t = float(qs["t"][0])
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid t parameter"})
+                        return
+                snap = history.get_state(query_t=query_t)
+                if snap is None:
+                    self._send_json(503, {"error": "oracle warming up", "schema": OVERHEAD_API_SCHEMA})
+                    return
+                self._send_json(200, snap)
+                return
+            if parsed.path == "/events":
+                since_t = 0.0
+                if "since_t" in qs and qs["since_t"]:
+                    try:
+                        since_t = float(qs["since_t"][0])
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid since_t parameter"})
+                        return
+                self._send_json(200, {"schema": OVERHEAD_API_SCHEMA, "events": history.get_events(since_t=since_t)})
+                return
+            if parsed.path == "/reset":
+                tc = None
+                if "target_can" in qs and qs["target_can"]:
+                    try:
+                        tc = int(qs["target_can"][0])
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid target_can"})
+                        return
+                if on_reset is not None:
+                    on_reset(tc)
+                self._send_json(200, {"ok": True, "target_can": tc})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/reset":
+                qs = parse_qs(parsed.query)
+                tc = int(qs["target_can"][0]) if "target_can" in qs and qs["target_can"] else None
+                if on_reset is not None:
+                    on_reset(tc)
+                self._send_json(200, {"ok": True, "target_can": tc})
+                return
+            self._send_json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer((host, int(port)), _Handler)
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    return server
+
+
+# =====================================================================================================
+# 7) High-Level Klasse & CLI
+# =====================================================================================================
+class OverheadOracle:
+    """Direkt einbindbare Echtzeit-Orakel-Klasse fuer `live_fsm.py`, `live_scan.py` oder Standalone-CLI."""
+
+    def __init__(
+        self,
+        calib: OverheadCalib | None = None,
+        calib_path: Path = DEFAULT_CALIB_PATH,
+        target_can_id: int = 0,
+        threaded: bool = True,
+    ):
+        self.calib = OverheadCalib.load(calib_path) if calib is None else calib
+        self.geom = TableGeometry(self.calib)
+        self.tracker = OracleTracker(target_can_id=target_can_id)
+        self.cam = FlickerFreeCamera(self.calib, threaded=threaded)
+        self._aruco_seen = False
+
+    def open(self) -> None:
+        self.cam.open()
+
+    def close(self) -> None:
+        self.cam.close()
+
+    def __enter__(self) -> "OverheadOracle":
+        self.open()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def analyze_raw(self, raw_bgr: np.ndarray, timestamp: float | None = None) -> tuple[dict[str, Any], np.ndarray]:
+        """Analysiert ein Rohbild (z. B. offline oder frisch von der Kamera) -> `(state_dict, bev_bgr)`."""
+        bev = self.geom.warp_bev(raw_bgr)
+        cans = detect_cans_bev(bev, self.geom)
+        # Sobald ArUco einmal eingerastet ist, bei kurzen Aussetzern nicht auf Rand-Stoerobjekte teleportieren
+        robot = detect_robot_bev(bev, self.geom, cans, allow_fallback=not self._aruco_seen)
+        if robot is not None and str(robot.get("mode", "")).startswith("aruco"):
+            self._aruco_seen = True
+        state = self.tracker.update(robot, cans, timestamp=timestamp)
+        return state, bev
+
+    def step(self) -> tuple[dict[str, Any], np.ndarray]:
+        """Nimmt ein flackerfreies Live-Bild auf und liefert `(state_dict, bev_bgr)`."""
+        raw = self.cam.grab_clean()
+        return self.analyze_raw(raw)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="HexaPush USB-Deckenkamera-Orakel (Echtzeit-Pose & Kollisionen)")
+    ap.add_argument("--calib", type=Path, default=DEFAULT_CALIB_PATH, help="Pfad zur Kalibrier-JSON")
+    ap.add_argument("--cam", type=int, default=None, help="USB-Kamera-Index (Standard aus Kalibrierung: 1)")
+    ap.add_argument("--exposure", type=float, default=None, help="Manuelle Belichtung (Standard: -8.0)")
+    ap.add_argument("--target-can", type=int, default=0, help="Zieldose 0=rot, 1=gruen, 2=blau, 3=gelb")
+    ap.add_argument("--once", action="store_true", help="Einzelmessung als JSON ausgeben und beenden")
+    ap.add_argument("--image", type=Path, default=None, help="Offline-Test auf gespeichertem Rohbild statt Live-Kamera")
+    ap.add_argument("--save-vis", type=Path, default=None, help="Annotierte Draufsicht als Bild speichern")
+    ap.add_argument("--preview", action="store_true", help="Live-Vorschaufenster mit Overlay (Q zum Beenden)")
+    ap.add_argument("--serve", action="store_true", help="Lokalen HTTP-JSON-Dienst starten (overhead_v1 fuer live_fsm/live_scan)")
+    ap.add_argument("--host", type=str, default=DEFAULT_HTTP_HOST, help=f"HTTP-Bind-Adresse (Standard: {DEFAULT_HTTP_HOST})")
+    ap.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT, help=f"HTTP-Port (Standard: {DEFAULT_HTTP_PORT})")
+    ap.add_argument("--log", type=Path, default=None, help="Kontinuierlich als JSONL mitloggen")
+    ap.add_argument("--hz", type=float, default=12.0, help="Abtastrate in Hz (Standard: 12.0 fuer <=50 ms Sync)")
+    ap.add_argument("--duration", type=float, default=0.0, help="Begrenzte Laufzeit in Sekunden (0 = unbegrenzt)")
+    ap.add_argument("--calibrate", action="store_true", help="Interaktive 4-Ecken-Kalibrierung starten")
+    ap.add_argument("--make-aruco", type=Path, default=None, help="ArUco-Druckvorlage erzeugen (PNG, 300 DPI)")
+    args = ap.parse_args(argv)
+
+    if args.make_aruco is not None:
+        out = generate_aruco_printable(args.make_aruco)
+        print(f"ArUco-Druckvorlage gespeichert: {out}")
+        return 0
+
+    calib = OverheadCalib.load(args.calib)
+    if args.cam is not None:
+        calib.camera_index = int(args.cam)
+    if args.exposure is not None:
+        calib.exposure = float(args.exposure)
+    if not args.calib.exists() and not args.calibrate:
+        calib.save(args.calib)
+
+    if args.calibrate:
+        run_interactive_calibration(args.calib, calib)
+        print(f"Kalibrierung gespeichert: {args.calib}")
+        return 0
+
+    if args.image is not None:
+        raw = cv2.imread(str(args.image))
+        if raw is None:
+            raise SystemExit(f"Konnte Bild nicht lesen: {args.image}")
+        oracle = OverheadOracle(calib=calib, target_can_id=args.target_can, threaded=False)
+        state, bev = oracle.analyze_raw(raw)
+        print(json.dumps(state, indent=2, ensure_ascii=False))
+        if args.save_vis is not None:
+            args.save_vis.parent.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(args.save_vis), render_overlay(bev, oracle.geom, state))
+        return 0
+
+    with OverheadOracle(calib=calib, target_can_id=args.target_can, threaded=not args.once) as oracle:
+        if args.once:
+            state, bev = oracle.step()
+            print(json.dumps(state, indent=2, ensure_ascii=False))
+            if args.save_vis is not None:
+                args.save_vis.parent.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(args.save_vis), render_overlay(bev, oracle.geom, state))
+            return 0
+
+        history = OverheadHistory()
+        http_server: ThreadingHTTPServer | None = None
+        if args.serve:
+            def _on_reset(tc: int | None) -> None:
+                if tc is not None and 0 <= tc < len(CAN_NAMES):
+                    oracle.tracker.target_can_id = tc
+                oracle.tracker.reset()
+
+            http_server = start_overhead_http_server(history, host=args.host, port=args.port, on_reset=_on_reset)
+            actual_port = http_server.server_address[1]
+            print(
+                f"Overhead-Orakel HTTP-Server bereit: http://{args.host}:{actual_port}/state  "
+                f"(Schema: {OVERHEAD_API_SCHEMA}, ?t=<unix_s>, /events, /health)",
+                flush=True,
+            )
+
+        log_fh = None
+        if args.log is not None:
+            args.log.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = args.log.open("a", encoding="utf-8")
+
+        dt = 1.0 / max(0.5, float(args.hz))
+        t_start = time.monotonic()
+        try:
+            while True:
+                t0 = time.monotonic()
+                state, bev = oracle.step()
+                history.push(state)
+                if log_fh is not None:
+                    log_fh.write(json.dumps(format_api_snapshot(state), ensure_ascii=False) + "\n")
+                    log_fh.flush()
+                if state["events"]:
+                    print(f"[{state['step']:04d}] EVENTS: {state['events']}", flush=True)
+                elif (args.log is not None or args.serve) and state["step"] % 25 == 1:
+                    r = state["robot"]
+                    r_s = None if r is None else f"{r['mode']} ({r['x_m']:+.2f},{r['y_m']:+.2f}) yaw={r['yaw_deg']} pan={r['head_pan_deg']}"
+                    print(f"[{state['step']:04d}] robot={r_s} cans={list(state['cans'].keys())}", flush=True)
+
+                if args.preview:
+                    vis = render_overlay(bev, oracle.geom, state)
+                    cv2.imshow("HexaPush Overhead-Orakel (Q = Ende)", cv2.resize(vis, (1125, 600)))
+                    if (cv2.waitKey(1) & 0xFF) in (ord("q"), ord("Q"), 27):
+                        break
+                if args.duration > 0.0 and (time.monotonic() - t_start) >= args.duration:
+                    break
+                sleep_s = dt - (time.monotonic() - t0)
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if http_server is not None:
+                http_server.shutdown()
+                http_server.server_close()
+            if log_fh is not None:
+                log_fh.close()
+            if args.preview:
+                cv2.destroyAllWindows()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
