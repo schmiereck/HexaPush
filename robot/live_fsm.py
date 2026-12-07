@@ -15,6 +15,10 @@ Dose im Schieber und FSM-STOP, oder `--steps` erreicht) `--release-steps` x BACK
 zwischen den Toren, Blick auf Tor B. `--home-only` faehrt nur den Heimweg (Roboter steht irgendwo).
 Hat die FSM-`.npz` eine Tabelle `amount` (Schrittmenge, z. B. Heim-FSM h4), wird eine Lauf-/Drehaktion
 `amount[state, port] * amount_unit_cycles` Gangzyklen lang gehalten statt genau einem (`--hold` = 1 Zyklus).
+Optional `--overhead URL` (z. B. http://127.0.0.1:5560): Deckenkamera-Orakel (robot/overhead_oracle.py --serve,
+overhead_v1) je Schritt zur Bildzeit abfragen und als gt_* in die Episode schreiben, Ereignisse als
+<episode>.overhead.jsonl, Zusammenfassung (Posen, Heimweg-Restfehler, Fremddosen, Gesamtdrehung) als overhead_summary.
+Reine Messung: das Orakel geht nie in Code, Sicherheitsbits oder Aktionswahl ein; faellt es aus, laeuft der Lauf weiter.
 Optional `--gru`: NetResearchs GRU-Planer schlaegt parallel eine Aktion vor (nur aufgezeichnet, nie ausgefuehrt).
 
 `--dry-run` faehrt NICHT: der Roboter steht, alles andere (Kamera, Code, FSM, Aufnahme) laeuft.
@@ -43,6 +47,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH_ROOT))
 
 from robot.episode_io import EpisodeRecorder
+from robot.overhead_client import OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
 from sim.retina import extract_retina_v1
 from sim.safety_detector import (
@@ -200,6 +205,8 @@ def main() -> None:
     ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
     ap.add_argument("--home-without-capture", action="store_true",
                     help="Heimweg auch, wenn die Dose bis --steps nicht gefangen wurde (Standard: dann Ende, Lauf 19)")
+    ap.add_argument("--overhead", default=None, metavar="URL",
+                    help="Deckenkamera-Orakel (overhead_v1), z. B. http://127.0.0.1:5560; nur Messung, nie Steuerung")
     args = ap.parse_args()
     if args.home_only and args.home_npz is None:
         ap.error("--home-only braucht --home-npz")
@@ -253,6 +260,16 @@ def main() -> None:
     gru_acts: list[int] = []
     frames_bgr: list[np.ndarray] = []
 
+    overhead = None
+    snaps: list[dict | None] = []
+    tilts: list[float] = []
+    t_wall0 = time.time()
+    if args.overhead:
+        overhead = OverheadClient(args.overhead)
+        h = overhead.health()
+        print(f"[live_fsm] Deckenkamera: {'bereit ' + json.dumps(h) if h else 'NICHT erreichbar (Lauf geht ohne)'}")
+        overhead.reset(args.task // 2)
+
     bridge = RaspClawsHardwareBridge(host=args.host)
     prev_exec = ACTION_STOP
     prev_exec_gru = 13
@@ -262,6 +279,8 @@ def main() -> None:
         for step in range(total_steps):
             step_t0 = time.monotonic()
             rgb, frame_age = bridge.capture_rgb()
+            if overhead is not None:   # nur Messung: der Schnappschuss geht nirgends in die Steuerung
+                snaps.append(overhead.state(time.time() - float(frame_age or 0.0)))
             fovea, periph = extract_retina_v1(rgb)
             pan_deg, tilt_deg = bridge.head_angles_deg()
             sb, _ = tracker.update(fovea, periph, pan_deg, tilt_deg, prev_action_id=prev_exec, frame_age_sec=frame_age)
@@ -361,6 +380,7 @@ def main() -> None:
 
             last = quit_req or step + 1 == total_steps
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
+            tilts.append(float(tilt_deg))
             codes.append(code)
             phases.append(phase_in)
             mirrors.append(mirror_in)
@@ -437,6 +457,21 @@ def main() -> None:
         mirror=np.asarray(mirrors, bool),
         home_npz=np.asarray(str(args.home_npz) if args.home_npz is not None else ""),
     )
+    if overhead is not None and snaps:
+        n = len(phases)
+        if len(snaps) > n:      # Abbruch zwischen Bild und Aufzeichnung
+            snaps = snaps[:n]
+        oa = overhead_arrays(snaps, tilts[:len(snaps)])
+        final = overhead.state()
+        summ = overhead_summarize(overhead_arrays(snaps + [final], tilts[:len(snaps)] + [tilts[-1] if tilts else 0.0]),
+                                  phases[:len(snaps)] + [phases[len(snaps) - 1]], args.task)
+        payload.update(oa, overhead_summary=np.asarray(json.dumps(summ)), overhead_url=np.asarray(args.overhead),
+                       gt_head_tilt_source=np.asarray("commanded"))
+        print(f"[live_fsm] Deckenkamera: {json.dumps(summ)}")
+        evs = overhead.events(t_wall0)
+        ev_path = npz_path.with_suffix(".overhead.jsonl")
+        ev_path.write_text("".join(json.dumps(e) + "\n" for e in evs), encoding="utf-8")
+        print(f"[live_fsm] {len(evs)} Ereignisse -> {ev_path}")
     np.savez_compressed(npz_path, **payload)
     if args.mirror == "alternate" and mirrors and not args.dry_run:
         args.out_dir.mkdir(parents=True, exist_ok=True)
