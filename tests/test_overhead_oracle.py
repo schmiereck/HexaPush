@@ -99,7 +99,7 @@ def test_aruco_3marker_fusion_and_fallbacks() -> None:
 
 
 def test_oracle_tracker_collision_knuckle_and_capture_events() -> None:
-    tracker = OracleTracker(target_can_id=0, bump_thresh_m=0.010)
+    tracker = OracleTracker(target_can_id=0, bump_thresh_m=0.010, target_bump_thresh_m=0.010, confirm_frames=1)
     robot = {"mode": "aruco", "x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0, "head_pan_deg": 0.0, "conf": 1.0}
 
     # Schritt 1: Initialzustand (rot am linken Vorderbein, blau als Fremddose voraus)
@@ -146,7 +146,7 @@ def test_http_serve_state_timestamp_sync_and_events() -> None:
     from urllib.request import urlopen
 
     hist = OverheadHistory(maxlen=32)
-    tracker = OracleTracker(target_can_id=0, bump_thresh_m=0.01)
+    tracker = OracleTracker(target_can_id=0, bump_thresh_m=0.01, confirm_frames=1)
     r1 = {"mode": "aruco_lr", "x_m": 0.10, "y_m": -0.05, "yaw_deg": 90.0, "head_pan_deg": 12.5, "marker_ids": [0, 1, 2], "conf": 1.0}
     s1 = tracker.update(r1, {"red": {"x_m": 0.25, "y_m": 0.00}, "blue": {"x_m": -0.10, "y_m": 0.10}}, timestamp=1000.000)
     s2 = tracker.update(r1, {"red": {"x_m": 0.25, "y_m": 0.00}, "blue": {"x_m": -0.13, "y_m": 0.10}}, timestamp=1000.080)
@@ -217,3 +217,64 @@ def test_wall_near_signs_and_fallback_suppression() -> None:
         timestamp=1.3,
     )
     assert not any(e["type"] == "wall_near" for e in s_fb["events"])
+
+
+def test_template_matcher_recovers_broken_border_id0() -> None:
+    """Simuliert den echten Lauf-47-Fall: ID 0 (Links) hat eine 8-mm-Luecke im weissen Rand auf schwarzem Grund.
+    `cv2.aruco` scheitert an der offenen Kontur, das Prior-Template-Matching ueber ID 2 (Kopf) rettet ID 0 exakt."""
+    calib = OverheadCalib(
+        camera_height_m=100.0,
+        aruco_lr_half_span_m=0.0725,
+        aruco_head_x_offset_m=-0.015,
+        aruco_marker_yaw_offset_deg=0.0,
+    )
+    geom = TableGeometry(calib)
+    aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+
+    # Dunkler Roboter-Hintergrund (V=20), Kopf-Marker ID 2 mit intaktem weissem Rand, ID 0 mit 10-mm-Luecke im Rand!
+    bev = np.full((BEV_H, BEV_W, 3), 20, dtype=np.uint8)
+    m2 = cv2.rotate(cv2.aruco.generateImageMarker(aruco_dict, 2, 60), cv2.ROTATE_90_COUNTERCLOCKWISE)
+    m2_w = cv2.copyMakeBorder(m2, 6, 6, 6, 6, cv2.BORDER_CONSTANT, value=240)
+    u2, v2 = geom.world_to_bev_px(-0.015, 0.0, height_m=0.0)
+    bev[int(v2 - 36) : int(v2 + 36), int(u2 - 36) : int(u2 + 36)] = cv2.cvtColor(m2_w, cv2.COLOR_GRAY2BGR)
+
+    m0 = cv2.rotate(cv2.aruco.generateImageMarker(aruco_dict, 0, 60), cv2.ROTATE_90_COUNTERCLOCKWISE)
+    m0_w = cv2.copyMakeBorder(m0, 6, 6, 6, 6, cv2.BORDER_CONSTANT, value=240)
+    # 12-px-Luecke oben rechts in den weissen Rand schneiden -> bricht cv2.aruco Kontur komplett!
+    m0_w[:12, -16:] = 20
+    u0, v0 = geom.world_to_bev_px(0.0, +0.0725, height_m=0.0)
+    bev[int(v0 - 36) : int(v0 + 36), int(u0 - 36) : int(u0 + 36)] = cv2.cvtColor(m0_w, cv2.COLOR_GRAY2BGR)
+
+    # Gegenprobe: reines cv2.aruco darf ID 0 nicht direkt finden
+    det = cv2.aruco.ArucoDetector(aruco_dict, cv2.aruco.DetectorParameters())
+    _, raw_ids, _ = det.detectMarkers(cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY))
+    assert raw_ids is not None and 2 in raw_ids.flatten().tolist() and 0 not in raw_ids.flatten().tolist()
+
+    # Unser Prior-gestuetztes _detect_aruco_robot muss ID 0 trotzdem retten -> aruco_l (gt_valid=True)!
+    pose = _detect_aruco_robot(bev, geom)
+    assert pose is not None
+    assert pose["mode"] == "aruco_l"
+    assert 0 in pose["marker_ids"] and 0 in pose["template_ids"]
+    assert abs(pose["x_m"] - 0.0) < 0.008
+    assert abs(pose["y_m"] - 0.0) < 0.008
+    assert abs(pose["yaw_deg"] - 0.0) < 2.0
+
+
+def test_can_bump_hysteresis_rejects_flicker() -> None:
+    """Stehende gelbe Dose mit 1-Frame-Flimmern (11 mm) darf KEIN foreign_can_bumped ausloesen;
+    echter Schub (>=15 mm ueber 2 Frames) muss genau einmal ausloesen."""
+    tracker = OracleTracker(target_can_id=0, bump_thresh_m=0.015, confirm_frames=2)
+    robot = {"mode": "aruco_lr", "x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0, "marker_ids": [0, 1, 2], "conf": 1.0}
+
+    # 1) Ausgangslage + 1-Frame-Ausreisser (+11 mm und +17 mm fuer nur 1 Frame -> zurueck)
+    for t, dx in [(1.0, 0.0), (1.1, 0.011), (1.2, 0.0), (1.3, 0.017), (1.4, 0.001)]:
+        st = tracker.update(robot, {"yellow": {"x_m": -0.40 + dx, "y_m": -0.25}}, timestamp=t)
+        assert not any(e["type"] == "foreign_can_bumped" for e in st["events"])
+
+    # 2) Echter Schub (+22 mm) fuer 2 Frames in Folge -> genau 1 Event bei Frame 2, keins bei Frame 3!
+    s_b1 = tracker.update(robot, {"yellow": {"x_m": -0.378, "y_m": -0.25}}, timestamp=1.5)
+    assert not any(e["type"] == "foreign_can_bumped" for e in s_b1["events"])
+    s_b2 = tracker.update(robot, {"yellow": {"x_m": -0.377, "y_m": -0.25}}, timestamp=1.6)
+    assert sum(1 for e in s_b2["events"] if e["type"] == "foreign_can_bumped" and e["can"] == "yellow") == 1
+    s_b3 = tracker.update(robot, {"yellow": {"x_m": -0.377, "y_m": -0.25}}, timestamp=1.7)
+    assert not any(e["type"] == "foreign_can_bumped" for e in s_b3["events"])

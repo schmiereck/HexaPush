@@ -374,14 +374,13 @@ def detect_cans_bev(bev_bgr: np.ndarray, geom: TableGeometry) -> dict[str, dict[
         & (V >= 32)
     ).astype(np.uint8) * 255
 
-    # 2) BLAU / CYAN: gemessen LAB=[219, 95, 119], HSV=[89, 125, 233], B-R=+111!
+    # 2) BLAU / CYAN: im Hellen cyan-blau (LAB b~119, H~89), im Schatten tiefblau (LAB a~134, b~88, H~104)!
     mask_blue = (
-        (b <= 130)
-        & (a <= 118)
+        (b <= 128)
         & (H >= 75)
         & (H <= 135)
         & (S >= 38)
-        & (V >= 45)
+        & (V >= 40)
         & (B.astype(np.int16) - R.astype(np.int16) >= 22)
     ).astype(np.uint8) * 255
 
@@ -500,11 +499,144 @@ def _marker_pose_world(
     return float(xc), float(yc), float(yaw_deg)
 
 
-def _detect_aruco_robot(bev_bgr: np.ndarray, geom: TableGeometry) -> dict[str, Any] | None:
-    """3-Marker-ArUco-Fusion (DICT_4X4_50): ID 0 = Kopf, ID 1 = Rumpf Links, ID 2 = Rumpf Rechts.
+def _template_match_marker(
+    gray: np.ndarray,
+    aruco_dict: Any,
+    marker_id: int,
+    prior_u: float,
+    prior_v: float,
+    prior_rot_deg: float | None,
+    mask_polys: list[np.ndarray],
+    marker_size_mm: int = 60,
+    search_radius_mm: int = 165,
+    angle_half_range_deg: float = 75.0,
+    min_score: float = 0.65,
+) -> tuple[np.ndarray, float] | None:
+    """Prior-gestuetztes, lueckentolerantes Rotations-Template-Matching fuer einen fehlenden ArUco-Marker.
 
-    Nutzt sowohl Roh-Graubild als auch schattenaufgehelltes CLAHE-Bild, damit auch Marker im Lampenschatten
-    zuverlaessig gelesen werden (erfordert ~5-8 mm weissen Rand um das schwarze Marker-Quadrat).
+    Findet einen 60x60-mm-Marker auch dann zuverlaessig, wenn ein weisser Randstreifen an einer Ecke eine
+    kleine Luecke hat oder ein Kabel den Rand anschneidet (wo `cv2.aruco.findContours` scheitert).
+    Liefert `(corners_4x2_in_bev, score)` im identischen Eckpunkt-Format wie `cv2.aruco`.
+    """
+    h_img, w_img = gray.shape[:2]
+    x0 = max(0, int(round(prior_u)) - search_radius_mm)
+    y0 = max(0, int(round(prior_v)) - search_radius_mm)
+    x1 = min(w_img, int(round(prior_u)) + search_radius_mm)
+    y1 = min(h_img, int(round(prior_v)) + search_radius_mm)
+    if (x1 - x0) < marker_size_mm + 12 or (y1 - y0) < marker_size_mm + 12:
+        return None
+
+    roi = gray[y0:y1, x0:x1].copy()
+    for poly in mask_polys:
+        local = (poly.reshape(-1, 2) - np.array([x0, y0], dtype=np.float32)).astype(np.int32)
+        cv2.fillConvexPoly(roi, local, 128)
+
+    # Stufe 1: Grob-Suche auf 2 mm/px (schnell: < 3 ms CPU)
+    scale = 2
+    roi_s = cv2.resize(roi, (roi.shape[1] // scale, roi.shape[0] // scale), interpolation=cv2.INTER_AREA)
+    sz_s = max(12, marker_size_mm // scale)
+    pad_s = 2
+    tmpl_s = cv2.copyMakeBorder(
+        cv2.aruco.generateImageMarker(aruco_dict, int(marker_id), sz_s),
+        pad_s, pad_s, pad_s, pad_s, cv2.BORDER_CONSTANT, value=255,
+    )
+    th_s, tw_s = tmpl_s.shape
+    if roi_s.shape[0] <= th_s or roi_s.shape[1] <= tw_s:
+        return None
+
+    if prior_rot_deg is None:
+        coarse_angles = np.arange(-180.0, 180.0, 5.0)
+    else:
+        coarse_angles = np.arange(prior_rot_deg - angle_half_range_deg, prior_rot_deg + angle_half_range_deg + 0.1, 5.0)
+
+    best_sc = -1.0
+    best_ang = 0.0
+    best_loc_s = (0, 0)
+    for ang in coarse_angles:
+        M = cv2.getRotationMatrix2D((tw_s / 2.0, th_s / 2.0), float(ang), 1.0)
+        rot = cv2.warpAffine(tmpl_s, M, (tw_s, th_s), borderValue=255)
+        res = cv2.matchTemplate(roi_s, rot, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(res)
+        if mx > best_sc:
+            best_sc, best_ang, best_loc_s = float(mx), float(ang), loc
+
+    if best_sc < min_score - 0.12:
+        return None
+
+    # Stufe 2: Fein-Suche auf 1 mm/px (+-5 Grad in 1-Grad-Schritten auf kleinem Mikro-ROI)
+    cx_coarse = x0 + (best_loc_s[0] + tw_s / 2.0) * scale
+    cy_coarse = y0 + (best_loc_s[1] + th_s / 2.0) * scale
+    pad_f = 3
+    tmpl_f = cv2.copyMakeBorder(
+        cv2.aruco.generateImageMarker(aruco_dict, int(marker_id), marker_size_mm),
+        pad_f, pad_f, pad_f, pad_f, cv2.BORDER_CONSTANT, value=255,
+    )
+    th_f, tw_f = tmpl_f.shape
+    half_micro = tw_f // 2 + 16
+    mx0 = max(0, int(round(cx_coarse)) - half_micro)
+    my0 = max(0, int(round(cy_coarse)) - half_micro)
+    mx1 = min(w_img, int(round(cx_coarse)) + half_micro)
+    my1 = min(h_img, int(round(cy_coarse)) + half_micro)
+    micro = gray[my0:my1, mx0:mx1].copy()
+    if micro.shape[0] <= th_f or micro.shape[1] <= tw_f:
+        return None
+    for poly in mask_polys:
+        local = (poly.reshape(-1, 2) - np.array([mx0, my0], dtype=np.float32)).astype(np.int32)
+        cv2.fillConvexPoly(micro, local, 128)
+
+    fine_sc = -1.0
+    fine_ang = best_ang
+    fine_loc = (0, 0)
+    for ang in np.linspace(best_ang - 5.0, best_ang + 5.0, 11):
+        M = cv2.getRotationMatrix2D((tw_f / 2.0, th_f / 2.0), float(ang), 1.0)
+        rot = cv2.warpAffine(tmpl_f, M, (tw_f, th_f), borderValue=255)
+        res = cv2.matchTemplate(micro, rot, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(res)
+        if mx > fine_sc:
+            fine_sc, fine_ang, fine_loc = float(mx), float(ang), loc
+
+    if fine_sc < min_score:
+        return None
+
+    # Exakte 4 Marker-Ecken [TL, TR, BR, BL] im BEV-Koordinatensystem rekonstruieren
+    M_f = cv2.getRotationMatrix2D((tw_f / 2.0, th_f / 2.0), fine_ang, 1.0)
+    base_corners = np.array(
+        [
+            [pad_f, pad_f],
+            [pad_f + marker_size_mm, pad_f],
+            [pad_f + marker_size_mm, pad_f + marker_size_mm],
+            [pad_f, pad_f + marker_size_mm],
+        ],
+        dtype=np.float64,
+    )
+    rot_corners = (M_f[:, :2] @ base_corners.T).T + M_f[:, 2]
+    bev_corners = rot_corners + np.array([mx0 + fine_loc[0], my0 + fine_loc[1]], dtype=np.float64)
+    return bev_corners.astype(np.float32), fine_sc
+
+
+def _world_yaw_to_template_rot_deg(world_yaw_deg: float, geom: TableGeometry) -> float:
+    """Rechnet eine erwartete Welt-Blickrichtung in den OpenCV-Rotationswinkel des ungedrehten Templates um."""
+    # Unrotierte Marker-Oberkante (rot=0) zeigt im BEV nach oben (-v -> -Y -> world_yaw_raw = -90 deg).
+    # Bei goal_b_on_left=True dreht +rot im BEV gegen den Uhrzeigersinn (+u -> -X, +v -> +Y):
+    # world_yaw = -90 + rot + marker_offset (mod 360)  =>  rot = world_yaw - marker_offset + 90
+    raw = _wrap_deg(float(world_yaw_deg) - float(geom.calib.aruco_marker_yaw_offset_deg))
+    if geom.calib.goal_b_on_left:
+        return _wrap_deg(raw + 90.0)
+    return _wrap_deg(raw - 90.0)
+
+
+def _detect_aruco_robot(
+    bev_bgr: np.ndarray,
+    geom: TableGeometry,
+    prior_pose: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """3-Marker-ArUco-Fusion (DICT_4X4_50): ID 0 = Links, ID 1 = Rechts, ID 2 = Kopf.
+
+    Kombiniert:
+    1) Schnellen `cv2.aruco`-Durchlauf auf Roh-Graubild + CLAHE (Schattenaufhellung).
+    2) Prior-gestuetztes, lueckentolerantes Rotations-Template-Matching fuer fehlende Rumpfmarker (ID 0/1)
+       im Umfeld von Kopf-Marker (ID 2) oder der letzten bekannten Roboter-Pose (`prior_pose`), sodass auch
+       kleine Randluecken oder schraege Schatten den Rumpf-Lock nicht brechen.
     """
     aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
     params = cv2.aruco.DetectorParameters()
@@ -525,6 +657,53 @@ def _detect_aruco_robot(bev_bgr: np.ndarray, geom: TableGeometry) -> dict[str, A
             m = int(mid)
             if m in (ARUCO_ID_HEAD, ARUCO_ID_LEFT, ARUCO_ID_RIGHT) and m not in found:
                 found[m] = corners.reshape(4, 2)
+
+    # Prior fuer lueckentolerante Nachsuche nach fehlenden Rumpf-Markern (ID 0 / ID 1) bestimmen:
+    # Entweder aus dem gerade erkannten Kopf-Marker (ID 2) oder aus dem zeitlichen Vorgaenger `prior_pose`.
+    prior_u: float | None = None
+    prior_v: float | None = None
+    prior_rot_deg: float | None = None
+    head_ctr_bev: np.ndarray | None = None
+    if ARUCO_ID_HEAD in found:
+        head_ctr_bev = found[ARUCO_ID_HEAD].mean(axis=0)
+        prior_u, prior_v = float(head_ctr_bev[0]), float(head_ctr_bev[1])
+        _, _, h_yaw = _marker_pose_world(found[ARUCO_ID_HEAD], geom, ROBOT_HEAD_MARKER_H_M)
+        prior_rot_deg = _world_yaw_to_template_rot_deg(h_yaw, geom)
+    elif prior_pose is not None and prior_pose.get("yaw_deg") is not None:
+        pu, pv = geom.world_to_bev_px(float(prior_pose["x_m"]), float(prior_pose["y_m"]), height_m=ROBOT_BODY_MARKER_H_M)
+        prior_u, prior_v = float(pu), float(pv)
+        prior_rot_deg = _world_yaw_to_template_rot_deg(float(prior_pose["yaw_deg"]), geom)
+
+    # Fehlende Rumpf-Marker (Links/Rechts) per Prior-gestuetztem Template-Match nachsuchen!
+    template_recovered: list[int] = []
+    if prior_u is not None and prior_v is not None:
+        for missing_id in (ARUCO_ID_LEFT, ARUCO_ID_RIGHT):
+            if missing_id in found:
+                continue
+            mask_polys = [c for c in found.values()]
+            matched = _template_match_marker(
+                gray=gray,
+                aruco_dict=aruco_dict,
+                marker_id=missing_id,
+                prior_u=prior_u,
+                prior_v=prior_v,
+                prior_rot_deg=prior_rot_deg,
+                mask_polys=mask_polys,
+                marker_size_mm=60,
+                search_radius_mm=165,
+                angle_half_range_deg=75.0,
+                min_score=0.65,
+            )
+            if matched is None:
+                continue
+            corners_m, _score = matched
+            # Geometrische Plausibilitaet gegen Kopf-Marker (Abstand Rumpfmarker <-> Kopf liegt bei ~70..90 mm)
+            if head_ctr_bev is not None:
+                dist_mm = float(np.linalg.norm(corners_m.mean(axis=0) - head_ctr_bev))
+                if not (45.0 <= dist_mm <= 135.0):
+                    continue
+            found[missing_id] = corners_m
+            template_recovered.append(missing_id)
 
     if not found:
         return None
@@ -600,6 +779,7 @@ def _detect_aruco_robot(bev_bgr: np.ndarray, geom: TableGeometry) -> dict[str, A
         "yaw_deg": float(yaw_deg),
         "head_pan_deg": head_pan_deg,
         "marker_ids": sorted(found.keys()),
+        "template_ids": template_recovered,
         "markers_bev": {mid: c.tolist() for mid, c in found.items()},
         "u_mm": float(u_mm),
         "v_mm": float(v_mm),
@@ -675,9 +855,10 @@ def detect_robot_bev(
     geom: TableGeometry,
     cans: dict[str, dict[str, Any] | None],
     allow_fallback: bool = True,
+    prior_pose: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Erkennt den Roboter (zuerst ArUco 0/1/2, optional Fallback ueber dunkles Chassis + Federdraht-Schieber)."""
-    aruco_pose = _detect_aruco_robot(bev_bgr, geom)
+    """Erkennt den Roboter (zuerst ArUco 0/1/2 + Prior-Template, optional Fallback ueber Chassis + Draehte)."""
+    aruco_pose = _detect_aruco_robot(bev_bgr, geom, prior_pose=prior_pose)
     if aruco_pose is not None or not allow_fallback:
         return aruco_pose
 
@@ -768,16 +949,30 @@ def to_robot_frame(obj_xy: tuple[float, float], robot_xy: tuple[float, float], y
 class OracleTracker:
     """Verfolgt Roboter + Dosen ueber die Zeit und meldet Kollisionen, Knoechel-Treffer und Fang in Echtzeit."""
 
-    def __init__(self, target_can_id: int = 0, bump_thresh_m: float = 0.010):
+    def __init__(
+        self,
+        target_can_id: int = 0,
+        bump_thresh_m: float = 0.015,
+        target_bump_thresh_m: float = 0.012,
+        confirm_frames: int = 2,
+    ):
         self.target_can_id = int(target_can_id)
         self.bump_thresh_m = float(bump_thresh_m)
+        self.target_bump_thresh_m = float(target_bump_thresh_m)
+        self.confirm_frames = max(1, int(confirm_frames))
         self.prev_cans: dict[str, tuple[float, float]] = {}
+        self.ref_cans: dict[str, tuple[float, float]] = {}
+        self.bump_streaks: dict[str, int] = {}
         self.prev_robot: tuple[float, float] | None = None
+        self.last_valid_body: dict[str, Any] | None = None
         self.step_count: int = 0
 
     def reset(self) -> None:
         self.prev_cans.clear()
+        self.ref_cans.clear()
+        self.bump_streaks.clear()
         self.prev_robot = None
+        self.last_valid_body = None
         self.step_count = 0
 
     def update(
@@ -852,26 +1047,43 @@ class OracleTracker:
 
             rel_cans[name] = info
 
-            # Kollisions- & Knoechel-Ereignisse aus echter Dosenbewegung (> bump_thresh_m)
-            if prev_xy is not None and disp_m >= self.bump_thresh_m:
-                if name != target_name:
-                    events.append(
-                        {
-                            "type": "foreign_can_bumped",
-                            "can": name,
-                            "disp_mm": round(disp_m * 1000.0, 1),
-                            "knuckle_side": knuckle_side,
-                        }
-                    )
-                elif not in_funnel:
-                    events.append(
-                        {
-                            "type": "target_can_knuckle_hit",
-                            "can": name,
-                            "disp_mm": round(disp_m * 1000.0, 1),
-                            "side": knuckle_side or "unknown",
-                        }
-                    )
+            # Kollisions- & Knoechel-Ereignisse gegen festen Referenzanker mit Hysterese (verhindert Fehlalarme
+            # durch 1-Frame-Farbrand-Flimmern bei stehenden Dosen wie gelb ~10 mm!)
+            ref_xy = self.ref_cans.get(name)
+            if ref_xy is None:
+                self.ref_cans[name] = c_xy
+                self.bump_streaks[name] = 0
+            else:
+                ref_disp_m = math.hypot(c_xy[0] - ref_xy[0], c_xy[1] - ref_xy[1])
+                thresh_m = self.target_bump_thresh_m if name == target_name else self.bump_thresh_m
+                if ref_disp_m >= thresh_m:
+                    self.bump_streaks[name] = self.bump_streaks.get(name, 0) + 1
+                    if self.bump_streaks[name] >= self.confirm_frames:
+                        if name != target_name:
+                            events.append(
+                                {
+                                    "type": "foreign_can_bumped",
+                                    "can": name,
+                                    "disp_mm": round(ref_disp_m * 1000.0, 1),
+                                    "knuckle_side": knuckle_side,
+                                }
+                            )
+                        elif not in_funnel:
+                            events.append(
+                                {
+                                    "type": "target_can_knuckle_hit",
+                                    "can": name,
+                                    "disp_mm": round(ref_disp_m * 1000.0, 1),
+                                    "side": knuckle_side or "unknown",
+                                }
+                            )
+                        # Anker nach bestaetigter Bewegung auf neue Position nachfuehren
+                        self.ref_cans[name] = c_xy
+                        self.bump_streaks[name] = 0
+                else:
+                    # Langsamer sub-mm-Drift gleitet sanft mit, Streak loescht sich bei Rueckkehr sofort
+                    self.bump_streaks[name] = 0
+                    self.ref_cans[name] = (0.9 * ref_xy[0] + 0.1 * c_xy[0], 0.9 * ref_xy[1] + 0.1 * c_xy[1])
 
             self.prev_cans[name] = c_xy
 
@@ -883,6 +1095,32 @@ class OracleTracker:
             robot_disp_mm = math.hypot(r_xy[0] - self.prev_robot[0], r_xy[1] - self.prev_robot[1]) * 1000.0
         if r_xy is not None:
             self.prev_robot = r_xy
+
+        if robot_trusted and robot is not None and robot.get("yaw_deg") is not None:
+            self.last_valid_body = {
+                "x_m": float(robot["x_m"]),
+                "y_m": float(robot["y_m"]),
+                "yaw_deg": float(robot["yaw_deg"]),
+                "head_pan_deg": robot.get("head_pan_deg"),
+                "timestamp": ts,
+            }
+
+        robot_xy_yaw_pred: list[float] | None = None
+        if robot_trusted and robot is not None and robot.get("yaw_deg") is not None:
+            robot_xy_yaw_pred = [
+                round(float(robot["x_m"]), 4),
+                round(float(robot["y_m"]), 4),
+                round(math.radians(float(robot["yaw_deg"])), 5),
+            ]
+        elif robot is not None and robot.get("mode") == "aruco_head_only" and self.last_valid_body is not None:
+            # Kopf-Position + letzter bekannter Kopfwinkel (pan) -> wahrscheinlichste Rumpf-Pose bei Totalverdeckung von L/R
+            last_pan = self.last_valid_body.get("head_pan_deg")
+            est_yaw_deg = _wrap_deg(float(robot["yaw_deg"]) - (0.0 if last_pan is None else float(last_pan)))
+            robot_xy_yaw_pred = [
+                round(float(robot["x_m"]), 4),
+                round(float(robot["y_m"]), 4),
+                round(math.radians(est_yaw_deg), 5),
+            ]
 
         return {
             "timestamp": round(ts, 3),
@@ -897,10 +1135,12 @@ class OracleTracker:
                 "yaw_deg": None if robot["yaw_deg"] is None else round(robot["yaw_deg"], 1),
                 "head_pan_deg": None if robot.get("head_pan_deg") is None else round(robot["head_pan_deg"], 1),
                 "marker_ids": robot.get("marker_ids", []),
+                "template_ids": robot.get("template_ids", []),
                 "markers_bev": robot.get("markers_bev", {}),
                 "disp_mm": round(robot_disp_mm, 1),
                 "conf": round(robot["conf"], 2),
             },
+            "robot_xy_yaw_pred": robot_xy_yaw_pred,
             "cans": rel_cans,
             "can_in_pusher_gt": can_in_pusher_gt,
             "target_in_pusher_gt": target_in_pusher_gt,
@@ -1162,6 +1402,7 @@ def format_api_snapshot(
         "age_ms": round((t_now - t_cap) * 1000.0, 2),
         "dt_ms": dt_ms,
         "robot_xy_yaw": robot_xy_yaw,
+        "robot_xy_yaw_pred": state.get("robot_xy_yaw_pred"),
         "robot_yaw_deg": None if robot_yaw_deg is None else round(robot_yaw_deg, 2),
         "robot_mode": robot_mode,
         "gt_valid": gt_valid,
@@ -1350,7 +1591,13 @@ class OverheadOracle:
         bev = self.geom.warp_bev(raw_bgr)
         cans = detect_cans_bev(bev, self.geom)
         # Sobald ArUco einmal eingerastet ist, bei kurzen Aussetzern nicht auf Rand-Stoerobjekte teleportieren
-        robot = detect_robot_bev(bev, self.geom, cans, allow_fallback=not self._aruco_seen)
+        robot = detect_robot_bev(
+            bev,
+            self.geom,
+            cans,
+            allow_fallback=not self._aruco_seen,
+            prior_pose=self.tracker.last_valid_body,
+        )
         if robot is not None and str(robot.get("mode", "")).startswith("aruco"):
             self._aruco_seen = True
         state = self.tracker.update(robot, cans, timestamp=timestamp)
