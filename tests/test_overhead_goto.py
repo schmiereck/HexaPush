@@ -88,6 +88,7 @@ def test_goto_refuses_unsafe_targets_and_blocked_paths() -> None:
     r = goto(w2, w2, (0.40, 0.0, 0.0), sleep=w2.sleep, log=lambda *_: None)
     assert r["reason"] == "can_1_in_path" and r["moves"] == 0 and w2.act == ACTION_STOP
     assert path_blocked((0, 0), (0.4, 0), [None, [0.2, 0.30], None, None], 0.15) is None
+    assert path_blocked((-0.095, 0.132), (-0.1, 0.0), [None, None, [-0.039, 0.138], None], 0.15) is None  # Roboter
 
 
 def test_goto_stops_without_pose() -> None:

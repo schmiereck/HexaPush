@@ -85,8 +85,12 @@ def next_move(pose: tuple[float, float, float], target: tuple[float, float, floa
     return ACTION_STOP, 0.0
 
 
+SELF_M = 0.10  # "Dose" so nah an der Rumpfmitte ist der Roboter selbst (Aufnahme 2026-12-08: blau 6 cm vor der Mitte)
+
+
 def path_blocked(start: tuple[float, float], goal: tuple[float, float], cans: list, clear_m: float) -> int | None:
-    """Index der ersten gueltigen Dose naeher als clear_m an der Strecke start->goal, sonst None."""
+    """Index der ersten gueltigen Dose naeher als clear_m an der Strecke start->goal, sonst None.
+    Erkennungen naeher als SELF_M an start (Roboter selbst) zaehlen nicht."""
     (ax, ay), (bx, by) = start, goal
     vx, vy = bx - ax, by - ay
     L2 = vx * vx + vy * vy
@@ -94,6 +98,8 @@ def path_blocked(start: tuple[float, float], goal: tuple[float, float], cans: li
         if c is None:
             continue
         px, py = c
+        if math.hypot(px - ax, py - ay) < SELF_M:
+            continue
         t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / L2))
         if math.hypot(px - (ax + t * vx), py - (ay + t * vy)) < clear_m:
             return k
