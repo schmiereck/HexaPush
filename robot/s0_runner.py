@@ -487,10 +487,21 @@ class RaspClawsHardwareBridge:
         self._active_motion = act
 
     def close(self) -> None:
+        """Stop, dann Servos ausdruecklich weich (Standby) mit Quittung; Ergebnis wird gemeldet.
+        Nutzer 2026-12-08: Servos blieben nach Missionsende hart; RaspClaws.close() verschluckt Fehler still."""
         try:
             if self._active_motion != ACTION_STOP:
                 self.robot.stop_all()
                 self._active_motion = ACTION_STOP
+            standby = getattr(self.robot, "standby", None)
+            if standby is not None:
+                time.sleep(0.3)  # Gang ausklingen lassen
+                try:
+                    res = standby(wait_timeout=1.5, retries=4)
+                except Exception as exc:  # noqa: BLE001 - nur melden, close() muss weiterlaufen
+                    res = f"Fehler: {exc!r}"
+                ok = res is not None and "servoStandby" in str(res)
+                print(f"[bridge] Servo-Standby {'quittiert' if ok else 'NICHT quittiert'}: {res!r}", flush=True)
         finally:
             self.robot.close()
 

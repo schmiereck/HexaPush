@@ -514,3 +514,35 @@ def test_safety_v2_real_arena_360_zero_false_alarms_if_present() -> None:
 
 
 
+
+
+def test_bridge_close_sends_acknowledged_standby_before_closing(capsys) -> None:
+    """Nutzer 2026-12-08: nach Missionsende blieben die Servos hart. close() schickt Standby ausdruecklich und meldet
+    die Quittung, auch wenn der Roboter schon steht; ein Fehler dabei verhindert das Schliessen nicht."""
+    from robot.s0_runner import RaspClawsHardwareBridge
+
+    class _R:
+        def __init__(self, answer):
+            self.calls, self.answer = [], answer
+
+        def stop_all(self):
+            self.calls.append("stop_all")
+
+        def standby(self, wait_timeout=1.2, retries=3):
+            self.calls.append("standby")
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+
+        def close(self):
+            self.calls.append("close")
+
+    ok = _R("servoStandby")
+    RaspClawsHardwareBridge(robot=ok).close()
+    assert ok.calls == ["standby", "close"]
+    assert "quittiert" in capsys.readouterr().out
+    for bad in (None, OSError("weg")):
+        r = _R(bad)
+        RaspClawsHardwareBridge(robot=r).close()
+        assert r.calls == ["standby", "close"]
+        assert "NICHT quittiert" in capsys.readouterr().out
