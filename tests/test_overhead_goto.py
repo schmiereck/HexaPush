@@ -98,3 +98,13 @@ def test_goto_stops_without_pose() -> None:
 
     w = _Blind(0.0, 0.0, 0.0)
     assert goto(w, w, (0.2, 0.0, 0.0), sleep=w.sleep, log=lambda *_: None)["reason"] == "no_pose"
+
+
+def test_goto_waits_through_a_short_marker_dropout() -> None:
+    class _Gap(_World):
+        def state(self):
+            return None if 5.0 < self.now < 15.0 else super().state()
+
+    w = _Gap(0.0, 0.0, 0.0, seed=3)
+    res = goto(w, w, (0.2, 0.1, 0.0), sleep=w.sleep, log=lambda *_: None)
+    assert res["ok"], res

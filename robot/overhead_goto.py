@@ -130,13 +130,26 @@ def measure(oh, polls: int, gap: float, sleep=time.sleep) -> tuple[tuple[float, 
     return (sum(xs) / n, sum(ys) / n, math.degrees(math.atan2(sum(ss), sum(cs)))), cans
 
 
+def measure_wait(oh, polls: int, gap: float, lost_wait: float, sleep=time.sleep, log=print):
+    """measure(); bei keiner Pose (Marker-Aussetzer, Heimserie 2026-12-08: ~12 s) bis lost_wait s nachmessen."""
+    pose, cans = measure(oh, polls, gap, sleep)
+    waited = 0.0
+    while pose is None and waited < lost_wait:
+        if waited == 0.0:
+            log(f"[goto] keine Pose - warte bis {lost_wait:.0f} s (Roboter steht)")
+        sleep(1.0)
+        waited += 1.0
+        pose, cans = measure(oh, polls, gap, sleep)
+    return pose, cans
+
+
 def goto(bridge, oh, target: tuple[float, float, float], cfg: GotoConfig = GotoConfig(), hold: float = 1.0,
          settle: float = 0.6, polls: int = 3, poll_gap: float = 0.1, max_moves: int = 60, can_clear: float = 0.15,
-         sleep=time.sleep, log=print) -> dict:
+         lost_wait: float = 15.0, sleep=time.sleep, log=print) -> dict:
     """Faehrt zum Ziel. Rueckgabe: {'ok', 'reason', 'moves', 'pose', 'err_cm', 'err_deg'}."""
     if not in_bounds(target[0], target[1]):
         return {"ok": False, "reason": "target_out_of_bounds", "moves": 0, "pose": None}
-    pose, cans = measure(oh, polls, poll_gap, sleep)
+    pose, cans = measure_wait(oh, polls, poll_gap, lost_wait, sleep, log)
     if pose is None:
         return {"ok": False, "reason": "no_pose", "moves": 0, "pose": None}
     k = path_blocked(pose[:2], target[:2], cans, can_clear)
@@ -160,7 +173,7 @@ def goto(bridge, oh, target: tuple[float, float, float], cfg: GotoConfig = GotoC
         bridge.apply_action(ACTION_STOP)
         sleep(settle)
         moves += 1
-        pose, _ = measure(oh, polls, poll_gap, sleep)
+        pose, _ = measure_wait(oh, polls, poll_gap, lost_wait, sleep, log)
         if pose is None:
             reason = "no_pose"
             break
