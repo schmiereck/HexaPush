@@ -26,6 +26,7 @@ from robot.overhead_oracle import (
     detect_can_candidates_bev,
     from_robot_frame,
     generate_aruco_printable,
+    is_inside_robot_footprint,
     start_overhead_http_server,
     to_robot_frame,
 )
@@ -457,3 +458,51 @@ def test_yellow_lamp_clipped_and_green_no_box_glare_jump() -> None:
     yc = cands["yellow"][0]
     assert yc["in_pusher_pocket"] is True
     assert 0.13 <= yc["x_m"] <= 0.18 and abs(yc["y_m"]) <= 0.02
+
+
+def test_robot_footprint_rejects_internal_pcb_but_keeps_pusher_can() -> None:
+    """Live-Leer-Tisch-Regression (2026-12-08):
+    - Blaue/gruene Bordplatinen im Roboter-Rumpf (z. B. Roboter (-0.095, +0.133, yaw -8 Grad),
+      blau (-0.040, +0.136) ~5,5 cm vor der Rumpfmitte) werden sowohl pixel- als auch tracker-seitig verworfen.
+    - Eine echte Dose im vorderen Schieber-Trichter (+13 cm vor der Rumpfmitte) bleibt voll sichtbar & gueltig."""
+    r_xy = (-0.095, 0.133)
+    r_yaw = -8.0
+    assert is_inside_robot_footprint((-0.040, 0.136), r_xy, r_yaw) is True
+    assert is_inside_robot_footprint((-0.040, 0.136), r_xy, None) is True
+    pusher_xy = from_robot_frame((0.13, 0.0), r_xy, r_yaw)
+    assert is_inside_robot_footprint(pusher_xy, r_xy, r_yaw) is False
+
+    calib = OverheadCalib(camera_height_m=100.0)
+    geom = TableGeometry(calib)
+    bev = np.full((BEV_H, BEV_W, 3), (110, 145, 175), dtype=np.uint8)
+
+    # Blaue Platine bei (-0.040, +0.136) und gruene Platine bei (-0.085, +0.125) mitten im Roboter-Umriss
+    ub, vb = geom.world_to_bev_px(-0.040, 0.136, height_m=0.06)
+    ug, vg = geom.world_to_bev_px(-0.085, 0.125, height_m=0.06)
+    cv2.circle(bev, (int(round(ub)), int(round(vb))), 22, (220, 150, 30), -1)
+    cv2.circle(bev, (int(round(ug)), int(round(vg))), 22, (120, 205, 100), -1)
+
+    cands_empty = detect_can_candidates_bev(bev, geom, pusher_pose=(r_xy, r_yaw))
+    assert cands_empty["blue"] == []
+    assert cands_empty["green"] == []
+
+    # Selbst wenn ein künstlicher Kandidat im Rumpf in select_gated_cans eingespeist wird (und auch 2 s nach ArUco-Ausfall):
+    tracker = OracleTracker(target_can_id=2)
+    rob = {"mode": "aruco_lr", "x_m": r_xy[0], "y_m": r_xy[1], "yaw_deg": r_yaw, "conf": 1.0}
+    tracker.update(rob, {}, timestamp=100.0)
+    sel_pcb = tracker.select_gated_cans(
+        {"blue": [{"x_m": -0.040, "y_m": 0.136, "conf": 0.90, "area_mm2": 4000.0, "solidity": 0.90}]},
+        timestamp=102.0,
+        robot=None,
+    )
+    assert sel_pcb["blue"] is None
+
+    # Echte blaue Dose im Schieber (+13 cm vor Robotermitte) wird hingegen sauber erkannt und als can_in_pusher gemeldet!
+    up, vp = geom.world_to_bev_px(pusher_xy[0], pusher_xy[1], height_m=CAN_H_M)
+    cv2.circle(bev, (int(round(up)), int(round(vp))), 36, (220, 150, 30), -1)
+    cands_with_can = detect_can_candidates_bev(bev, geom, pusher_pose=(r_xy, r_yaw))
+    assert len(cands_with_can["blue"]) == 1
+    sel_can = tracker.select_gated_cans(cands_with_can, timestamp=102.2, robot=rob)
+    assert sel_can["blue"] is not None
+    st = tracker.update(rob, sel_can, timestamp=102.2)
+    assert st["can_in_pusher_gt"] is True and st["target_in_pusher_gt"] is True

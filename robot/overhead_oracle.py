@@ -314,16 +314,21 @@ def _find_can_candidates(
     min_area_mm2: float = 3000.0,
     max_area_mm2: float = 13500.0,
     pusher_pose: tuple[tuple[float, float], float] | None = None,
+    robot_footprint: tuple[tuple[float, float], float | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Liefert ALLE gueltigen Dosen-Kandidaten (absteigend nach Score) einer Farbmaske.
 
     Physische 75-mm-Dose (Hoehe 110 mm) in der Draufsicht (Deckel + sichtbare Seitenwand):
     - Freier Tisch: ~4400..8500 mm^2 (`5x5` Opening, `solidity >= 0.75`, `area >= 3000 mm^2`), weist Werkzeuge/Kabel ab.
-    - Im Schieber-Trichter (`pusher_pose` bekannt, `0.04 <= x_rel <= 0.22 m`, `|y_rel| <= 0.085 m`):
-      nahe dem Kameranadir entfällt die Seitenwand-Parallaxe und der ueberhaengende Kamerakopf (inkl. 70x70-mm-ArUco)
+    - Roboter-Umriss (`robot_footprint`): Farbflecken innerhalb des Rumpfes (`r < 10 cm`, z. B. blaue/gruene Platinen
+      unter der Kopf-Verstrebung bei `x_rel ~ +5..6 cm`) werden verworfen; der Schieber-Trichter vorne ab `+9,6 cm`
+      bleibt frei.
+    - Im Schieber-Trichter (`pusher_pose` bekannt, `0.096 <= x_rel <= 0.22 m`, `|y_rel| <= 0.075 m`):
+      nahe dem Kameranadir entfaellt die Seitenwand-Parallaxe und der ueberhaengende Kamerakopf (inkl. 70x70-mm-ArUco)
       verdeckt 45..70 % des Deckels -> dort werden mit feinerem `3x3`-Opening auch Halbmond-Segmente ab `550 mm^2`
       (`r >= 13 mm`, `solidity >= 0.50`) erkannt.
     """
+    eff_footprint = robot_footprint if robot_footprint is not None else pusher_pose
     k_open5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     k_close3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     clean_open = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open5)
@@ -347,11 +352,13 @@ def _find_can_candidates(
             wx, wy = geom.bev_px_to_world(u_mm, v_mm, height_m=CAN_H_M)
             if geom.is_ignored(wx, wy):
                 continue
+            if eff_footprint is not None and is_inside_robot_footprint((wx, wy), eff_footprint[0], eff_footprint[1]):
+                continue
 
             in_pusher_pocket = False
             if pusher_pose is not None:
                 rx_p, ry_p = to_robot_frame((wx, wy), pusher_pose[0], pusher_pose[1])
-                in_pusher_pocket = (0.04 <= rx_p <= 0.22) and (abs(ry_p) <= 0.085)
+                in_pusher_pocket = (0.096 <= rx_p <= 0.22) and (abs(ry_p) <= 0.075)
             if pocket_only and not in_pusher_pocket:
                 continue
 
@@ -420,6 +427,7 @@ def detect_can_candidates_bev(
     geom: TableGeometry,
     exclude_polys_bev: list[np.ndarray] | None = None,
     pusher_pose: tuple[tuple[float, float], float] | None = None,
+    robot_footprint: tuple[tuple[float, float], float | None] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Erkennt alle plausiblen Dosen-Kandidaten je Farbe (`red`, `green`, `blue`, `yellow`) in der Draufsicht."""
     scale = 2.0
@@ -486,11 +494,30 @@ def detect_can_candidates_bev(
             for msk in (mask_red, mask_blue, mask_yellow, green_core):
                 cv2.fillConvexPoly(msk, pts_pad, 0)
 
+    # Roboter-Rumpf (inkl. blauer/gruener Platinen bis zur Vorderkante +8,5 cm; Schieber davor bleibt komplett frei!) ausstanzen
+    eff_footprint = robot_footprint if robot_footprint is not None else pusher_pose
+    if eff_footprint is not None:
+        r_xy, r_yaw = eff_footprint
+        if r_yaw is not None:
+            hull_corners_rel = [(-0.105, -0.075), (0.085, -0.075), (0.085, 0.075), (-0.105, 0.075)]
+            hull_pts = []
+            for hrx, hry in hull_corners_rel:
+                hwx, hwy = from_robot_frame((hrx, hry), r_xy, float(r_yaw))
+                hu, hv = geom.world_to_bev_px(hwx, hwy, height_m=0.06)
+                hull_pts.append([int(round(hu / scale)), int(round(hv / scale))])
+            hull_poly = np.asarray(hull_pts, dtype=np.int32)
+            for msk in (mask_red, mask_blue, mask_yellow, green_core):
+                cv2.fillConvexPoly(msk, hull_poly, 0)
+        else:
+            cu, cv_ = geom.world_to_bev_px(r_xy[0], r_xy[1], height_m=0.06)
+            for msk in (mask_red, mask_blue, mask_yellow, green_core):
+                cv2.circle(msk, (int(round(cu / scale)), int(round(cv_ / scale))), int(round(85.0 / scale)), 0, -1)
+
     res: dict[str, list[dict[str, Any]]] = {}
-    res["red"] = _find_can_candidates(mask_red, scale, geom, pusher_pose=pusher_pose)
-    res["blue"] = _find_can_candidates(mask_blue, scale, geom, pusher_pose=pusher_pose)
-    res["yellow"] = _find_can_candidates(mask_yellow, scale, geom, pusher_pose=pusher_pose)
-    res["green"] = _find_can_candidates(green_core, scale, geom, pusher_pose=pusher_pose)
+    res["red"] = _find_can_candidates(mask_red, scale, geom, pusher_pose=pusher_pose, robot_footprint=eff_footprint)
+    res["blue"] = _find_can_candidates(mask_blue, scale, geom, pusher_pose=pusher_pose, robot_footprint=eff_footprint)
+    res["yellow"] = _find_can_candidates(mask_yellow, scale, geom, pusher_pose=pusher_pose, robot_footprint=eff_footprint)
+    res["green"] = _find_can_candidates(green_core, scale, geom, pusher_pose=pusher_pose, robot_footprint=eff_footprint)
 
     # Symmetrische Gelb/Gruen-Entflechtung nach Flaeche (verhindert, dass ein kleiner Rand-Saum die echte Dose ausstanzt)
     if res["yellow"] and res["green"]:
@@ -522,6 +549,7 @@ def detect_cans_bev(
     geom: TableGeometry,
     exclude_polys_bev: list[np.ndarray] | None = None,
     pusher_pose: tuple[tuple[float, float], float] | None = None,
+    robot_footprint: tuple[tuple[float, float], float | None] | None = None,
 ) -> dict[str, dict[str, Any] | None]:
     """Kompatibilitaets-Helfer: liefert den Top-Kandidaten je Farbe (`red`, `green`, `blue`, `yellow`)."""
     cands = detect_can_candidates_bev(
@@ -529,6 +557,7 @@ def detect_cans_bev(
         geom,
         exclude_polys_bev=exclude_polys_bev,
         pusher_pose=pusher_pose,
+        robot_footprint=robot_footprint,
     )
     return {name: (lst[0] if lst else None) for name, lst in cands.items()}
 
@@ -1011,6 +1040,50 @@ def from_robot_frame(rel_xy: tuple[float, float], robot_xy: tuple[float, float],
     )
 
 
+def is_inside_robot_footprint(
+    obj_xy: tuple[float, float],
+    robot_xy: tuple[float, float],
+    yaw_deg: float | None = None,
+) -> bool:
+    """Prueft, ob ein Punkt im Inneren des Roboter-Umrisses (z. B. blaue/gruene Bordplatine) liegt.
+
+    - Rumpfvorderkante liegt bei `+0.085 m`; eine echte 75-mm-Dose (`r = 0.0375 m`) im Schieber hat ihren
+      Schwerpunkt immer bei `x_rel >= +0.105..0.122 m` (vorderer Schieber-Trichter bleibt ab `+0.096 m` frei).
+    - Ohne bekannten Gierwinkel (`yaw_deg is None`, z. B. Kaltstart nur mit Kopf-Marker) schuetzt ein
+      isotroper `9,5 cm`-Kreis um die Robotermitte.
+    """
+    dist = math.hypot(obj_xy[0] - robot_xy[0], obj_xy[1] - robot_xy[1])
+    if yaw_deg is None:
+        return dist < 0.095
+    rx, ry = to_robot_frame(obj_xy, robot_xy, yaw_deg)
+    # Vorderer Schieber-Trichter vor der Rumpfvorderkante (+9,6..+24 cm, +-8,5 cm) ist ausdruecklich erlaubt
+    if rx >= 0.096 and abs(ry) <= 0.085:
+        return False
+    # Rumpf-Box inkl. Kopf-Streben/Platinen (-11,5..+9,6 cm, +-8,5 cm) sowie 10,2-cm-Kernradius
+    if (-0.115 <= rx < 0.096) and (abs(ry) <= 0.085):
+        return True
+    return dist < 0.102
+
+
+def _extract_robot_footprint(
+    robot: dict[str, Any] | None,
+    last_valid_body: dict[str, Any] | None = None,
+    now_ts: float | None = None,
+) -> tuple[tuple[float, float], float | None] | None:
+    """Liefert `((x_m, y_m), yaw_deg | None)` fuer den Rumpf-Ausschluss (haelt bei ArUco-Aussetzern bis 5 s nach)."""
+    pose = _extract_body_pose(robot, last_valid_body, now_ts=now_ts)
+    if pose is not None:
+        return pose[0], pose[1]
+    if robot is not None and str(robot.get("mode", "")).startswith("aruco"):
+        return (float(robot["x_m"]), float(robot["y_m"])), None
+    if last_valid_body is not None:
+        last_ts = last_valid_body.get("timestamp")
+        if now_ts is None or last_ts is None or 0.0 <= (float(now_ts) - float(last_ts)) <= 5.0:
+            yaw = last_valid_body.get("yaw_deg")
+            return (float(last_valid_body["x_m"]), float(last_valid_body["y_m"])), (None if yaw is None else float(yaw))
+    return None
+
+
 def _extract_body_pose(
     robot: dict[str, Any] | None,
     last_valid_body: dict[str, Any] | None = None,
@@ -1080,9 +1153,9 @@ class OracleTracker:
         self.can_tracks[name] = (wx, wy, ts)
         if body_pose is not None:
             rx, ry = to_robot_frame((wx, wy), body_pose[0], body_pose[1])
-            if (-0.02 <= rx <= 0.24) and (abs(ry) <= 0.11):
+            if (0.090 <= rx <= 0.24) and (abs(ry) <= 0.10):
                 self.can_rel_tracks[name] = (rx, ry)
-            elif rx < -0.05 or rx > 0.28 or abs(ry) > 0.14:
+            elif rx < 0.06 or rx > 0.28 or abs(ry) > 0.14:
                 self.can_rel_tracks.pop(name, None)
 
     def select_gated_cans(
@@ -1103,9 +1176,18 @@ class OracleTracker:
         """
         ts = time.time() if timestamp is None else float(timestamp)
         body_pose = _extract_body_pose(robot, self.last_valid_body, now_ts=ts)
+        footprint = _extract_robot_footprint(robot, self.last_valid_body, now_ts=ts)
         selected: dict[str, dict[str, Any] | None] = {}
         for name in CAN_NAMES:
-            cands = list(candidates.get(name) or [])
+            raw_cands = list(candidates.get(name) or [])
+            if footprint is not None:
+                cands = [
+                    c
+                    for c in raw_cands
+                    if not is_inside_robot_footprint((float(c["x_m"]), float(c["y_m"])), footprint[0], footprint[1])
+                ]
+            else:
+                cands = raw_cands
             if not cands:
                 selected[name] = None
                 continue
@@ -1138,7 +1220,7 @@ class OracleTracker:
                                 body_pose[0],
                                 body_pose[1],
                             )
-                            if (0.04 <= rx_c <= 0.22) and (abs(ry_c) <= 0.085):
+                            if (0.096 <= rx_c <= 0.22) and (abs(ry_c) <= 0.075):
                                 pocket_cands.append(c)
                     # (a) Einziger Kandidat im Schieber-Trichter (auch wenn am Tischrand ein Stoerobjekt liegt,
                     #     oder wenn zuvor keine Dose im Schieber war und nur 1 Gesamtkandidat existiert)
@@ -1241,7 +1323,7 @@ class OracleTracker:
                 rx, ry = to_robot_frame(c_xy, r_xy, r_yaw)
                 bearing_deg = math.degrees(math.atan2(ry, rx))
                 dist_front_m = math.hypot(rx, ry) - 0.085
-                in_funnel = (0.06 <= rx <= 0.195) and (abs(ry) <= 0.055)
+                in_funnel = (0.095 <= rx <= 0.195) and (abs(ry) <= 0.055)
                 if (-0.02 <= rx <= 0.17) and (0.055 < abs(ry) <= 0.15):
                     knuckle_side = "left" if ry > 0 else "right"
                 info.update(
@@ -1812,11 +1894,13 @@ class OverheadOracle:
             else None
         )
         body_pose = _extract_body_pose(aruco_robot, self.tracker.last_valid_body, now_ts=ts)
+        footprint = _extract_robot_footprint(aruco_robot, self.tracker.last_valid_body, now_ts=ts)
         can_cands = detect_can_candidates_bev(
             bev,
             self.geom,
             exclude_polys_bev=exclude_polys,
             pusher_pose=body_pose,
+            robot_footprint=footprint,
         )
         cans = self.tracker.select_gated_cans(can_cands, timestamp=ts, robot=aruco_robot)
         if aruco_robot is not None:
