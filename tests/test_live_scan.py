@@ -63,3 +63,31 @@ def test_scan_run_with_fake_robot(tmp_path, monkeypatch):
     assert str(d["pos_id"]) == "t1" and d["turn_cycles_cum"].max() > 0
     assert (tmp_path / "scan_index.csv").read_text().count("\n") == 2
     assert "left" in fake.cmds  # TURN_LEFT gesendet
+
+
+def test_scan_records_overhead_ground_truth(tmp_path, monkeypatch):
+    """--overhead: je Bild ein Orakel-Schnappschuss als gt_* (fuer die Encoder-Zusatzaufnahmen)."""
+    fake = FakeRobot()
+
+    class _OH:
+        def __init__(self, url):
+            self.n = 0
+
+        def health(self):
+            return {"ok": True}
+
+        def state(self, t=None):
+            self.n += 1
+            return {"gt_valid": self.n % 2 == 1, "robot_xy_yaw": [0.1, -0.2, 0.05], "cans_xy": [None] * 4,
+                    "cans_valid": [False] * 4, "can_in_pusher": [False] * 4}
+
+    monkeypatch.setattr(live_scan, "OverheadClient", _OH)
+    monkeypatch.setattr(live_scan, "RaspClawsHardwareBridge", lambda host: RaspClawsHardwareBridge(robot=fake))
+    monkeypatch.setattr(sys, "argv", ["live_scan", "--pos-id", "oh", "--turns", "0", "--pans=-22.5,0,22.5",
+                                      "--tilts=0", "--frames-per-pose", "2", "--head-dt", "0", "--no-gui",
+                                      "--overhead", "http://x", "--out-dir", str(tmp_path)])
+    live_scan.main()
+    d = np.load(next(tmp_path.glob("live_scan_live_oh_*.npz")))
+    assert len(d["gt_valid"]) == len(d["moving"]) == 6
+    assert d["gt_valid"].sum() == 3 and np.allclose(d["gt_robot_xy_yaw"][d["gt_valid"]][:, :2], [0.1, -0.2])
+    assert str(d["overhead_url"]) == "http://x"

@@ -42,6 +42,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 
 from robot.episode_io import EpisodeRecorder
 from robot.live_fsm import _hud_frame
+from robot.overhead_client import OverheadClient, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
 from sim.retina import extract_retina_v1
 from sim.safety_detector import (
@@ -107,6 +108,8 @@ def main() -> None:
     ap.add_argument("--host", type=str, default="192.168.2.126")
     ap.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "data" / "episodes" / "live_scan")
     ap.add_argument("--no-gui", action="store_true")
+    ap.add_argument("--overhead", default=None, metavar="URL",
+                    help="Deckenkamera-Orakel (overhead_v1): je Bild zur Bildzeit abfragen, als gt_* speichern; nur Messung")
     args = ap.parse_args()
 
     pans, tilts = _parse_list(args.pans), _parse_list(args.tilts)
@@ -128,6 +131,10 @@ def main() -> None:
                                                "tilt_target_deg")}
     hud_frames: list[np.ndarray] = []
     raw_frames: list[np.ndarray] = []
+    overhead = OverheadClient(args.overhead) if args.overhead else None
+    if overhead is not None and overhead.health() is None:
+        print("[live_scan] Deckenkamera nicht erreichbar - gt_* bleiben leer")
+    snaps: list = []
     bridge = RaspClawsHardwareBridge(host=args.host)
     robot = bridge.robot
     t0 = time.monotonic()
@@ -172,6 +179,8 @@ def main() -> None:
         """Ein Bild aufnehmen; gibt die (geschildete) Aktion zurueck."""
         nonlocal prev_act
         rgb, age = bridge.capture_rgb()
+        if overhead is not None:  # nur Messung, geht nirgends in Kopf/Bewegung
+            snaps.append(overhead.state(time.time() - float(age or 0.0)))
         fovea, periph = extract_retina_v1(rgb)
         pan, tilt = bridge.head_angles_deg()
         sb, _ = tracker.update(fovea, periph, pan, tilt, prev_action_id=prev_act, frame_age_sec=age)
@@ -270,6 +279,12 @@ def main() -> None:
         dry_run=np.asarray(bool(args.dry_run)),
         hold_sec=np.asarray(float(args.hold)),
     )
+    if overhead is not None and snaps:
+        n = len(extra["moving"])
+        payload.update(overhead_arrays(snaps[:n], extra["tilt_target_deg"][:len(snaps[:n])]),
+                       overhead_url=np.asarray(args.overhead), gt_head_tilt_source=np.asarray("commanded"))
+        oa_valid = payload["gt_valid"]
+        print(f"[live_scan] Deckenkamera: {int(oa_valid.sum())}/{len(oa_valid)} Bilder mit gueltiger Rumpf-Pose")
     np.savez_compressed(npz_path, **payload)
     print(f"[live_scan] episode -> {npz_path}  ({len(extra['moving'])} Bilder, {reason})")
 
