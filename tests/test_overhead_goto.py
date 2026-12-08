@@ -18,8 +18,8 @@ class _World:
         self.x, self.y, self.yaw = x, y, math.radians(yaw_deg)
         self.act, self.t0, self.now = ACTION_STOP, 0.0, 0.0
         self.cans = cans or [None] * 4
-        self.fwd = self.rng.uniform(0.019, 0.029)        # je Lauf andere Schrittlaenge
-        self.rot = math.radians(self.rng.uniform(15, 25))
+        self.fwd = self.rng.uniform(0.028, 0.044)        # je Lauf andere Schrittlaenge (Probe: 3.2-4.2 cm)
+        self.rot = math.radians(self.rng.uniform(12, 22))
         self.drift = self.rng.uniform(-0.15, 0.15)        # Seitenzug beim Laufen (rad je Zyklus)
 
     def sleep(self, s):
@@ -56,6 +56,9 @@ def test_next_move_rules() -> None:
     assert next_move((0, 0, 0), (-0.40, 0, 0), c)[0] in (ACTION_TURN_LEFT, ACTION_TURN_RIGHT)
     assert next_move((0, 0, 0), (0.01, 0, 30), c)[0] == ACTION_TURN_LEFT        # am Ort: Richtung
     assert next_move((0, 0, 3), (0.01, 0, 0), c) == (ACTION_STOP, 0.0)
+    assert next_move((0, 0, 0), (-0.03, -0.03, 0), c)[0] == ACTION_BACKWARD     # Probe 2: knapp vorbei, nicht umdrehen
+    assert next_move((0, 0, 10), (0.04, 0, 0), c)[0] == ACTION_FORWARD
+    assert next_move((0, 0, 10), (0.04, 0, 0), c, placed=True)[0] == ACTION_TURN_RIGHT  # nach Ankunft: nur drehen
     a, cyc = next_move((0, 0, 0), (2.0, 0, 0), c)
     assert a == ACTION_FORWARD and cyc == c.max_cycles
 
@@ -73,7 +76,7 @@ def test_goto_converges_from_random_starts(seed: int) -> None:
     tx, ty = rng.uniform(-0.3, 0.3), rng.uniform(-0.25, 0.25)
     res = goto(w, w, (tx, ty, face_yaw("B", (tx, ty))), sleep=w.sleep, log=lambda *_: None)
     assert res["ok"], res
-    assert res["err_cm"] <= 3.5 and res["err_deg"] <= 7.0
+    assert res["err_cm"] <= 4.6 and res["err_deg"] <= 7.0  # nach Ankunft bis 1.5 x tol (Drehen versetzt)
     assert res["moves"] <= 60
 
 

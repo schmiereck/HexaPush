@@ -41,11 +41,14 @@ class GotoConfig:
     tol_m: float = 0.03
     tol_deg: float = 6.0
     aim_deg: float = 20.0          # groesserer Peilfehler: erst drehen
-    step_m: float = 0.024          # Weg je Gangzyklus geradeaus (Live 51-60: 2.3-2.5 cm)
-    turn_deg: float = 20.0         # Drehung je Gangzyklus (Live: 18-22 Grad)
+    step_m: float = 0.036          # Weg je Gangzyklus geradeaus (goto-Probe 2026-12-08: 3.2-4.2 cm)
+    turn_deg: float = 17.0         # Drehung je Gangzyklus (goto-Probe: 13-18 Grad)
+    gain: float = 0.8              # Anteil des Reststuecks je Puls (lieber zu kurz als ueber das Ziel)
     min_cycles: float = 0.25
     max_cycles: float = 2.0
-    back_m: float = 0.10           # Ziel hinter dem Roboter und naeher als das: rueckwaerts statt umdrehen
+    back_m: float = 0.10           # Ziel hinter dem Roboter (|Peilung| > back_deg) und naeher: rueckwaerts
+    back_deg: float = 110.0
+    reenter: float = 1.5           # nach Ankunft erst bei > reenter * tol_m wieder fahren (Drehen versetzt etwas)
 
 
 def _wrap_deg(a: float) -> float:
@@ -57,8 +60,9 @@ def in_bounds(x: float, y: float) -> bool:
 
 
 def next_move(pose: tuple[float, float, float], target: tuple[float, float, float],
-              cfg: GotoConfig = GotoConfig()) -> tuple[int, float]:
-    """pose/target = (x m, y m, yaw Grad). Rueckgabe (Aktion, Gangzyklen); (ACTION_STOP, 0) = am Ziel."""
+              cfg: GotoConfig = GotoConfig(), placed: bool = False) -> tuple[int, float]:
+    """pose/target = (x m, y m, yaw Grad). Rueckgabe (Aktion, Gangzyklen); (ACTION_STOP, 0) = am Ziel.
+    placed: Ort war schon erreicht (dann Ortsfehler bis reenter * tol_m hinnehmen und nur noch drehen)."""
     x, y, yaw = pose
     tx, ty, tyaw = target
     dx, dy = tx - x, ty - y
@@ -67,13 +71,14 @@ def next_move(pose: tuple[float, float, float], target: tuple[float, float, floa
     def clamp(c: float) -> float:
         return min(cfg.max_cycles, max(cfg.min_cycles, c))
 
-    if dist > cfg.tol_m:
+    if dist > cfg.tol_m * (cfg.reenter if placed else 1.0):
         bearing = _wrap_deg(math.degrees(math.atan2(dy, dx)) - yaw)
-        if abs(bearing) > 180.0 - cfg.aim_deg and dist < cfg.back_m:
-            return ACTION_BACKWARD, clamp(dist / cfg.step_m)
+        if abs(bearing) > cfg.back_deg and dist < cfg.back_m:
+            along = dist * abs(math.cos(math.radians(bearing)))
+            return ACTION_BACKWARD, clamp(cfg.gain * along / cfg.step_m)
         if abs(bearing) > cfg.aim_deg:
             return (ACTION_TURN_LEFT if bearing > 0 else ACTION_TURN_RIGHT), clamp(abs(bearing) / cfg.turn_deg)
-        return ACTION_FORWARD, clamp(dist / cfg.step_m)
+        return ACTION_FORWARD, clamp(cfg.gain * dist / cfg.step_m)
     err = _wrap_deg(tyaw - yaw)
     if abs(err) > cfg.tol_deg:
         return (ACTION_TURN_LEFT if err > 0 else ACTION_TURN_RIGHT), clamp(abs(err) / cfg.turn_deg)
@@ -105,7 +110,8 @@ def measure(oh, polls: int, gap: float, sleep=time.sleep) -> tuple[tuple[float, 
     xs, ys, ss, cs, cans = [], [], [], [], []
     for i in range(polls):
         s = oh.state()
-        if s and s.get("gt_valid") and s.get("robot_xy_yaw") is not None:
+        # Navigation darf auch die Kopf-Marker-Pose nutzen (Kopf steht gerade); gt_valid nur bei Rumpf-Markern
+        if s and s.get("robot_xy_yaw") is not None and (s.get("gt_valid") or s.get("robot_mode") == "aruco_head_only"):
             x, y, yaw = s["robot_xy_yaw"]
             xs.append(x), ys.append(y), ss.append(math.sin(yaw)), cs.append(math.cos(yaw))
             cans = [p if (p is not None and v) else None
@@ -132,11 +138,13 @@ def goto(bridge, oh, target: tuple[float, float, float], cfg: GotoConfig = GotoC
         return {"ok": False, "reason": f"can_{k}_in_path", "moves": 0, "pose": pose}
     moves = 0
     reason = "max_moves"
+    placed = False
     while moves < max_moves:
         if not in_bounds(pose[0], pose[1]):
             reason = "pose_out_of_bounds"
             break
-        act, cyc = next_move(pose, target, cfg)
+        placed = placed or math.hypot(target[0] - pose[0], target[1] - pose[1]) <= cfg.tol_m
+        act, cyc = next_move(pose, target, cfg, placed)
         if act == ACTION_STOP:
             reason = "arrived"
             break
@@ -187,11 +195,14 @@ def main() -> None:
                    hold=args.hold, settle=args.settle, max_moves=args.max_moves, can_clear=args.can_clear)
     except KeyboardInterrupt:
         pass
+    except Exception as exc:  # noqa: BLE001 - z. B. Verbindung zum Pi weg: melden, sauber beenden
+        res = {"ok": False, "reason": f"error: {exc!r}"}
     finally:
-        try:
-            bridge.apply_action(ACTION_STOP)
-        finally:
-            bridge.close()
+        for fn in (lambda: bridge.apply_action(ACTION_STOP), bridge.close):
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[goto] beim Beenden: {exc!r}")
     print(f"[goto] Ziel ({x:+.3f},{y:+.3f},{yaw:+.1f}) -> {res}")
     sys.exit(0 if res.get("ok") else 1)
 
