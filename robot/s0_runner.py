@@ -502,6 +502,11 @@ class RaspClawsHardwareBridge:
                     res = f"Fehler: {exc!r}"
                 ok = res is not None and "servoStandby" in str(res)
                 print(f"[bridge] Servo-Standby {'quittiert' if ok else 'NICHT quittiert'}: {res!r}", flush=True)
+                if ok and hasattr(self.robot, "_connected"):
+                    # RaspClaws.close() schickte sonst danach noch DS/TS; seit Pi-Commit 13b3f98 (2026-12-05) loest
+                    # jeder Stopp im Stand ein Fuesse-Absenken im Gangthread aus, das die PWM nach dem Standby wieder
+                    # einschaltet (Live 58-60: quittiert, Servos trotzdem hart). Also Socket ohne weitere Befehle zu.
+                    self.robot._connected = False
         finally:
             self.robot.close()
 

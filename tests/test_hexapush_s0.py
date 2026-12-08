@@ -523,7 +523,7 @@ def test_bridge_close_sends_acknowledged_standby_before_closing(capsys) -> None:
 
     class _R:
         def __init__(self, answer):
-            self.calls, self.answer = [], answer
+            self.calls, self.answer, self._connected = [], answer, True
 
         def stop_all(self):
             self.calls.append("stop_all")
@@ -540,9 +540,11 @@ def test_bridge_close_sends_acknowledged_standby_before_closing(capsys) -> None:
     ok = _R("servoStandby")
     RaspClawsHardwareBridge(robot=ok).close()
     assert ok.calls == ["standby", "close"]
+    assert ok._connected is False  # nach quittiertem Standby keine Stopp-Befehle mehr (Pi 13b3f98 weckt sonst)
     assert "quittiert" in capsys.readouterr().out
     for bad in (None, OSError("weg")):
         r = _R(bad)
         RaspClawsHardwareBridge(robot=r).close()
         assert r.calls == ["standby", "close"]
+        assert r._connected is True  # ohne Quittung macht RaspClaws.close() seinen eigenen Standby-Versuch
         assert "NICHT quittiert" in capsys.readouterr().out
