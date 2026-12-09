@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 
-SAFETY_SPEC_VERSION = "safety_v2.4"   # v2.1: yellow/wood; v2.2: mint/sky; v2.3: tilt+AWB red; v2.4: sliding centered pocket
+SAFETY_SPEC_VERSION = "safety_v2.5"   # v2.3: tilt+AWB red; v2.4: sliding centered; v2.5: lamp-lit pale yellow + 1-gap run
 
 # Aktions-IDs gemaess spec/SPEC.md Section 3 (actions_v1)
 ACTION_STOP = 0
@@ -92,6 +92,14 @@ class SafetyDetectorConfig:
     can_cyan_hue_deg: tuple[float, float] = (165.0, 215.0)
     can_cyan_hsv_sat_min: float = 0.60
     can_cyan_value_min: float = 150.0
+    # safety_v2.5 (2026-12-09, live 1796845195 vs. 1796842683/3037/4655 + MuJoCo LOOK_V6 wall):
+    # Im hellen Lampenkegel clippt der Gruenkanal der blassgelben Dose (G >= 225, z. B. RGB=(206,250,204)),
+    # sodass hsv_s auf 0.16..0.24 abfaellt; G-R >= 14 und G-B >= 32 trennen sie scharf von weisser Bande (G-R ~ +3)
+    # und gruenlich-gelbem Holztisch (G <= 200 oder G-R <= +11).
+    can_pale_yellow_hue_deg: tuple[float, float] = (65.0, 165.0)
+    can_pale_yellow_g_min: float = 225.0
+    can_pale_yellow_gr_min: float = 14.0
+    can_pale_yellow_gb_min: float = 32.0
     # safety_v2.3 (2026-12-09, live runs 1796746880..1796803287): close-up red cans under picamera2 AWB read hue
     # 320-335 deg (R > B > G); keep purple exclusion at 272-315 deg so true violet clutter stays blocked
     can_purple_hue_deg: tuple[float, float] = (272.0, 315.0)
@@ -133,13 +141,14 @@ def _eval_can_pocket(
     pocket: np.ndarray,
     c: SafetyDetectorConfig,
     contiguous_centered_min_side: float = 0.0,
+    max_col_gap: int = -1,
 ) -> tuple[float, float]:
     """Berechnet `(can_frac, median_hsv_s)` auf einem `(3, H, W)`-Peripherie-Fenster.
 
-    Wenn `contiguous_centered_min_side > 0` (bei `tilt < 0`, `safety_v2.4`), zaehlt nur der laengste
-    horizontal zusammenhaengende Spaltenblock aktiver Dosenpixel und muss beide Haelften der Schieber-
-    oeffnung (`cols :6` und `cols 6:`) jeweils mindestens zu `contiguous_centered_min_side` fuellen.
-    Das verwirft seitliche Knoechel-Dosen (`|ry| > 5.5 cm`) sowie isolierte Rand-Rauschpixel.
+    Wenn `max_col_gap >= 0` (bei `tilt = 0`: `max_col_gap = 1` gegen Zwei-Dosen-Summen ueber leere Tischmitte bei
+    gleichzeitiger Ueberbrueckung eines 1-Spalten-Glanzstreifens; bei `tilt < 0`: `max_col_gap = 0` + bilaterale
+    Zentrierung `contiguous_centered_min_side > 0`), zaehlt nur der laengste horizontal zusammenhaengende Spaltenblock
+    aktiver Dosenpixel.
     """
     p_max = pocket.max(axis=0)
     p_sat = p_max - pocket.min(axis=0)
@@ -159,8 +168,17 @@ def _eval_can_pocket(
     )
     b0, b1 = c.can_cyan_hue_deg
     can_px |= (p_hue >= b0) & (p_hue <= b1) & (p_hsv_s >= c.can_cyan_hsv_sat_min) & (p_max >= c.can_cyan_value_min)
+    py0, py1 = c.can_pale_yellow_hue_deg
+    can_px |= (
+        (pocket[1] >= c.can_pale_yellow_g_min)
+        & ((pocket[1] - pocket[0]) >= c.can_pale_yellow_gr_min)
+        & ((pocket[1] - pocket[2]) >= c.can_pale_yellow_gb_min)
+        & (p_hue >= py0)
+        & (p_hue <= py1)
+    )
     med_s = float(np.median(p_hsv_s))
-    if contiguous_centered_min_side > 0.0:
+    eff_gap = 0 if (contiguous_centered_min_side > 0.0 and max_col_gap < 0) else max_col_gap
+    if eff_gap >= 0:
         w_cols = int(can_px.shape[1])
         col_any = can_px.any(axis=0)
         best_s, best_e, best_cnt = 0, 0, -1
@@ -170,20 +188,28 @@ def _eval_can_pocket(
                 s += 1
                 continue
             e = s + 1
-            while e < w_cols and col_any[e]:
-                e += 1
-            cnt = int(can_px[:, s:e].sum())
+            last_on = s
+            while e < w_cols:
+                if col_any[e]:
+                    last_on = e
+                    e += 1
+                elif e - last_on <= eff_gap:
+                    e += 1
+                else:
+                    break
+            cnt = int(can_px[:, s : last_on + 1].sum())
             if cnt > best_cnt:
-                best_s, best_e, best_cnt = s, e, cnt
-            s = e
+                best_s, best_e, best_cnt = s, last_on + 1, cnt
+            s = last_on + 1
         if best_cnt <= 0:
             return 0.0, med_s
         mask_run = np.zeros(w_cols, dtype=bool)
         mask_run[best_s:best_e] = True
         can_run = can_px & mask_run[None, :]
-        half = w_cols // 2
-        if min(float(np.mean(can_run[:, :half])), float(np.mean(can_run[:, half:]))) < contiguous_centered_min_side:
-            return 0.0, med_s
+        if contiguous_centered_min_side > 0.0:
+            half = w_cols // 2
+            if min(float(np.mean(can_run[:, :half])), float(np.mean(can_run[:, half:]))) < contiguous_centered_min_side:
+                return 0.0, med_s
         return float(np.mean(can_run)), med_s
     return float(np.mean(can_px)), med_s
 
@@ -220,7 +246,7 @@ def compute_safety_bits_v1(
     can_shift = min(6, max(0, int(round(-tilt * 0.5))))
     if can_shift == 0:
         can_r0 = 13
-        can_frac, can_hsv_med = _eval_can_pocket(per[:, 13:16, 2:14], c)
+        can_frac, can_hsv_med = _eval_can_pocket(per[:, 13:16, 2:14], c, max_col_gap=1)
         has_can_in_pusher = can_frac >= c.can_in_pusher_frac
     else:
         r_top = max(4, 13 - can_shift)
@@ -233,6 +259,7 @@ def compute_safety_bits_v1(
                 per[:, r_try : r_try + 3, 2:14],
                 c,
                 contiguous_centered_min_side=c.can_in_pusher_tilt_min_side_frac,
+                max_col_gap=0,
             )
             if f_try > can_frac:
                 can_r0, can_frac, can_hsv_med = r_try, f_try, hsv_try
