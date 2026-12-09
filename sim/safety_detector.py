@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 
-SAFETY_SPEC_VERSION = "safety_v2.3"   # v2.1: yellow/wood; v2.2: mint-green/sky-blue; v2.3: tilt-shifted pocket + AWB red
+SAFETY_SPEC_VERSION = "safety_v2.4"   # v2.1: yellow/wood; v2.2: mint/sky; v2.3: tilt+AWB red; v2.4: sliding centered pocket
 
 # Aktions-IDs gemaess spec/SPEC.md Section 3 (actions_v1)
 ACTION_STOP = 0
@@ -72,6 +72,12 @@ class SafetyDetectorConfig:
     can_sat_min: float = 50.0
     can_hsv_sat_min: float = 0.50
     can_in_pusher_frac: float = 0.55
+    # safety_v2.4 (2026-12-09, 20-fold LORO-CV ueber alle Kopf-unten-Laeufe + MuJoCo sim_s1_v5/v6):
+    # Bei tilt < 0 gleitet das 3x12-Fenster ueber rows r_top..r_bot (ohne row 15 am Roboter-Vorderfuss) und verlangt
+    # genau einen zusammenhaengenden Spaltenblock (max_gap=0) mit bilateraler Zentrierung (>= 4/18 je Haelfte 2:8 & 8:14)
+    # und >= 19/36 Pixeln (>= 0.52, strikt oberhalb 18/36 = 0.50 einer mittigen Dose ab rx >= 24 cm in MuJoCo).
+    can_in_pusher_tilt_frac: float = 0.52
+    can_in_pusher_tilt_min_side_frac: float = 4.0 / 18.0
     # safety_v2.1 (live run 50, 2026-12-07): warm lamp light makes the beech table read hue 45-55 deg at HSV sat
     # 0.49-0.51; in this hue band a can pixel needs more saturation. The band ends at 57 deg: the real ochre yellow
     # can reads hue 62-65 deg at sat ~0.54 in the pusher (live scan 1796553537), so it keeps the 0.50 threshold
@@ -123,8 +129,18 @@ def _can_hue_mask(rgb_patch: np.ndarray, purple_hue_deg: tuple[float, float] = (
     return ~(is_cyan | is_purple)
 
 
-def _eval_can_pocket(pocket: np.ndarray, c: SafetyDetectorConfig) -> tuple[float, float]:
-    """Berechnet `(can_frac, median_hsv_s)` auf einem `(3, H, W)`-Peripherie-Fenster."""
+def _eval_can_pocket(
+    pocket: np.ndarray,
+    c: SafetyDetectorConfig,
+    contiguous_centered_min_side: float = 0.0,
+) -> tuple[float, float]:
+    """Berechnet `(can_frac, median_hsv_s)` auf einem `(3, H, W)`-Peripherie-Fenster.
+
+    Wenn `contiguous_centered_min_side > 0` (bei `tilt < 0`, `safety_v2.4`), zaehlt nur der laengste
+    horizontal zusammenhaengende Spaltenblock aktiver Dosenpixel und muss beide Haelften der Schieber-
+    oeffnung (`cols :6` und `cols 6:`) jeweils mindestens zu `contiguous_centered_min_side` fuellen.
+    Das verwirft seitliche Knoechel-Dosen (`|ry| > 5.5 cm`) sowie isolierte Rand-Rauschpixel.
+    """
     p_max = pocket.max(axis=0)
     p_sat = p_max - pocket.min(axis=0)
     p_hsv_s = p_sat / np.maximum(p_max, 1.0)
@@ -143,7 +159,33 @@ def _eval_can_pocket(pocket: np.ndarray, c: SafetyDetectorConfig) -> tuple[float
     )
     b0, b1 = c.can_cyan_hue_deg
     can_px |= (p_hue >= b0) & (p_hue <= b1) & (p_hsv_s >= c.can_cyan_hsv_sat_min) & (p_max >= c.can_cyan_value_min)
-    return float(np.mean(can_px)), float(np.median(p_hsv_s))
+    med_s = float(np.median(p_hsv_s))
+    if contiguous_centered_min_side > 0.0:
+        w_cols = int(can_px.shape[1])
+        col_any = can_px.any(axis=0)
+        best_s, best_e, best_cnt = 0, 0, -1
+        s = 0
+        while s < w_cols:
+            if not col_any[s]:
+                s += 1
+                continue
+            e = s + 1
+            while e < w_cols and col_any[e]:
+                e += 1
+            cnt = int(can_px[:, s:e].sum())
+            if cnt > best_cnt:
+                best_s, best_e, best_cnt = s, e, cnt
+            s = e
+        if best_cnt <= 0:
+            return 0.0, med_s
+        mask_run = np.zeros(w_cols, dtype=bool)
+        mask_run[best_s:best_e] = True
+        can_run = can_px & mask_run[None, :]
+        half = w_cols // 2
+        if min(float(np.mean(can_run[:, :half])), float(np.mean(can_run[:, half:]))) < contiguous_centered_min_side:
+            return 0.0, med_s
+        return float(np.mean(can_run)), med_s
+    return float(np.mean(can_px)), med_s
 
 
 def compute_safety_bits_v1(
@@ -168,27 +210,33 @@ def compute_safety_bits_v1(
     frame_mean = float(per.mean())
     is_stale = (float(frame_age_sec) > c.camera_stale_sec) or (frame_mean < c.dark_frame_mean)
 
-    # 2) can_in_pusher (safety_v2.3): kopfwinkelkompensierte Schieber-Tasche ueber cols 2:14.
-    #    Bei tilt < 0 wandert der farbige Dosendeckel im Bild um ~0.5 Peripherie-Zeilen/Grad nach oben
-    #    (bei tilt = -9.93 deg: rows 8:11 ueber dem ~5-mm-Metallring in rows 10:12, Rumpfwand darunter in rows 12:15).
+    # 2) can_in_pusher (safety_v2.4): kopfwinkelkompensierte Schieber-Tasche ueber cols 2:14.
+    #    Bei tilt = 0 unveraendert periph[:, 13:16, 2:14] (>= 0.55).
+    #    Bei tilt < 0 gleitet das 3x12-Fenster ueber rows r_top..r_bot (bei -9.93 deg: 8:11, 9:12, 10:13, 11:14, 12:15;
+    #    ohne row 15 am Roboter-Vorderfuss) und verlangt einen zusammenhaengenden, bilateral zentrierten Spaltenblock
+    #    (>= 4/18 je Haelfte, >= 0.52 = 19/36 Pixel), sodass Deckel/Rumpf ober- oder unterhalb des 5-mm-Metallrings
+    #    sicher getroffen, Knoechel-Dosen und Bodenreflexe aber sauber abgewiesen werden.
     tilt = float(head_tilt_deg)
     can_shift = min(6, max(0, int(round(-tilt * 0.5))))
     if can_shift == 0:
         can_r0 = 13
         can_frac, can_hsv_med = _eval_can_pocket(per[:, 13:16, 2:14], c)
+        has_can_in_pusher = can_frac >= c.can_in_pusher_frac
     else:
-        r_lid = max(4, 13 - can_shift)
-        r_body = max(r_lid, 13 - max(0, can_shift - 4))
-        frac_lid, hsv_lid = _eval_can_pocket(per[:, r_lid : r_lid + 3, 2:14], c)
-        if r_body != r_lid:
-            frac_body, hsv_body = _eval_can_pocket(per[:, r_body : r_body + 3, 2:14], c)
-            if frac_body > frac_lid:
-                can_r0, can_frac, can_hsv_med = r_body, frac_body, hsv_body
-            else:
-                can_r0, can_frac, can_hsv_med = r_lid, frac_lid, hsv_lid
-        else:
-            can_r0, can_frac, can_hsv_med = r_lid, frac_lid, hsv_lid
-    has_can_in_pusher = can_frac >= c.can_in_pusher_frac
+        r_top = max(4, 13 - can_shift)
+        r_bot = max(r_top, 13 - max(0, can_shift - 4))
+        can_r0 = r_top
+        can_frac = -1.0
+        can_hsv_med = 0.0
+        for r_try in range(r_top, r_bot + 1):
+            f_try, hsv_try = _eval_can_pocket(
+                per[:, r_try : r_try + 3, 2:14],
+                c,
+                contiguous_centered_min_side=c.can_in_pusher_tilt_min_side_frac,
+            )
+            if f_try > can_frac:
+                can_r0, can_frac, can_hsv_med = r_try, f_try, hsv_try
+        has_can_in_pusher = can_frac >= c.can_in_pusher_tilt_frac
 
     # 3) wall_near: neigungsgesteuert verschobenes Bandenband + relativer Lichtkontrast
     tilt_shift = min(8, max(0, int(round(-tilt / 6.0))))

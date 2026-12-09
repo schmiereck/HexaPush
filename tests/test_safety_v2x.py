@@ -1,4 +1,4 @@
-"""safety_v2.1..v2.3: beech table is no can; red/yellow/mint-green/sky-blue cans fire across head tilts (0 and -10 deg)."""
+"""safety_v2.1..v2.4: beech table is no can; red/yellow/mint-green/sky-blue cans fire across head tilts (0 and -10 deg)."""
 import glob
 import re
 
@@ -19,7 +19,7 @@ def _bits(pocket_rgb):
 
 
 def test_version():
-    assert SAFETY_SPEC_VERSION == "safety_v2.3"
+    assert SAFETY_SPEC_VERSION == "safety_v2.4"
 
 
 @pytest.mark.parametrize("rgb", [(141, 130, 72), (129, 118, 63), (108, 96, 48), (119, 109, 58)])
@@ -160,18 +160,55 @@ def test_tilt_down_shifted_pocket_and_awb_red_vs_purple():
         assert ((bp >> BIT_CAN_IN_PUSHER) & 1) == 0
 
 
+def test_tilt_down_sliding_mid_rows_knuckle_and_row15_rejection():
+    """safety_v2.4 synthetic checks (2026-12-09):
+    - Mid-row lid (rows 9:12 above silver rim in 13:14, like live 1796818680) fires 1 at tilt = -9.93 deg.
+    - Lateral/knuckle can on left half (cols 3:9) + isolated dark edge noise at col 13 (like 1796818316 t=61-62) fires 0.
+    - Bottom-row floor/chassis glare (rows 13:16 with row 15 full, like 1796841848) fires 0 at tilt = -9.93 deg.
+    - Distant centered 6-col can (18/36 = 0.50 < 0.52, like MuJoCo rx >= 0.24 m) fires 0."""
+    fov = np.full((3, 48, 48), 90, np.uint8)
+
+    # 1) Mid-row centered lid (rows 9:12, cols 3:13) above silver metal rim (rows 13:15) -> fires 1!
+    per_mid = np.full((3, 16, 16), 85, np.uint8)
+    per_mid[:, 9:12, 3:13] = np.array([204, 36, 26], np.uint8)[:, None, None]
+    per_mid[:, 13:15, 2:14] = np.array([175, 178, 188], np.uint8)[:, None, None]
+    b_mid, dg_mid = compute_safety_bits_v1(fov, per_mid, 0.0, -9.93)
+    assert ((b_mid >> BIT_CAN_IN_PUSHER) & 1) == 1
+    assert dg_mid["can_pocket_r0"] == 9.0
+
+    # 2) Lateral knuckle can (cols 3:9 -> 6 cols left-biased) + isolated noise at col 13 -> fires 0!
+    per_kn = np.full((3, 16, 16), 85, np.uint8)
+    per_kn[:, 9:15, 3:9] = np.array([204, 36, 26], np.uint8)[:, None, None]
+    per_kn[:, 9:15, 13:14] = np.array([120, 200, 110], np.uint8)[:, None, None]
+    b_kn, _ = compute_safety_bits_v1(fov, per_kn, 0.0, -9.93)
+    assert ((b_kn >> BIT_CAN_IN_PUSHER) & 1) == 0
+
+    # 3) Bottom-row glare (row 15 full, row 14 partial, rows 8:13 empty) -> fires 0 at tilt = -9.93 deg!
+    per_r15 = np.full((3, 16, 16), 85, np.uint8)
+    per_r15[:, 14:16, 2:14] = np.array([135, 162, 105], np.uint8)[:, None, None]
+    b_r15, _ = compute_safety_bits_v1(fov, per_r15, 0.0, -9.93)
+    assert ((b_r15 >> BIT_CAN_IN_PUSHER) & 1) == 0
+
+    # 4) Centered 6-col distant can (cols 5:11 -> 18/36 = 0.50 < 0.52) -> fires 0!
+    per_far = np.full((3, 16, 16), 85, np.uint8)
+    per_far[:, 8:15, 5:11] = np.array([204, 36, 26], np.uint8)[:, None, None]
+    b_far, _ = compute_safety_bits_v1(fov, per_far, 0.0, -9.93)
+    assert ((b_far >> BIT_CAN_IN_PUSHER) & 1) == 0
+
+
 @pytest.mark.parametrize(
     "stamp,min_recall",
     [
-        ("1796746880", 0.50),   # v2.2: 2/35 = 0.06 -> v2.3: 18/35 = 0.51
-        ("1796755812", 0.55),   # v2.2: 0/48 = 0.00 -> v2.3: 28/48 = 0.58 (tilt 0, AWB red)
-        ("1796755934", 0.50),   # v2.2: 0/60 = 0.00 -> v2.3: 33/60 = 0.55
-        ("1796756061", 0.55),   # v2.2: 0/34 = 0.00 -> v2.3: 21/34 = 0.62
-        ("1796803287", 0.90),   # v2.2: 7/42 = 0.17 -> v2.3: 40/42 = 0.95
+        ("1796746880", 0.60),   # v2.2: 2/35 = 0.06 -> v2.3: 18/35 = 0.51 -> v2.4: 23/35 = 0.66
+        ("1796755812", 0.55),   # v2.2: 0/48 = 0.00 -> v2.3/v2.4: 28/48 = 0.58 (tilt 0, AWB red)
+        ("1796755934", 0.50),   # v2.2: 0/60 = 0.00 -> v2.4: 30/60 = 0.50
+        ("1796756061", 0.55),   # v2.2: 0/34 = 0.00 -> v2.4: 19/34 = 0.56
+        ("1796803287", 0.90),   # v2.2: 7/42 = 0.17 -> v2.4: 39/42 = 0.93
+        ("1796818680", 0.80),   # v2.3: 7/35 = 0.20 -> v2.4: 31/35 = 0.89 (mid-row lid 9:12 above silver rim)
     ],
 )
 def test_live_tilt_down_and_awb_red_recall(stamp, min_recall):
-    """Live runs from 2026-12-08/09 where v2.2 dropped to 0.00-0.17 with head down (tilt ~ -9.93 deg) or AWB red."""
+    """Live runs from 2026-12-08/09 where v2.2/v2.3 dropped with head down (tilt ~ -9.93 deg) or AWB red."""
     d = _episode(stamp)
     tilts = d["head_tilt_deg"]
     gt_in = d["gt_can_in_pusher"].any(1)
@@ -180,3 +217,16 @@ def test_live_tilt_down_and_awb_red_recall(stamp, min_recall):
     assert len(idx) >= 10
     hits = sum(_live_bit(d, int(i)) for i in idx)
     assert hits / len(idx) >= min_recall, (stamp, hits, len(idx))
+
+
+def test_live_1796818316_no_knuckle_false_alarms():
+    """Live run 1796818316 (head down, red can outside left prong at ry=+8..9 cm, steps 61-62 & 104-105): 0 false bits."""
+    d = _episode("1796818316")
+    gt_v = d["gt_valid"].astype(bool)
+    gt_in = d["gt_can_in_pusher"].any(1)
+    tcan = int(d["task_id"][0]) // 2
+    cv = d["gt_cans_valid"][:, tcan]
+    neg_idx = np.flatnonzero(gt_v & (~gt_in) & cv)
+    assert len(neg_idx) >= 80
+    fps = [int(i) for i in neg_idx if _live_bit(d, int(i)) == 1]
+    assert fps == [], f"Unexpected false alarms in 1796818316: {fps}"
