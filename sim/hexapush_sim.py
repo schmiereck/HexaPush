@@ -83,8 +83,8 @@ class Geometry:
 
 # sim_s1_v6 (NetResearch 2026-12-09, Masse vom Nutzer per Massband): Linse 4,5 cm vor der Mitte der Rumpf-Marker
 # ID0/ID1, 14 cm ueber dem Tisch, Schwenkachse 3,5 cm hinter der Linse auf Linsenhoehe. Neigung / Bildwinkel: siehe
-# NetResearch LOGBUCH (Fit an Sim-Zwillingen echter Bilder); bis dahin wie v5.
-GEOMETRY_V6 = Geometry(cam_pos=(0.045, 0.0, 0.14), cam_pivot_x=0.010)
+# NetResearch LOGBUCH 2026-12-09 (Kantenbilder echt gegen Sim-Zwilling): Neigung -7.5; Bildwinkel offen, 41 bis zum Kameramodus.
+GEOMETRY_V6 = Geometry(cam_pos=(0.045, 0.0, 0.14), cam_pivot_x=0.010, cam_pitch_deg=-7.5)
 
 
 @dataclass(frozen=True)
