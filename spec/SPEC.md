@@ -1,6 +1,6 @@
-# HexaPush — Gemeinsame Spezifikation (`SPEC v0.2.0`)
+# HexaPush — Gemeinsame Spezifikation (`SPEC v0.2.1`)
 
-Version: `0.2.0` (`safety_v2.2`, reale `sim_s1_v5`-Gangkinematik & Kopfwinkel, explizite 12-Bit-Portcodes `code_v0`/`h0` inkl. Spiegelung, 64-Zustands-FSM-Exporte `.npz`, Deckenkamera-Orakel `overhead_v1` und Hindernis-Benchmark `sim_obstacle`).  
+Version: `0.2.1` (`safety_v2.3` mit kopfwinkelkompensierter `can_in_pusher`-Tasche, reale `sim_s1_v5`-Gangkinematik & Kopfwinkel, explizite 12-Bit-Portcodes `code_v0`/`h0` inkl. Spiegelung, 64-Zustands-FSM-Exporte `.npz`, Deckenkamera-Orakel `overhead_v1` und Hindernis-Benchmark `sim_obstacle`).  
 Änderungen an Schnittstellen oder Codes erhöhen die Versionsnummer und werden über ACC abgestimmt. Bestehende Port-Codes (`code_v0`, `h0`) werden niemals nachträglich umgedeutet; Erweiterungen erhalten eigene Versionsnamen (`code_v1`, `h1`).
 
 ---
@@ -76,7 +76,7 @@ Beide Seiten (`sim/` und `robot/`) rufen **exakt dieselbe Referenz-Implementieru
 
 ---
 
-## 4. 16-Bit-Port (`latent_port_v1`), Aktive 12-Bit-Codes (`code_v0`, `h0`) & Sicherheits-Detektor (`safety_v2.2`)
+## 4. 16-Bit-Port (`latent_port_v1`), Aktive 12-Bit-Codes (`code_v0`, `h0`) & Sicherheits-Detektor (`safety_v2.3`)
 
 Das Port-Wort für jeden ProveNet-Automaten und jede L1-Policy ist ein `uint16`:  
 `port_word = (free_bits_12 & 0x0FFF) | ((safety_bits_4 & 0x0F) << 12)`.
@@ -96,18 +96,18 @@ Das Port-Wort für jeden ProveNet-Automaten und jede L1-Policy ist ein `uint16`:
    - `Bit 6`: Gegen-Tor B sichtbar; `Bits 7..9`: B-Sektor (`sector8`); `Bits 10..11`: B-Distanz (`0..3` wie A).
 3. **Exakte Links/Rechts-Spiegelung (`robot/live_fsm.py --mirror`):** Involution auf `code_v0` / `h0` (spiegelt `sector8` `s -> 7 - s`, `goal_bearing` `b -> 3 - b`, `pan_b` `1 <-> 2`) und auf `action_id` (`TURN_LEFT <-> TURN_RIGHT`, `ARC_LEFT <-> ARC_RIGHT`, `LOOK_LEFT <-> LOOK_RIGHT`). Erlaubt alternierende Drehrichtungen gegen Kabelverdrillung ohne Neu-Beweis der Automaten.
 
-### 4.2 Feste Sicherheitsbits (`Bits 12..15`, `SAFETY_SPEC_VERSION = "safety_v2.2"`)
+### 4.2 Feste Sicherheitsbits (`Bits 12..15`, `SAFETY_SPEC_VERSION = "safety_v2.3"`)
 
 Identisch in `sim/` und `robot/` über [sim/safety_detector.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/safety_detector.py) (`compute_safety_bits_v1` + `SafetyTrackerV2`, getestet in [tests/test_safety_v2x.py](file:///C:/Users/thomas/Projekte/HexaPush/tests/test_safety_v2x.py)):
 
-| Port-Bit | `safety_bits` | Name | Exakte Definition in `safety_v2.2` |
+| Port-Bit | `safety_bits` | Name | Exakte Definition in `safety_v2.3` |
 | :---: | :---: | :--- | :--- |
 | `Bit 12` | `Bit 0` | `wall_near` | Neigungskompensiertes Band `periph[:, r0:r1, 1:15]` neutral-hell (`bright >= 135`, `hsv_s <= 0.18`, `bright >= 185` oder Kontrast nach oben `>= +42`) zu `>= 70 %` gefüllt, **oder** aktiver `wall_latch` (`<= 6` Schritte) in `SafetyTrackerV2` (Abbau durch `LOOK_DOWN <= -15°`, `BACKWARD` `-3`, Drehung `-2`). |
 | `Bit 13` | `Bit 1` | `camera_stale` | `frame_age_sec > 0.60 s` oder dunkles/defektes Bild (`periph.mean() < 2.0`). |
-| `Bit 14` | `Bit 2` | `can_in_pusher` | Untere Schieber-Tasche `periph[:, 13:16, 2:14]` zu **`>= 55 %`** mit gültigen Dosenpixeln gefüllt (unterdrückt durch Anti-Spoof, falls `wall_latch > 0` ohne `raw_wall` und ohne vorheriges `can_in_pusher`):<br>• **Basis:** `sat_abs >= 50` und `hsv_s >= 0.50`, Hue nicht Cyan (`165–198°`) und nicht Lila (`272–335°`).<br>• **`v2.1` Warmlicht-Holzband (`35–57°`):** braucht `hsv_s >= 0.58` (echtes Ockergelb liegt bei `62–65°` und behält `0.50`).<br>• **`v2.2` Mintgrün & Himmelblau:** zählt zusätzlich Pixel mit Hue `75–160°`, `hsv_s >= 0.30`, `sat_abs >= 25` (blasses Mintgrün) sowie Hue `165–215°`, `hsv_s >= 0.60`, `V >= 150` (helles Himmelblau). |
+| `Bit 14` | `Bit 2` | `can_in_pusher` | Kopfwinkelkompensierte Schieber-Tasche über `cols 2:14` zu **`>= 55 %`** mit gültigen Dosenpixeln gefüllt (`can_shift = min(6, max(0, round(-tilt * 0.5)))`: bei `tilt = 0°` `periph[:, 13:16, 2:14]`; bei `tilt < 0°` Maximum aus Deckel-Tasche `r_lid = max(4, 13 - can_shift)` [bei `-9.93°`: `8:11`, oberhalb des `5 mm`-Metallrings] und Rumpf-Tasche `r_body = max(r_lid, 13 - max(0, can_shift - 4))` [bei `-9.93°`: `12:15`]; unterdrückt durch Anti-Spoof, falls `wall_latch > 0` ohne `raw_wall` und ohne vorheriges `can_in_pusher`):<br>• **Basis (`v2.3`):** `sat_abs >= 50` und `hsv_s >= 0.50`, Hue nicht Cyan (`165–198°`) und nicht Lila (`272–315°`, sodass AWB-verschobenes Nahfeld-Rot bei `320–335°` erhalten bleibt).<br>• **`v2.1` Warmlicht-Holzband (`35–57°`):** braucht `hsv_s >= 0.58` (echtes Ockergelb liegt bei `62–65°` und behält `0.50`).<br>• **`v2.2` Mintgrün & Himmelblau:** zählt zusätzlich Pixel mit Hue `75–160°`, `hsv_s >= 0.30`, `sat_abs >= 25` (blasses Mintgrün) sowie Hue `165–215°`, `hsv_s >= 0.60`, `V >= 150` (helles Himmelblau). |
 | `Bit 15` | `Bit 3` | `servo_or_tilt_limit` | `|pan| >= 58.0°` oder `tilt <= -43.0°` oder `tilt >= +28.0°`. |
 
-> **Bekannte Grenzen von `safety_v2.2`:** (1) Bei starkem Gegenlicht wirkt die Dosenwand fast schwarz (Rot/Gelb im Schieber nur in `~15–30 %` der Einzelbilder über der Schwelle); `live_fsm.py` bestätigt einen Fang daher über ein gleitendes Fenster (`--capture-votes 3` aus `--capture-window 8`). (2) In der Simulation erzeugt die dunkelgrüne Zimmerwand (`--real-look`) über den Tischecken leicht erhöhte `can_in_pusher`-Fehlbits (reines Sim-Artefakt).
+> **Bekannte Grenzen von `safety_v2.3`:** (1) Bei starkem Gegenlicht wirkt die Dosenwand dunkel; `live_fsm.py` bestätigt einen Fang daher über ein gleitendes Fenster (`--capture-votes 3` aus `--capture-window 8`). (2) In der Simulation erzeugt die dunkelgrüne Zimmerwand (`--real-look`) über den Tischecken leicht erhöhte `can_in_pusher`-Fehlbits (reines Sim-Artefakt).
 
 ### 4.3 Formale ProveNet-Sicherheitsinvarianten
 

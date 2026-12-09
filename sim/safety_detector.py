@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 
-SAFETY_SPEC_VERSION = "safety_v2.2"   # v2.1: yellow/wood band (live run 50); v2.2: mint-green and sky-blue cans
+SAFETY_SPEC_VERSION = "safety_v2.3"   # v2.1: yellow/wood; v2.2: mint-green/sky-blue; v2.3: tilt-shifted pocket + AWB red
 
 # Aktions-IDs gemaess spec/SPEC.md Section 3 (actions_v1)
 ACTION_STOP = 0
@@ -86,6 +86,9 @@ class SafetyDetectorConfig:
     can_cyan_hue_deg: tuple[float, float] = (165.0, 215.0)
     can_cyan_hsv_sat_min: float = 0.60
     can_cyan_value_min: float = 150.0
+    # safety_v2.3 (2026-12-09, live runs 1796746880..1796803287): close-up red cans under picamera2 AWB read hue
+    # 320-335 deg (R > B > G); keep purple exclusion at 272-315 deg so true violet clutter stays blocked
+    can_purple_hue_deg: tuple[float, float] = (272.0, 315.0)
     # servo_or_tilt_limit: nahe mechanischem Kopf-Anschlag
     pan_limit_deg: float = 58.0
     tilt_min_deg: float = -43.0
@@ -112,12 +115,35 @@ def _hue_deg(rgb_patch: np.ndarray) -> np.ndarray:
     return np.mod(h6 * 60.0, 360.0)
 
 
-def _can_hue_mask(rgb_patch: np.ndarray) -> np.ndarray:
-    """Filtert Fremdfarben (Cyan 165-198 Grad, Lila/Magenta 272-335 Grad) aus Hintergrundmoebeln heraus."""
+def _can_hue_mask(rgb_patch: np.ndarray, purple_hue_deg: tuple[float, float] = (272.0, 315.0)) -> np.ndarray:
+    """Filtert Fremdfarben (Cyan 165-198 Grad, Lila/Violett 272-315 Grad) aus Hintergrundmoebeln heraus."""
     hue_deg = _hue_deg(rgb_patch)
     is_cyan = (hue_deg >= 165.0) & (hue_deg <= 198.0)
-    is_purple = (hue_deg >= 272.0) & (hue_deg <= 335.0)
+    is_purple = (hue_deg >= purple_hue_deg[0]) & (hue_deg <= purple_hue_deg[1])
     return ~(is_cyan | is_purple)
+
+
+def _eval_can_pocket(pocket: np.ndarray, c: SafetyDetectorConfig) -> tuple[float, float]:
+    """Berechnet `(can_frac, median_hsv_s)` auf einem `(3, H, W)`-Peripherie-Fenster."""
+    p_max = pocket.max(axis=0)
+    p_sat = p_max - pocket.min(axis=0)
+    p_hsv_s = p_sat / np.maximum(p_max, 1.0)
+    hue_ok = _can_hue_mask(pocket, purple_hue_deg=c.can_purple_hue_deg)
+    p_hue = _hue_deg(pocket)
+    y0, y1 = c.can_yellow_hue_deg
+    sat_need = np.where((p_hue >= y0) & (p_hue <= y1), max(c.can_hsv_sat_min, c.can_yellow_hsv_sat_min), c.can_hsv_sat_min)
+    can_px = (p_sat >= c.can_sat_min) & (p_hsv_s >= sat_need) & hue_ok
+    g0, g1 = c.can_green_hue_deg
+    can_px |= (
+        (p_hue >= g0)
+        & (p_hue <= g1)
+        & (p_hsv_s >= c.can_green_hsv_sat_min)
+        & (p_sat >= c.can_green_sat_min)
+        & (p_max >= c.can_green_value_min)
+    )
+    b0, b1 = c.can_cyan_hue_deg
+    can_px |= (p_hue >= b0) & (p_hue <= b1) & (p_hsv_s >= c.can_cyan_hsv_sat_min) & (p_max >= c.can_cyan_value_min)
+    return float(np.mean(can_px)), float(np.median(p_hsv_s))
 
 
 def compute_safety_bits_v1(
@@ -142,26 +168,29 @@ def compute_safety_bits_v1(
     frame_mean = float(per.mean())
     is_stale = (float(frame_age_sec) > c.camera_stale_sec) or (frame_mean < c.dark_frame_mean)
 
-    # 2) can_in_pusher: stark gesaettigtes Dosenobjekt (Dosenfarbe) im Schieber-Nahfeld
-    pocket = per[:, 13:16, 2:14]  # (3, 3, 12)
-    p_max = pocket.max(axis=0)
-    p_sat = p_max - pocket.min(axis=0)
-    p_hsv_s = p_sat / np.maximum(p_max, 1.0)
-    hue_ok = _can_hue_mask(pocket)
-    p_hue = _hue_deg(pocket)
-    y0, y1 = c.can_yellow_hue_deg
-    sat_need = np.where((p_hue >= y0) & (p_hue <= y1), max(c.can_hsv_sat_min, c.can_yellow_hsv_sat_min), c.can_hsv_sat_min)
-    can_px = (p_sat >= c.can_sat_min) & (p_hsv_s >= sat_need) & hue_ok
-    g0, g1 = c.can_green_hue_deg
-    can_px |= ((p_hue >= g0) & (p_hue <= g1) & (p_hsv_s >= c.can_green_hsv_sat_min) & (p_sat >= c.can_green_sat_min)
-               & (p_max >= c.can_green_value_min))
-    b0, b1 = c.can_cyan_hue_deg
-    can_px |= (p_hue >= b0) & (p_hue <= b1) & (p_hsv_s >= c.can_cyan_hsv_sat_min) & (p_max >= c.can_cyan_value_min)
-    can_frac = float(np.mean(can_px))
+    # 2) can_in_pusher (safety_v2.3): kopfwinkelkompensierte Schieber-Tasche ueber cols 2:14.
+    #    Bei tilt < 0 wandert der farbige Dosendeckel im Bild um ~0.5 Peripherie-Zeilen/Grad nach oben
+    #    (bei tilt = -9.93 deg: rows 8:11 ueber dem ~5-mm-Metallring in rows 10:12, Rumpfwand darunter in rows 12:15).
+    tilt = float(head_tilt_deg)
+    can_shift = min(6, max(0, int(round(-tilt * 0.5))))
+    if can_shift == 0:
+        can_r0 = 13
+        can_frac, can_hsv_med = _eval_can_pocket(per[:, 13:16, 2:14], c)
+    else:
+        r_lid = max(4, 13 - can_shift)
+        r_body = max(r_lid, 13 - max(0, can_shift - 4))
+        frac_lid, hsv_lid = _eval_can_pocket(per[:, r_lid : r_lid + 3, 2:14], c)
+        if r_body != r_lid:
+            frac_body, hsv_body = _eval_can_pocket(per[:, r_body : r_body + 3, 2:14], c)
+            if frac_body > frac_lid:
+                can_r0, can_frac, can_hsv_med = r_body, frac_body, hsv_body
+            else:
+                can_r0, can_frac, can_hsv_med = r_lid, frac_lid, hsv_lid
+        else:
+            can_r0, can_frac, can_hsv_med = r_lid, frac_lid, hsv_lid
     has_can_in_pusher = can_frac >= c.can_in_pusher_frac
 
     # 3) wall_near: neigungsgesteuert verschobenes Bandenband + relativer Lichtkontrast
-    tilt = float(head_tilt_deg)
     tilt_shift = min(8, max(0, int(round(-tilt / 6.0))))
     r0 = max(4, 12 - tilt_shift)
     r1 = r0 + 3
@@ -196,7 +225,8 @@ def compute_safety_bits_v1(
     diag: dict[str, float] = {
         "frame_mean": frame_mean,
         "can_pocket_frac": can_frac,
-        "can_pocket_hsv_med": float(np.median(p_hsv_s)),
+        "can_pocket_hsv_med": can_hsv_med,
+        "can_pocket_r0": float(can_r0),
         "wall_fill": wall_fill,
         "wall_above_mean": above_mean,
         "pan_deg": pan,

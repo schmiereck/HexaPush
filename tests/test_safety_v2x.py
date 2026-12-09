@@ -1,4 +1,4 @@
-"""safety_v2.1 / v2.2: the lamp-lit beech table is no can in the pusher; red, yellow, mint-green and sky-blue cans are."""
+"""safety_v2.1..v2.3: beech table is no can; red/yellow/mint-green/sky-blue cans fire across head tilts (0 and -10 deg)."""
 import glob
 import re
 
@@ -19,7 +19,7 @@ def _bits(pocket_rgb):
 
 
 def test_version():
-    assert SAFETY_SPEC_VERSION == "safety_v2.2"
+    assert SAFETY_SPEC_VERSION == "safety_v2.3"
 
 
 @pytest.mark.parametrize("rgb", [(141, 130, 72), (129, 118, 63), (108, 96, 48), (119, 109, 58)])
@@ -106,23 +106,77 @@ def test_pusher_scans_recall(colour, min_share):
 
 
 def test_no_false_capture_vote_on_live_runs():
-    """Runs 43-50, steps with no can in or right in front of the pusher (overhead camera): never 3 bits in 8 steps."""
-    files = [f for f in glob.glob(f"{EP}live_fsm_live_task*_17966*.npz")]
+    """All live runs (43+, incl. tilt ~ -10 deg), steps with no can in or right in front of the pusher: never 3 bits in 8."""
+    files = sorted(glob.glob(f"{EP}live_fsm_live_task*_*.npz"))
     if not files:
         pytest.skip("live episodes not present locally")
+    checked = 0
     for f in files:
         d = np.load(f)
-        free = ~d["gt_can_in_pusher"].any(1)
+        if "gt_can_in_pusher" not in d:
+            continue
+        checked += 1
+        tcan = int(d["task_id"][0]) // 2
+        cv = d["gt_cans_valid"] if "gt_cans_valid" in d else np.ones((len(d["head_tilt_deg"]), 4), dtype=bool)
+        free = (~d["gt_can_in_pusher"].any(1)) & cv[:, tcan]
         r, cans = d["gt_robot_xy_yaw"], d["gt_cans_xy"]
         for i in range(len(free)):                 # also skip a can right in front of the pusher (< 0.30 m, |y| < 7 cm)
-            if np.isnan(r[i, 0]):
+            if not free[i] or np.isnan(r[i, 0]):
                 free[i] = False
                 continue
             c, s_ = np.cos(r[i, 2]), np.sin(r[i, 2])
             dx, dy = cans[i, :, 0] - r[i, 0], cans[i, :, 1] - r[i, 1]
             rx, ry = c * dx + s_ * dy, -s_ * dx + c * dy
-            if np.any((rx > 0.07) & (rx < 0.30) & (np.abs(ry) < 0.07)):
+            valid_c = ~np.isnan(rx)
+            if np.any(valid_c & (rx > 0.07) & (rx < 0.30) & (np.abs(ry) < 0.07)):
                 free[i] = False
         bits = np.array([_live_bit(d, i) if free[i] else 0 for i in range(len(free))])
         for t in range(len(bits)):
             assert bits[max(0, t - 7):t + 1].sum() < 3, (f, t)
+    assert checked > 0
+
+
+def test_tilt_down_shifted_pocket_and_awb_red_vs_purple():
+    """safety_v2.3 synthetic check:
+    - At tilt = -9.93 deg, a can lid in rows 8:11 above a grey metal rim (rows 10:12) and shadowed bottom (13:16) fires 1,
+      while the same image at tilt = 0.0 deg (expecting lid in 13:16) fires 0.
+    - Picamera2 AWB-shifted close-up red (hue ~328 deg) fires 1, whereas true purple clutter (hue ~290 deg) fires 0."""
+    fov = np.full((3, 48, 48), 90, np.uint8)
+    per = np.full((3, 16, 16), 85, np.uint8)
+    per[:, 8:11, 3:13] = np.array([196, 88, 144], np.uint8)[:, None, None]    # AWB close-up red lid (hue ~329 deg, sat ~0.55)
+    per[:, 11:13, 2:14] = np.array([175, 178, 188], np.uint8)[:, None, None]  # 5 mm grey metal rim
+
+    b_down, diag_down = compute_safety_bits_v1(fov, per, 0.0, -9.93)
+    b_flat, _ = compute_safety_bits_v1(fov, per, 0.0, 0.0)
+    assert ((b_down >> BIT_CAN_IN_PUSHER) & 1) == 1
+    assert diag_down["can_pocket_r0"] == 8.0
+    assert ((b_flat >> BIT_CAN_IN_PUSHER) & 1) == 0
+
+    # True purple/violet furniture (hue ~288 deg) stays rejected at both tilts
+    per_purple = np.full((3, 16, 16), 85, np.uint8)
+    per_purple[:, 8:16, 2:14] = np.array([135, 50, 195], np.uint8)[:, None, None]
+    for t_deg in (0.0, -9.93):
+        bp, _ = compute_safety_bits_v1(fov, per_purple, 0.0, t_deg)
+        assert ((bp >> BIT_CAN_IN_PUSHER) & 1) == 0
+
+
+@pytest.mark.parametrize(
+    "stamp,min_recall",
+    [
+        ("1796746880", 0.50),   # v2.2: 2/35 = 0.06 -> v2.3: 18/35 = 0.51
+        ("1796755812", 0.55),   # v2.2: 0/48 = 0.00 -> v2.3: 28/48 = 0.58 (tilt 0, AWB red)
+        ("1796755934", 0.50),   # v2.2: 0/60 = 0.00 -> v2.3: 33/60 = 0.55
+        ("1796756061", 0.55),   # v2.2: 0/34 = 0.00 -> v2.3: 21/34 = 0.62
+        ("1796803287", 0.90),   # v2.2: 7/42 = 0.17 -> v2.3: 40/42 = 0.95
+    ],
+)
+def test_live_tilt_down_and_awb_red_recall(stamp, min_recall):
+    """Live runs from 2026-12-08/09 where v2.2 dropped to 0.00-0.17 with head down (tilt ~ -9.93 deg) or AWB red."""
+    d = _episode(stamp)
+    tilts = d["head_tilt_deg"]
+    gt_in = d["gt_can_in_pusher"].any(1)
+    mask = gt_in & (tilts <= -3.0) if np.any(gt_in & (tilts <= -3.0)) else gt_in
+    idx = np.flatnonzero(mask)
+    assert len(idx) >= 10
+    hits = sum(_live_bit(d, int(i)) for i in idx)
+    assert hits / len(idx) >= min_recall, (stamp, hits, len(idx))
