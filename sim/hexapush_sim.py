@@ -32,7 +32,7 @@ from .safety_detector import (
 )
 
 SIM_SPEC_VERSION = "sim_s1_v5"          # Standard; SimConfig(spec="sim_s1_v4") gibt das alte Verhalten
-SIM_SPECS = ("sim_s1_v4", "sim_s1_v5")
+SIM_SPECS = ("sim_s1_v4", "sim_s1_v5", "sim_s1_v6")   # v6 = v5 + gemessene Kamera (GEOMETRY_V6), opt-in
 DT_STEP = 0.20                          # v4: jede Aktion 0,2 s; v5: Kopf und STOP 0,2 s
 DT_LOCO_V5 = 1.00                       # v5: eine Fortbewegungsaktion = ein Gangzyklus von ~1 s (ProveNet 1ffd0e4)
 TABLE_X, TABLE_Y = 0.75, 0.40          # halbe Innenmasse
@@ -78,6 +78,13 @@ class Geometry:
     cam_pos: tuple[float, float, float] = (0.035, 0.0, 0.13)
     cam_fovy: float = 41.0               # Grad, vertikal; Fit an die Kalibrierbilder 2026-12-03 (= RPi-Kamera v1)
     cam_pitch_deg: float = -4.5          # Montage-Neigung bei tilt = 0 (negativ = nach unten); Fit wie oben
+    cam_pivot_x: float | None = None     # Schwenkachse (x, Rumpfmitte = 0); None = Kamera dreht auf der Stelle (<= v5)
+
+
+# sim_s1_v6 (NetResearch 2026-12-09, Masse vom Nutzer per Massband): Linse 4,5 cm vor der Mitte der Rumpf-Marker
+# ID0/ID1, 14 cm ueber dem Tisch, Schwenkachse 3,5 cm hinter der Linse auf Linsenhoehe. Neigung / Bildwinkel: siehe
+# NetResearch LOGBUCH (Fit an Sim-Zwillingen echter Bilder); bis dahin wie v5.
+GEOMETRY_V6 = Geometry(cam_pos=(0.045, 0.0, 0.14), cam_pivot_x=0.010)
 
 
 @dataclass(frozen=True)
@@ -546,6 +553,8 @@ class HexaPushSim:
     def __init__(self, cfg: SimConfig | None = None, seed: int = 0):
         self.cfg = cfg or SimConfig()
         assert self.cfg.spec in SIM_SPECS, self.cfg.spec
+        if self.cfg.spec == "sim_s1_v6" and self.cfg.geometry == Geometry():   # v6: gemessene Kamera, sonst wie v5
+            self.cfg = replace(self.cfg, geometry=GEOMETRY_V6)
         self.rng = np.random.default_rng(seed)
         self.cam_rng = np.random.default_rng([seed, 7919])     # eigener Strom fuer camera_look (Dynamik bleibt gleich)
         self._last_a = 0
@@ -643,6 +652,10 @@ class HexaPushSim:
     # ---------------------------------------------------------------- Bild
     def render_rgb(self) -> np.ndarray:
         self.model.cam_quat[self.cam] = head_quat(self.pan, self.tilt + self.pitch)
+        g = self.cfg.geometry
+        if g.cam_pivot_x is not None:                # v6: Linse kreist beim Schwenken um die Achse
+            r, a = g.cam_pos[0] - g.cam_pivot_x, math.radians(self.pan)
+            self.model.cam_pos[self.cam][:2] = g.cam_pivot_x + r * math.cos(a), r * math.sin(a)
         mujoco.mj_forward(self.model, self.data)
         self.renderer.update_scene(self.data, camera=self.cam)
         img = self.renderer.render()
@@ -705,7 +718,7 @@ class HexaPushSim:
         a = int(action)
         if not 0 <= a < NUM_ACTIONS:
             raise ValueError(f"action {a} not in 0..12")
-        v5 = self.cfg.spec == "sim_s1_v5"
+        v5 = self.cfg.spec in ("sim_s1_v5", "sim_s1_v6")
         if a in MOTION:
             dt = DT_LOCO_V5 if (v5 and a != 0) else DT_STEP
             self._move(*(MOTION_V5 if v5 else MOTION)[a], dt=dt)
