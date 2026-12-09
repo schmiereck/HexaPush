@@ -84,6 +84,11 @@ class Geometry:
 # sim_s1_v6 (NetResearch 2026-12-09, Masse vom Nutzer per Massband): Linse 4,5 cm vor der Mitte der Rumpf-Marker
 # ID0/ID1, 14 cm ueber dem Tisch, Schwenkachse 3,5 cm hinter der Linse auf Linsenhoehe. Neigung / Bildwinkel: siehe
 # NetResearch LOGBUCH 2026-12-09 (Kantenbilder echt gegen Sim-Zwilling): Neigung -7.5; Bildwinkel offen, 41 bis zum Kameramodus.
+# sim_s1_v6 Aussehen (NetResearch 2026-12-09, scripts/hexa_real_colors.py): Farben aus den echten Kamerabildern ueber
+# segmentierte Sim-Zwillinge gemessen (Median echt / Zwilling je Material, Lampenlicht, 1.3 Mio. Zellen Hintergrund,
+# 0.5 Mio. Tisch, 0.17 Mio. Bande, 0.17 Mio. Tafel B): Tisch dunkler und gelbgruen, Bande leicht dunkler, Tafel-Weiss
+# blaeulich-grau. Hintergrund passt schon; Dosen zu klein fuer diese Messung (CAN_REAL_RGB bleibt).
+LOOK_V6 = {"table_rgb": (0.67, 0.63, 0.44), "wall_rgb": (0.84, 0.85, 0.76), "goal_white_tint": (0.80, 0.86, 0.89)}
 GEOMETRY_V6 = Geometry(cam_pos=(0.045, 0.0, 0.14), cam_pivot_x=0.010, cam_pitch_deg=-7.5)
 
 
@@ -97,6 +102,7 @@ class Randomization:
     color_jitter: float = 0.06
     table_rgb: tuple[float, float, float] = (0.86, 0.76, 0.60)   # helles Holz (Kalibrierbilder)
     wall_rgb: tuple[float, float, float] = (0.93, 0.90, 0.84)   # weisses Holz
+    goal_white_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)  # Faktor auf das Tafel-Weiss (v6 siehe LOOK_V6)
     can_inside_rgb: tuple[float, float, float] = (0.72, 0.60, 0.30)  # offene Dose: Goldlack innen
     open_can_p: float = 0.0              # SPEC v0.1.3: Deckel in Dosenfarbe; >0 mischt offene Dosen bei
     # Aussehen der Dosen (NetResearch 2026-12-04, nur Optik, fuer alle Dosen gleich): echte Dosen haben farbige Baender
@@ -140,13 +146,15 @@ class SimConfig:
     height: int = 480
 
 
-def goal_geoms(look=None) -> str:
+def goal_geoms(look=None, tint=(1.0, 1.0, 1.0)) -> str:
     """Tor A (x = -0.75): weisse A5-Tafel mit 2x3-Schachbrett (Felder 7 x 7.5 cm); Tor B (x = +0.75):
     weisse Tafel mit konzentrischer Zielscheibe. Nur sichtbar (die Bande dahinter haelt die Dosen auf).
-    look (je Tor, aus _goal_look): {"white": rgb, "dark": rgb, "scale": f, "frame": rgb | None}; None = Standard."""
+    look (je Tor, aus _goal_look): {"white": rgb, "dark": rgb, "scale": f, "frame": rgb | None}; None = Standard.
+    tint: Faktor je Kanal auf das Tafel-Weiss (sim_s1_v6: echte Tafeln wirken in der Kamera blaeulich-grau)."""
     out = []
+    tw = lambda c: " ".join(f"{float(v) * t:.3f}" for v, t in zip(c.split(), tint))  # noqa: E731
     std = {"white": "0.93 0.93 0.93", "dark": "0.06 0.06 0.06", "scale": 1.0, "frame": None}
-    L = look or (std, std)
+    L = [dict(x, white=tw(x["white"])) for x in (look or (std, std))]
     for k, sx in ((0, -1), (1, 1)):
         x = sx * (TABLE_X - 0.002)
         f = L[k]["scale"]
@@ -449,7 +457,7 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
   <geom name="wall_s" type="box" size="{TABLE_X + 0.02} 0.01 {hw}" pos="0 {-TABLE_Y - 0.01} {hw}" rgba="{_rgb(R.wall_rgb, rng, jit)} 1"/>
   <geom name="wall_w" type="box" size="0.01 {TABLE_Y} {hw}" pos="{-TABLE_X - 0.01} 0 {hw}" rgba="{_rgb(R.wall_rgb, rng, jit)} 1"/>
   <geom name="wall_e" type="box" size="0.01 {TABLE_Y} {hw}" pos="{TABLE_X + 0.01} 0 {hw}" rgba="{_rgb(R.wall_rgb, rng, jit)} 1"/>"""]
-    lines.append(goal_geoms())
+    lines.append(goal_geoms(tint=R.goal_white_tint))
     for k in range(int(rng.integers(3, 9))):
         ang = rng.uniform(-math.pi, math.pi)
         rad = rng.uniform(1.2, 1.9)
@@ -509,7 +517,7 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
 </mujoco>""")
     # Umgebung und Tore (nur wenn eingeschaltet; die Zuege kommen nach allen anderen, Szenen sonst unveraendert)
     if R.goal_look_p > 0 and rng.random() < R.goal_look_p:
-        lines[1] = goal_geoms(_goal_look(rng))
+        lines[1] = goal_geoms(_goal_look(rng), tint=R.goal_white_tint)
     if R.clutter_p > 0 and rng.random() < R.clutter_p:
         lines[1:1] = _clutter(rng)
     if R.real_look_p > 0 and rng.random() < R.real_look_p:
@@ -555,6 +563,11 @@ class HexaPushSim:
         assert self.cfg.spec in SIM_SPECS, self.cfg.spec
         if self.cfg.spec == "sim_s1_v6" and self.cfg.geometry == Geometry():   # v6: gemessene Kamera, sonst wie v5
             self.cfg = replace(self.cfg, geometry=GEOMETRY_V6)
+        if self.cfg.spec == "sim_s1_v6":             # v6: gemessene Farben, wo die Szene noch die v5-Standards hat
+            d0, R = Randomization(), self.cfg.rand
+            upd = {k: v for k, v in LOOK_V6.items() if getattr(R, k) == getattr(d0, k)}
+            if upd:
+                self.cfg = replace(self.cfg, rand=replace(R, **upd))
         self.rng = np.random.default_rng(seed)
         self.cam_rng = np.random.default_rng([seed, 7919])     # eigener Strom fuer camera_look (Dynamik bleibt gleich)
         self._last_a = 0
