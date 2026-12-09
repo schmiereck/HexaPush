@@ -22,3 +22,15 @@ def test_threshold_is_inclusive_and_pixel_bit_wins():
     assert capture_vote(False, p, 0, 0.5) == (True, True)
     assert capture_vote(False, p, 0, 0.51) == (False, False)
     assert capture_vote(True, p, 0, 0.51) == (True, False)
+
+
+def test_pixel_gate_blocks_wrong_can():
+    # s18: Pixel-Bit feuert bei falscher Dose, Kopf sagt fuer die Zieldose p klein -> keine Stimme
+    p = np.array([0.0, 0.0, 0.05, 0.0], np.float32)
+    assert capture_vote(True, p, 2, 0.5, pixel_gate=0.2) == (False, False)
+    p[2] = 0.3
+    assert capture_vote(True, p, 2, 0.5, pixel_gate=0.2) == (True, False)
+    # ohne Gate: altes Verhalten
+    assert capture_vote(True, np.zeros(4, np.float32), 2, 0.5) == (True, False)
+    # ohne Kopf-Ausgabe wirkt das Gate nicht
+    assert capture_vote(True, None, 2, 0.5, pixel_gate=0.2) == (True, False)

@@ -140,14 +140,20 @@ def _call(conn: Any, head: dict[str, Any], arrays: dict[str, np.ndarray] | None 
     return h, a
 
 
-def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int, thr: float) -> tuple[bool, bool]:
+def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int, thr: float,
+                 pixel_gate: float | None = None) -> tuple[bool, bool]:
     """Stimme fuer 'Dose im Schieber' in der Fang-Abstimmung: Pixel-Bit (safety_v2.x) ODER gelernter Kopf.
 
     Wirkt nur auf den Phasenwechsel Fang -> Heimweg in live_fsm; die Sicherheitsbits und damit die Eingabe der
     bewiesenen FSM bleiben unveraendert. Gibt (Stimme, gelernte Stimme) zurueck.
+    pixel_gate: Farb-Gate (s18: Pixel-Bit ist nicht farbgebunden und "fing" zweimal die falsche Dose) - das Pixel-Bit
+    zaehlt nur, wenn der Kopf fuer die Zieldose p >= pixel_gate sagt. Ohne Kopf-Ausgabe wirkt das Gate nicht.
     """
     learned = bool(learned_p is not None and float(learned_p[target_can]) >= thr)
-    return bool(pixel_cip) or learned, learned
+    pixel = bool(pixel_cip)
+    if pixel_gate is not None and learned_p is not None:
+        pixel = pixel and float(learned_p[target_can]) >= pixel_gate
+    return pixel or learned, learned
 
 
 def connect_policy_server(port: int, start: bool, wait_sec: float = 90.0) -> tuple[Any, subprocess.Popen | None]:
@@ -217,6 +223,9 @@ def main() -> None:
                          "hexa_cip); Sicherheitsbits und FSM-Eingabe bleiben unveraendert")
     ap.add_argument("--cip-encoder", default=None,
                     help="Encoder nur fuer den Schieber-Kopf (hexa_cip), z.B. v13; code_v0/FSM bleiben bei --encoder")
+    ap.add_argument("--capture-pixel-gate", type=float, default=None,
+                    help="mit --capture-learned: Pixel-Bit zaehlt nur, wenn der Kopf fuer die Zieldose p >= Wert sagt "
+                         "(Farb-Gate, NetResearch-Vorschlag 0.2 nach s18)")
     ap.add_argument("--capture-learned-thr", type=float, default=None,
                     help="Schwelle fuer den gelernten Kopf (Default: vom Encoder empfohlene 'thr')")
     ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
@@ -351,7 +360,8 @@ def main() -> None:
             act = apply_safety_shield_v1(prop, sb)
             if phase == "capture" and home is not None:
                 cip, learned_vote = capture_vote(bool((sb >> BIT_CAN_IN_PUSHER) & 1), learned_p, args.task // 2,
-                                                 learned_thr if learned_thr is not None else 1.0)
+                                                 learned_thr if learned_thr is not None else 1.0,
+                                                 args.capture_pixel_gate if args.capture_learned else None)
                 capt_run = capt_run + 1 if (cip and prop == ACTION_STOP) else 0
                 cip_hist = (cip_hist + [cip])[-args.capture_window:]
                 votes = sum(cip_hist)
@@ -492,6 +502,7 @@ def main() -> None:
         learned_cip_thr=np.asarray(float(learned_thr) if learned_thr is not None else np.nan, np.float32),
         capture_learned=np.asarray(bool(args.capture_learned)),
         cip_encoder=np.asarray(args.cip_encoder or ""),
+        capture_pixel_gate=np.asarray(args.capture_pixel_gate if args.capture_pixel_gate is not None else np.nan, np.float32),
     )
     if overhead is not None and snaps:
         n = len(phases)
