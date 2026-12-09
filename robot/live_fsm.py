@@ -215,6 +215,8 @@ def main() -> None:
     ap.add_argument("--capture-learned", action="store_true",
                     help="Fang-Abstimmung zaehlt zusaetzlich den gelernten Schieber-Kopf des Encoders (policy_server op "
                          "hexa_cip); Sicherheitsbits und FSM-Eingabe bleiben unveraendert")
+    ap.add_argument("--cip-encoder", default=None,
+                    help="Encoder nur fuer den Schieber-Kopf (hexa_cip), z.B. v13; code_v0/FSM bleiben bei --encoder")
     ap.add_argument("--capture-learned-thr", type=float, default=None,
                     help="Schwelle fuer den gelernten Kopf (Default: vom Encoder empfohlene 'thr')")
     ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
@@ -258,7 +260,8 @@ def main() -> None:
     amt_tab, amt_unit = amount_tab(home if phase == "home" else fsm)
 
     conn, srv = connect_policy_server(args.port, args.start_server)
-    _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None})
+    _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None,
+                 "cip_encoder": args.cip_encoder})
     if args.gru:
         _call(conn, {"op": "hexa_reset"})
     learned_thr = args.capture_learned_thr
@@ -488,6 +491,7 @@ def main() -> None:
         learned_cip=np.asarray(learned_votes, bool),
         learned_cip_thr=np.asarray(float(learned_thr) if learned_thr is not None else np.nan, np.float32),
         capture_learned=np.asarray(bool(args.capture_learned)),
+        cip_encoder=np.asarray(args.cip_encoder or ""),
     )
     if overhead is not None and snaps:
         n = len(phases)
