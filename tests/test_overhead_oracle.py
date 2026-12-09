@@ -506,3 +506,58 @@ def test_robot_footprint_rejects_internal_pcb_but_keeps_pusher_can() -> None:
     assert sel_can["blue"] is not None
     st = tracker.update(rob, sel_can, timestamp=102.2)
     assert st["can_in_pusher_gt"] is True and st["target_in_pusher_gt"] is True
+
+
+def test_border_yellow_rim_bridge_rail_glare_and_radial_wall_dedup() -> None:
+    """Live-Randbereich-Regression (2026-12-09, Dose bei (+0.44, +0.32) direkt an der Vorderbande):
+    1) Kuehler beleuchteter Gelb-Deckel/Rand (H = 47..51 > 48, a ~ 101..106, G-R ~ +35..+41) reisst am Uebergang
+       zur Seitenwand (H ~ 41) nicht mehr auf, waehrend der gelbliche Lampensaum auf der weissen Holzbande
+       (BGR=(99,151,140), a ~ 115, G-R = +11) und helle Holzmaserung (BGR=(159,198,193), a ~ 120, G-R = +5)
+       ausgeschlossen bleiben und die Kontur nicht L-foermig verzerren.
+    2) Trennt ein breiter silberner Metallring am Tischrand den kreisrunden Einzeldeckel (~2600..2900 mm^2 < 3000 mm^2)
+       komplett von der radial Richtung Kameranadir versetzten Seitenwand (~4000 mm^2), bleibt der Deckel gueltig und
+       das Seitenwand-Duplikat wird radial entflechtet (genau 1 Kandidat -> kein Mehrdeutigkeits-Ausfall)."""
+    calib = OverheadCalib(camera_height_m=1.45, nadir_xy_m=[0.02, 0.05])
+    geom = TableGeometry(calib)
+
+    # Fall 1: Gelbe Rand-Dose direkt neben Banden-Lampensaum & Holzmaserung
+    bev1 = np.full((BEV_H, BEV_W, 3), (105, 140, 172), dtype=np.uint8)
+    # Gelblicher Lampensaum entlang der unteren Bandenkante (v=778..798) + helle Holzmaserung
+    cv2.rectangle(bev1, (265, 778), (430, 798), (99, 151, 140), -1)
+    cv2.ellipse(bev1, (520, 700), (45, 22), 0, 0, 360, (159, 198, 193), -1)
+    # Seitenwand (H~41) -> Uebergang (H~50) -> Deckel (H~47) bei u~250..295, v~720..765
+    cv2.circle(bev1, (292, 722), 34, (113, 188, 159), -1)
+    cv2.circle(bev1, (271, 741), 33, (108, 180, 138), -1)  # H ~ 50..51 (> 48!)
+    cv2.circle(bev1, (250, 760), 33, (120, 188, 150), -1)
+
+    cands1 = detect_can_candidates_bev(bev1, geom)
+    assert len(cands1["yellow"]) == 1
+    assert cands1["green"] == []
+    assert cands1["yellow"][0]["solidity"] >= 0.78
+
+    # Fall 2: Durch 8-mm-Silberring komplett getrennter Einzeldeckel (r=30 mm -> ~2800 mm^2) + radiale Seitenwand
+    bev2 = np.full((BEV_H, BEV_W, 3), (105, 140, 172), dtype=np.uint8)
+    nu, nv = geom.world_to_bev_px(0.02, 0.05, height_m=0.0)
+    u_lid, v_lid = 250.0, 760.0
+    dx, dy = nu - u_lid, nv - v_lid
+    dn = math.hypot(dx, dy)
+    u_wall = u_lid + 62.0 * (dx / dn)
+    v_wall = v_lid + 62.0 * (dy / dn)
+    cv2.ellipse(bev2, (int(round(u_wall)), int(round(v_wall))), (38, 28), -32, 0, 360, (113, 188, 159), -1)
+    # Breiter grauer Metallring schneidet Deckel und Seitenwand vollstaendig auseinander
+    cv2.circle(bev2, (int(round(u_lid)), int(round(v_lid))), 38, (175, 178, 182), -1)
+    cv2.circle(bev2, (int(round(u_lid)), int(round(v_lid))), 31, (120, 188, 150), -1)
+
+    cands2 = detect_can_candidates_bev(bev2, geom)
+    assert len(cands2["yellow"]) == 1
+    yc2 = cands2["yellow"][0]
+    assert math.hypot(yc2["u_mm"] - u_lid, yc2["v_mm"] - v_lid) < 8.0
+
+    tracker = OracleTracker(target_can_id=3)
+    sel0 = tracker.select_gated_cans(cands2, timestamp=10.0)
+    assert sel0["yellow"] is not None
+    # Auch nach >= 1.2 s Aussetzer rastet ein ~2600..2900 mm^2 Einzeldeckel auf freiem Tisch wieder ein
+    tracker.can_tracks["yellow"] = (0.0, 0.0, 10.0)
+    sel_reacq = tracker.select_gated_cans(cands2, timestamp=11.5)
+    assert sel_reacq["yellow"] is not None
+

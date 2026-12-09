@@ -336,7 +336,7 @@ def _find_can_candidates(
     cnts_open, _ = cv2.findContours(clean_open, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     def _collect(cnts: Any, pocket_only: bool) -> list[dict[str, Any]]:
-        floor_area = min(min_area_mm2, 550.0) if (pusher_pose is not None) else min_area_mm2
+        floor_area = min(min_area_mm2, 550.0) if (pusher_pose is not None) else min(min_area_mm2, 2200.0)
         out: list[dict[str, Any]] = []
         for c in cnts:
             area_s = float(cv2.contourArea(c))
@@ -362,26 +362,36 @@ def _find_can_candidates(
             if pocket_only and not in_pusher_pocket:
                 continue
 
-            eff_min_area = min(min_area_mm2, 550.0) if in_pusher_pocket else min_area_mm2
-            eff_min_r = min(min_r_mm, 13.0) if in_pusher_pocket else min_r_mm
+            rad_mm = float(rad_s) * scale
+            perim = float(cv2.arcLength(c, True))
+            circ = (4.0 * math.pi * area_s / (perim * perim)) if perim > 1e-3 else 0.0
+            fill = area_s / max(math.pi * rad_s * rad_s, 1.0)
+            hull_a = float(cv2.contourArea(cv2.convexHull(c)))
+            solidity = area_s / max(1.0, hull_a)
+
+            # Vom 5-mm-Metallring abgetrennter, hochgradig kreisrunder Einzeldeckel am Tischrand (~2200..3000 mm^2)
+            is_round_lid = (
+                (2200.0 <= area_mm2 < min_area_mm2)
+                and (26.0 <= rad_mm <= 44.0)
+                and (circ >= 0.62)
+                and (fill >= 0.62)
+                and (solidity >= 0.86)
+            )
+
+            eff_min_area = min(min_area_mm2, 550.0) if in_pusher_pocket else (2200.0 if is_round_lid else min_area_mm2)
+            eff_min_r = min(min_r_mm, 13.0) if in_pusher_pocket else (26.0 if is_round_lid else min_r_mm)
             eff_min_circ = min(min_circ, 0.18) if in_pusher_pocket else min_circ
             eff_min_fill = min(min_fill, 0.20) if in_pusher_pocket else min_fill
             eff_min_solidity = min(min_solidity, 0.50) if in_pusher_pocket else min_solidity
 
             if area_mm2 < eff_min_area:
                 continue
-            rad_mm = float(rad_s) * scale
             if not (eff_min_r <= rad_mm <= max_r_mm):
                 continue
-            perim = float(cv2.arcLength(c, True))
-            circ = (4.0 * math.pi * area_s / (perim * perim)) if perim > 1e-3 else 0.0
-            fill = area_s / max(math.pi * rad_s * rad_s, 1.0)
-            hull_a = float(cv2.contourArea(cv2.convexHull(c)))
-            solidity = area_s / max(1.0, hull_a)
             if circ < eff_min_circ or fill < eff_min_fill or solidity < eff_min_solidity:
                 continue
 
-            ref_area = 2600.0 if (in_pusher_pocket and area_mm2 < 3600.0) else 6200.0
+            ref_area = 2600.0 if ((in_pusher_pocket and area_mm2 < 3600.0) or is_round_lid) else 6200.0
             area_err = abs(area_mm2 - ref_area) / ref_area
             score = solidity * 0.45 + circ * 0.30 + fill * 0.25 - 0.25 * min(1.0, area_err)
             out.append(
@@ -409,6 +419,44 @@ def _find_can_candidates(
         cands.extend(_collect(cnts_pocket, pocket_only=True))
 
     cands.sort(key=lambda d: d["conf"], reverse=True)
+
+    # Radiale Deckel/Seitenwand-Entflechtung am Tischrand: teilt der 5-mm-Metallring denselben 11-cm-Zylinder
+    # in einen aeusseren runden Deckel und eine radial Richtung Kameranadir versetzte Seitenwand (<= 82 mm),
+    # wird das Seitenwand-Duplikat verworfen (verhindert Selbst-Mehrdeutigkeit & Zentroid-Sprung).
+    if len(cands) >= 2:
+        nu, nv = geom.world_to_bev_px(float(geom.calib.nadir_xy_m[0]), float(geom.calib.nadir_xy_m[1]), height_m=0.0)
+        dedup: list[dict[str, Any]] = []
+        for cand in cands:
+            merged_idx: int | None = None
+            replace_kept = False
+            for idx, kept in enumerate(dedup):
+                du = cand["u_mm"] - kept["u_mm"]
+                dv = cand["v_mm"] - kept["v_mm"]
+                dist_mm = math.hypot(du, dv)
+                if dist_mm > 82.0 or dist_mm < 1e-3:
+                    continue
+                d_kept = math.hypot(kept["u_mm"] - nu, kept["v_mm"] - nv)
+                d_cand = math.hypot(cand["u_mm"] - nu, cand["v_mm"] - nv)
+                outer = kept if d_kept >= d_cand else cand
+                inner = cand if d_kept >= d_cand else kept
+                rx_n, ry_n = nu - outer["u_mm"], nv - outer["v_mm"]
+                rn = math.hypot(rx_n, ry_n)
+                if rn > 40.0:
+                    ux, uy = (inner["u_mm"] - outer["u_mm"]) / dist_mm, (inner["v_mm"] - outer["v_mm"]) / dist_mm
+                    cos_align = (ux * rx_n + uy * ry_n) / rn
+                    if cos_align >= 0.82:
+                        merged_idx = idx
+                        # Falls `cand` der aeussere kreisrunde Deckel (h=11 cm) ist, bevorzugen wir seine exakte Deckel-Geometrie
+                        if outer is cand and cand["circ"] >= 0.58 and cand["circ"] > kept["circ"] + 0.08:
+                            replace_kept = True
+                        break
+            if merged_idx is None:
+                dedup.append(cand)
+            elif replace_kept:
+                dedup[merged_idx] = cand
+        dedup.sort(key=lambda d: d["conf"], reverse=True)
+        cands = dedup
+
     return cands
 
 
@@ -459,16 +507,27 @@ def detect_can_candidates_bev(
         & ((b_minus_r >= 42) | ((V < 55) & (S >= 110) & (b_minus_r >= 16)))
     ).astype(np.uint8) * 255
 
-    # 3) GELB (Ocker/Gelbgruen-Deckel): G > R (a <= 120) trennt scharf vom warmen Holztisch (R > G, a >= 121);
-    #    im hellen Lampenkegel clippen G und R beide bei 255 -> H faellt exakt auf 30 und S auf ~42..80 bei b* >= 152!
+    # 3) GELB (Ocker/Gelbgruen-Deckel): G > R (a <= 120) trennt vom warmen Holztisch (R > G, a >= 121);
+    #    - Am kuehler beleuchteten Tischrand liest der Gelb-Deckel/Rand H = 47..53 bei a = 100..107, G-R = +28..+42
+    #      -> H <= 54 (ab a >= 97) verhindert, dass Deckel und Seitenwand am Metallring bei H = 48 aufreissen.
+    #    - Warmer Lampensaum auf weisser Holzbande & Maserung (V >= 95, L < 210, a = 115..120, G-R = +3..+11) wird
+    #      ueber `(a <= 113) | (g_minus_r >= 15)` ausgeschlossen; Kopfschatten (V < 95) und Lampenkegel-Clipping
+    #      (L >= 210, G=R=255 -> H=30, b >= 152) bleiben voll erhalten.
     mask_yellow = (
-        (a >= 100)
+        (a >= 97)
         & (a <= 120)
         & (V >= 22)
         & (
-            ((b >= 134) & (H >= 29) & ((H <= 48) | ((V < 95) & (H <= 58))) & (S >= 50) & (g_minus_r >= 3))
-            | ((L >= 175) & (a <= 118) & (b >= 140) & (H >= 28) & (H <= 48) & (S >= 36) & (g_minus_r >= 4))
-            | ((L >= 210) & (a <= 120) & (b >= 152) & (H >= 27) & (H <= 48) & (S >= 42) & (g_minus_r >= -3))
+            (
+                (b >= 134)
+                & (H >= 29)
+                & ((H <= 54) | ((V < 95) & (H <= 58)))
+                & (S >= 50)
+                & (g_minus_r >= 3)
+                & ((V < 95) | (a <= 113) | (g_minus_r >= 15))
+            )
+            | ((L >= 175) & (a <= 113) & (b >= 140) & (H >= 28) & (H <= 54) & (S >= 36) & (g_minus_r >= 12))
+            | ((L >= 210) & (a <= 120) & (b >= 152) & (H >= 27) & (H <= 54) & (S >= 42) & (g_minus_r >= -3))
         )
     ).astype(np.uint8) * 255
 
@@ -1232,7 +1291,14 @@ class OracleTracker:
                         only_c = cands[0]
                         if (
                             dt >= 1.2
-                            and float(only_c.get("area_mm2", 0.0)) >= 3500.0
+                            and (
+                                float(only_c.get("area_mm2", 0.0)) >= 3500.0
+                                or (
+                                    float(only_c.get("area_mm2", 0.0)) >= 2200.0
+                                    and float(only_c.get("circ", 0.0)) >= 0.62
+                                    and float(only_c.get("solidity", 0.0)) >= 0.86
+                                )
+                            )
                             and float(only_c.get("solidity", 0.0)) >= 0.80
                         ):
                             reacquire_cand = only_c
