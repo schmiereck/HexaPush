@@ -140,6 +140,16 @@ def _call(conn: Any, head: dict[str, Any], arrays: dict[str, np.ndarray] | None 
     return h, a
 
 
+def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int, thr: float) -> tuple[bool, bool]:
+    """Stimme fuer 'Dose im Schieber' in der Fang-Abstimmung: Pixel-Bit (safety_v2.x) ODER gelernter Kopf.
+
+    Wirkt nur auf den Phasenwechsel Fang -> Heimweg in live_fsm; die Sicherheitsbits und damit die Eingabe der
+    bewiesenen FSM bleiben unveraendert. Gibt (Stimme, gelernte Stimme) zurueck.
+    """
+    learned = bool(learned_p is not None and float(learned_p[target_can]) >= thr)
+    return bool(pixel_cip) or learned, learned
+
+
 def connect_policy_server(port: int, start: bool, wait_sec: float = 90.0) -> tuple[Any, subprocess.Popen | None]:
     proc = None
     if start:
@@ -202,6 +212,11 @@ def main() -> None:
                     help="so oft 'Dose im Schieber' im Fenster = gefangen (Lauf 32: Bit flackerte 109-118 bei gefangener Dose)")
     ap.add_argument("--capture-done", type=int, default=1,
                     help="Schritte in Folge Dose im Schieber + STOP = gefangen (Lauf 30: 3 lief bei flackerndem Bit an der Bande weiter)")
+    ap.add_argument("--capture-learned", action="store_true",
+                    help="Fang-Abstimmung zaehlt zusaetzlich den gelernten Schieber-Kopf des Encoders (policy_server op "
+                         "hexa_cip); Sicherheitsbits und FSM-Eingabe bleiben unveraendert")
+    ap.add_argument("--capture-learned-thr", type=float, default=None,
+                    help="Schwelle fuer den gelernten Kopf (Default: vom Encoder empfohlene 'thr')")
     ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
     ap.add_argument("--home-without-capture", action="store_true",
                     help="Heimweg auch, wenn die Dose bis --steps nicht gefangen wurde (Standard: dann Ende, Lauf 19)")
@@ -246,6 +261,9 @@ def main() -> None:
     _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None})
     if args.gru:
         _call(conn, {"op": "hexa_reset"})
+    learned_thr = args.capture_learned_thr
+    learned_ps: list[np.ndarray] = []
+    learned_votes: list[bool] = []
 
     mode = "dry" if args.dry_run else "live"
     ep_id = f"live_fsm_{mode}_task{args.task}_{int(time.time())}"
@@ -297,6 +315,12 @@ def main() -> None:
             else:
                 op = "hexa_home_code" if phase == "home" else "hexa_code"
                 code = int(_call(conn, {"op": op}, arrs)[1]["code"][0]) & 0xFFF
+            learned_p = None
+            if args.capture_learned and phase == "capture":
+                h_cip, a_cip = _call(conn, {"op": "hexa_cip"}, arrs)
+                learned_p = np.asarray(a_cip["p"][0], np.float32)
+                if learned_thr is None:
+                    learned_thr = float(h_cip["thr"])
             gru = -1
             if args.gru and phase == "capture":
                 gru = int(_call(conn, {"op": "hexa_gru_act"}, dict(arrs, prev=np.array([prev_exec_gru], np.int64)))[1]["act"][0])
@@ -323,7 +347,8 @@ def main() -> None:
                 state = int(nxt_tab[state_in, port_fsm])
             act = apply_safety_shield_v1(prop, sb)
             if phase == "capture" and home is not None:
-                cip = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
+                cip, learned_vote = capture_vote(bool((sb >> BIT_CAN_IN_PUSHER) & 1), learned_p, args.task // 2,
+                                                 learned_thr if learned_thr is not None else 1.0)
                 capt_run = capt_run + 1 if (cip and prop == ACTION_STOP) else 0
                 cip_hist = (cip_hist + [cip])[-args.capture_window:]
                 votes = sum(cip_hist)
@@ -382,6 +407,9 @@ def main() -> None:
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
             tilts.append(float(tilt_deg))
             codes.append(code)
+            learned_ps.append(learned_p if learned_p is not None else np.full(4, np.nan, np.float32))
+            learned_votes.append(bool(phase_in == "capture" and learned_p is not None
+                                      and learned_thr is not None and learned_p[args.task // 2] >= learned_thr))
             phases.append(phase_in)
             mirrors.append(mirror_in)
             states.append(state_in)
@@ -456,6 +484,10 @@ def main() -> None:
         amount_cycles=np.asarray(amounts, np.float32),
         mirror=np.asarray(mirrors, bool),
         home_npz=np.asarray(str(args.home_npz) if args.home_npz is not None else ""),
+        learned_cip_p=np.asarray(learned_ps, np.float32).reshape(-1, 4),
+        learned_cip=np.asarray(learned_votes, bool),
+        learned_cip_thr=np.asarray(float(learned_thr) if learned_thr is not None else np.nan, np.float32),
+        capture_learned=np.asarray(bool(args.capture_learned)),
     )
     if overhead is not None and snaps:
         n = len(phases)
