@@ -221,6 +221,9 @@ def main() -> None:
     ap.add_argument("--capture-learned", action="store_true",
                     help="Fang-Abstimmung zaehlt zusaetzlich den gelernten Schieber-Kopf des Encoders (policy_server op "
                          "hexa_cip); Sicherheitsbits und FSM-Eingabe bleiben unveraendert")
+    ap.add_argument("--pixel-target-color", action="store_true",
+                    help="safety_v2.6: Pixel-Bit can_in_pusher nur bei Zielfarbe (SafetyTrackerV2(target_can=task//2)); "
+                         "v14-Laeufe 2026-12-10: Gruen/Gelb verwechselt, Holz im Hintergrund")
     ap.add_argument("--cip-encoder", default=None,
                     help="Encoder nur fuer den Schieber-Kopf (hexa_cip), z.B. v13; code_v0/FSM bleiben bei --encoder")
     ap.add_argument("--capture-pixel-gate", type=float, default=None,
@@ -280,7 +283,7 @@ def main() -> None:
     mode = "dry" if args.dry_run else "live"
     ep_id = f"live_fsm_{mode}_task{args.task}_{int(time.time())}"
     rec = EpisodeRecorder(task_id=args.task, source=f"real_fsm_{mode}")
-    tracker = SafetyTrackerV2()
+    tracker = SafetyTrackerV2(target_can=args.task // 2 if args.pixel_target_color else None)
     codes: list[int] = []
     phases: list[str] = []
     mirrors: list[bool] = []
@@ -492,6 +495,7 @@ def main() -> None:
         hold_sec=np.asarray(float(args.hold)),
         head_dt_sec=np.asarray(float(args.head_dt)),
         encoder=np.asarray(args.encoder),
+        safety_target_can=np.asarray(args.task // 2 if args.pixel_target_color else -1, np.int8),
         dt_sec=np.asarray(float(args.dt)),
         phase=np.asarray(phases),
         amount_cycles=np.asarray(amounts, np.float32),
