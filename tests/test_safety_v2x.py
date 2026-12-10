@@ -1,4 +1,4 @@
-"""safety_v2.1..v2.7: beech table is no can; red/pale-yellow/mint-green/sky-blue cans fire across head tilts (0 and -10 deg) with target_can color separation & Stage-1 green/blue wood exclusion."""
+"""safety_v2.1..v2.8: beech table is no can; red/pale-yellow/mint-green/sky-blue cans fire across head tilts (0 and -10 deg) with target_can color separation, Stage-1 green/blue wood exclusion, dark-cyan backlight, and hardware LOOK_DOWN latch clear."""
 import glob
 import re
 
@@ -19,7 +19,7 @@ def _bits(pocket_rgb, *, pan=0.0, tilt=0.0, target_can=None):
 
 
 def test_version():
-    assert SAFETY_SPEC_VERSION == "safety_v2.7"
+    assert SAFETY_SPEC_VERSION == "safety_v2.8"
 
 
 @pytest.mark.parametrize("rgb", [(141, 130, 72), (129, 118, 63), (108, 96, 48), (119, 109, 58)])
@@ -385,3 +385,55 @@ def test_v27_dry_cp_green_ahead_zero_false_alarms_and_blue_green_recall():
     b_half = sum(_scan_hits_target(p, 2)[0] for p in ("b04", "b05", "b06"))
     assert g_full >= 24 and g_half >= 22, (g_full, g_half)
     assert b_full == 36 and b_half >= 24, (b_full, b_half)
+
+
+def test_v28_cp_h07_h04_and_y01_wall_latch_clear():
+    """safety_v2.8 checks (2026-12-10, cp_h01..h09 & cp_y01 stateful SafetyTrackerV2):
+    - Synthetic: -Y yellow (175, 214, 138; G-R=+39) fires for yellow (3) and NOT green (1);
+      backlit dark-cyan blue wall (21, 106, 120; S=0.82) fires for blue (2) while dark/grey cyan stays 0;
+      SafetyTrackerV2 clears wall_latch on hardware LOOK_DOWN (-9.93 deg).
+    - Live cp_h07 (yellow in pusher, -Y): target_can=1 -> 0/12 (v2.7: 6/12), target_can=3 -> 12/12.
+    - Live cp_h04 (blue in pusher, +Y backlight): target_can=2 -> >= 10/12 (>= 4/6 at tilt=-9.9 deg; v2.7: 0/6).
+    - Live cp_y01 (yellow hotspot, stateful SafetyTrackerV2): target_can=3 -> >= 6/12 (v2.7: 0/12 stuck in wall_latch)."""
+    assert _bits((175, 214, 138), target_can=3) == 1
+    assert _bits((175, 214, 138), target_can=1) == 0
+    assert _bits((21, 106, 120), target_can=2) == 1
+
+    # Hardware LOOK_DOWN (-9.93 deg) clears wall_latch so subsequent can_in_pusher is not suppressed by anti-spoof
+    fov = np.full((3, 48, 48), 90, np.uint8)
+    per_wall = np.full((3, 16, 16), 210, np.uint8)
+    per_can = np.full((3, 16, 16), 85, np.uint8)
+    per_can[:, 9:12, 3:13] = np.array([206, 250, 204], np.uint8)[:, None, None]
+    tr = SafetyTrackerV2(target_can=3)
+    tr.update(fov, per_wall, 0.0, 0.0)
+    assert tr.wall_latch_steps == tr.latch_max_steps
+    b_ld, dg_ld = tr.update(fov, per_can, 0.0, -9.93)
+    assert tr.wall_latch_steps == 0 and dg_ld["wall_latch_steps"] == 0.0
+    assert ((b_ld >> BIT_CAN_IN_PUSHER) & 1) == 1
+
+    def _seq_hits(pattern, target_can):
+        fs = sorted(glob.glob(f"data/episodes/live_scan/live_scan_dry_cp_{pattern}_*.npz"))
+        if not fs:
+            pytest.skip("cp_h / cp_y01 scans not present locally")
+        d = np.load(fs[0])
+        trk = SafetyTrackerV2(target_can=target_can)
+        hits_all = hits_down = 0
+        for i in range(len(d["head_tilt_deg"])):
+            tilt = float(d["head_tilt_deg"][i])
+            b, _ = trk.update(d["fovea_rgb"][i], d["periph_rgb"][i], float(d["head_pan_deg"][i]), tilt)
+            bit = (b >> BIT_CAN_IN_PUSHER) & 1
+            hits_all += bit
+            if tilt <= -3.0:
+                hits_down += bit
+        return hits_all, hits_down
+
+    assert _seq_hits("h07", 1)[0] == 0
+    assert _seq_hits("h07", 3)[0] == 12
+    h04_all, h04_down = _seq_hits("h04", 2)
+    assert h04_all >= 10 and h04_down >= 4, (h04_all, h04_down)
+    assert _seq_hits("h01", 1)[0] >= 11
+    assert _seq_hits("h05", 1)[0] == 12
+    assert _seq_hits("h09", 2)[0] == 12
+    assert _seq_hits("h03", 1)[0] == 0
+    assert _seq_hits("h08", 1)[0] == 0
+    assert _seq_hits("y01", 3)[0] >= 6

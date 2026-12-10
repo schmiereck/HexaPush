@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 
-SAFETY_SPEC_VERSION = "safety_v2.7"   # v2.5: pale yellow + 1-gap; v2.6: target_can + wood/pan; v2.7: target-aware green/blue Stage-1 pixel filter
+SAFETY_SPEC_VERSION = "safety_v2.8"   # v2.6: target_can; v2.7: target green/blue Stage-1; v2.8: h07 green G-R, h04 dark cyan, LOOK_DOWN latch clear
 
 # Aktions-IDs gemaess spec/SPEC.md Section 3 (actions_v1)
 ACTION_STOP = 0
@@ -68,6 +68,10 @@ class SafetyDetectorConfig:
     wall_band_hsv_max: float = 0.18
     wall_contrast_min: float = 42.0
     wall_band_fill_min: float = 0.70
+    # safety_v2.8 (2026-12-10, cp_y01 Hotspot-Latch-Bug): realer RaspClaws LOOK_DOWN klemmt bei -9.93 deg
+    # (bzw. -14.89 / -17.37 deg nach Anschlag-Umbau auf 165 PWM); die alte -15.0-deg-Schwelle loeschte
+    # wall_latch_steps am echten Roboter nie. -8.0 deg greift sicher fuer alle Hardware-LOOK_DOWN-Winkel.
+    wall_latch_clear_tilt_deg: float = -8.0
     # can_in_pusher: Dose im Schieber fuellt breite untere Peripherie-Tasche (`periph[:, 13:16, 2:14]`)
     can_sat_min: float = 50.0
     can_hsv_sat_min: float = 0.50
@@ -99,6 +103,12 @@ class SafetyDetectorConfig:
     can_cyan_hue_deg: tuple[float, float] = (165.0, 215.0)
     can_cyan_hsv_sat_min: float = 0.60
     can_cyan_value_min: float = 150.0
+    # safety_v2.8 (2026-12-10, cp_h04 +Y-Gegenlicht & v14 1796888479): schattierte Vorderwand der himmelblauen Dose
+    # im Schieber faellt auf V = 55..149 bei hoher Saettigung S = 0.76..0.88 (trifft keine dunklen Graucyan-Stoerer
+    # wie (30,60,70) mit S = 0.57).
+    can_cyan_dark_hsv_sat_min: float = 0.70
+    can_cyan_dark_sat_min: float = 35.0
+    can_cyan_dark_value_min: float = 50.0
     # safety_v2.5 (2026-12-09, live 1796845195 vs. 1796842683/3037/4655 + MuJoCo LOOK_V6 wall):
     # Im hellen Lampenkegel clippt der Gruenkanal der blassgelben Dose (G >= 225, z. B. RGB=(206,250,204)),
     # sodass hsv_s auf 0.16..0.24 abfaellt; G-R >= 14 und G-B >= 32 trennen sie scharf von weisser Bande (G-R ~ +3)
@@ -111,7 +121,9 @@ class SafetyDetectorConfig:
     # Spaltenblocks (`target_can` in {0=red, 1=green, 2=blue, 3=yellow}; `None` = alle Dosenfarben).
     can_color_red_gr_max: float = -20.0
     can_color_green_hue_min: float = 80.0
-    can_color_green_gr_min: float = 34.0
+    # safety_v2.8 (2026-12-10, cp_h07 -Y Gelb im Schieber): gelbe Dose im -Y-Licht liest G-R = +37.5..+41.0,
+    # waehrend echte Gruendosen (cp_h01/h05, cp_g01..06, live_fsm N=179) ab G-R >= +46..+55 starten.
+    can_color_green_gr_min: float = 43.0
     can_color_green_hsv_sat_min: float = 0.28
     # safety_v2.7 (2026-12-10, dry_cp static scans cp_g01..09 / cp_b01..09 + live d04):
     # Bei target_can=1 (Gruen) duerfen dunkle gruenlich-gelbe Holztischpixel (G-R ~ +11..+27) und lampenueberstrahlter
@@ -201,7 +213,18 @@ def _eval_can_pocket(
         & (p_max >= c.can_green_value_min)
     )
     b0, b1 = c.can_cyan_hue_deg
-    m_cyan = (p_hue >= b0) & (p_hue <= b1) & (p_hsv_s >= c.can_cyan_hsv_sat_min) & (p_max >= c.can_cyan_value_min)
+    m_cyan = (
+        (p_hue >= b0)
+        & (p_hue <= b1)
+        & (
+            ((p_hsv_s >= c.can_cyan_hsv_sat_min) & (p_max >= c.can_cyan_value_min))
+            | (
+                (p_hsv_s >= c.can_cyan_dark_hsv_sat_min)
+                & (p_sat >= c.can_cyan_dark_sat_min)
+                & (p_max >= c.can_cyan_dark_value_min)
+            )
+        )
+    )
     py0, py1 = c.can_pale_yellow_hue_deg
     m_pale_y = (
         (pocket[1] >= c.can_pale_yellow_g_min)
@@ -483,8 +506,9 @@ class SafetyTrackerV2:
 
         if raw_wall:
             self.wall_latch_steps = int(self.latch_max_steps)
-        elif float(head_tilt_deg) <= -15.0:
-            # Aktiver Blick nach unten (LOOK_DOWN) bestaetigt freie Bahn vor dem Schieber
+        elif float(head_tilt_deg) <= self.cfg.wall_latch_clear_tilt_deg:
+            # Aktiver Blick nach unten (LOOK_DOWN: real -9.93 / -14.89 / -17.37 deg, Sim <= -8 deg)
+            # bestaetigt freie Bahn vor dem Schieber und loescht auch Hotspot-Fehllatches (cp_y01).
             self.wall_latch_steps = 0
         elif prev_act == ACTION_BACKWARD:
             self.wall_latch_steps = max(0, self.wall_latch_steps - 3)
