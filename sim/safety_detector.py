@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 
-SAFETY_SPEC_VERSION = "safety_v2.6"   # v2.4: sliding centered; v2.5: pale yellow + 1-gap; v2.6: target_can color + wood/pan tighten
+SAFETY_SPEC_VERSION = "safety_v2.7"   # v2.5: pale yellow + 1-gap; v2.6: target_can + wood/pan; v2.7: target-aware green/blue Stage-1 pixel filter
 
 # Aktions-IDs gemaess spec/SPEC.md Section 3 (actions_v1)
 ACTION_STOP = 0
@@ -113,6 +113,13 @@ class SafetyDetectorConfig:
     can_color_green_hue_min: float = 80.0
     can_color_green_gr_min: float = 34.0
     can_color_green_hsv_sat_min: float = 0.28
+    # safety_v2.7 (2026-12-10, dry_cp static scans cp_g01..09 / cp_b01..09 + live d04):
+    # Bei target_can=1 (Gruen) duerfen dunkle gruenlich-gelbe Holztischpixel (G-R ~ +11..+27) und lampenueberstrahlter
+    # blassgelber Glanz (S < 0.30) in Stufe 1 nicht an eine 21 cm vor dem Schieber stehende Gruendose angeklebt werden
+    # (senkt cp_g07/g08/g09 von 3/8/3 auf 0/0/0 und d04 8452 FP von 1 auf 0). Bei target_can=2 (Blau) zaehlen in Stufe 1
+    # nur echte Blau-/Cyan-Pixel (erhoeht cp_b06 rechts von 3 auf 4 und d04 8607 von 3 auf 4).
+    can_target_green_px_gr_min: float = 30.0
+    can_target_green_px_hsv_sat_min: float = 0.30
     can_color_blue_hue_min: float = 180.0
     can_color_blue_rb_max: float = -50.0
     can_color_yellow_hue_max: float = 86.0
@@ -162,6 +169,7 @@ def _eval_can_pocket(
     c: SafetyDetectorConfig,
     contiguous_centered_min_side: float = 0.0,
     max_col_gap: int = -1,
+    target_can: int | None = None,
 ) -> tuple[float, float, np.ndarray | None]:
     """Berechnet `(can_frac, median_hsv_s, active_rgb_3xN)` auf einem `(3, H, W)`-Peripherie-Fenster.
 
@@ -169,6 +177,8 @@ def _eval_can_pocket(
     gleichzeitiger Ueberbrueckung eines 1-Spalten-Glanzstreifens; bei `tilt < 0`: `max_col_gap = 0` + bilaterale
     Zentrierung `contiguous_centered_min_side > 0`), zaehlt nur der laengste horizontal zusammenhaengende Spaltenblock
     aktiver Dosenpixel.
+    Bei `target_can == 1` (Gruen) oder `target_can == 2` (Blau) werden Nicht-Zielfarb-/Holzpixel bereits vor der
+    Spaltenblock-Suche herausgefiltert (`safety_v2.7`).
     """
     p_max = pocket.max(axis=0)
     p_sat = p_max - pocket.min(axis=0)
@@ -177,12 +187,13 @@ def _eval_can_pocket(
     p_hue = _hue_deg(pocket)
     y0, y1 = c.can_yellow_hue_deg
     sat_need = np.where((p_hue >= y0) & (p_hue <= y1), max(c.can_hsv_sat_min, c.can_yellow_hsv_sat_min), c.can_hsv_sat_min)
-    can_px = (p_sat >= c.can_sat_min) & (p_hsv_s >= sat_need) & hue_ok
+    m_base = (p_sat >= c.can_sat_min) & (p_hsv_s >= sat_need) & hue_ok
     g0, g1 = c.can_green_hue_deg
+    gr = pocket[1] - pocket[0]
     green_sat_ok = (p_hsv_s >= c.can_green_hsv_sat_min) | (
-        (p_hsv_s >= c.can_green_low_sat_min) & ((pocket[1] - pocket[0]) >= c.can_green_low_sat_gr_min)
+        (p_hsv_s >= c.can_green_low_sat_min) & (gr >= c.can_green_low_sat_gr_min)
     )
-    can_px |= (
+    m_green = (
         (p_hue >= g0)
         & (p_hue <= g1)
         & green_sat_ok
@@ -190,15 +201,30 @@ def _eval_can_pocket(
         & (p_max >= c.can_green_value_min)
     )
     b0, b1 = c.can_cyan_hue_deg
-    can_px |= (p_hue >= b0) & (p_hue <= b1) & (p_hsv_s >= c.can_cyan_hsv_sat_min) & (p_max >= c.can_cyan_value_min)
+    m_cyan = (p_hue >= b0) & (p_hue <= b1) & (p_hsv_s >= c.can_cyan_hsv_sat_min) & (p_max >= c.can_cyan_value_min)
     py0, py1 = c.can_pale_yellow_hue_deg
-    can_px |= (
+    m_pale_y = (
         (pocket[1] >= c.can_pale_yellow_g_min)
-        & ((pocket[1] - pocket[0]) >= c.can_pale_yellow_gr_min)
+        & (gr >= c.can_pale_yellow_gr_min)
         & ((pocket[1] - pocket[2]) >= c.can_pale_yellow_gb_min)
         & (p_hue >= py0)
         & (p_hue <= py1)
     )
+    if target_can == 1:
+        # Gruen-Ziel (v2.7): verhindert, dass dunkler gruenlich-gelber Holztisch (G-R ~ +11..+27) oder
+        # lampenueberstrahlter Glanz (S < 0.30) eine 21 cm entfernte Gruendose auf Schieberbreite aufblaeht.
+        can_px = (
+            (m_base | m_green)
+            & (p_hue >= g0)
+            & (p_hue < c.can_color_blue_hue_min)
+            & (p_hsv_s >= c.can_target_green_px_hsv_sat_min)
+            & (gr >= c.can_target_green_px_gr_min)
+        )
+    elif target_can == 2:
+        # Blau-Ziel (v2.7): nur echte Blau-/Cyan-Pixel verhindern Verfaelschung durch benachbartes gruenliches Holz.
+        can_px = (m_base & (p_hue >= 198.0) & (p_hue < c.can_purple_hue_deg[0])) | m_cyan
+    else:
+        can_px = m_base | m_green | m_cyan | m_pale_y
     med_s = float(np.median(p_hsv_s))
     eff_gap = 0 if (contiguous_centered_min_side > 0.0 and max_col_gap < 0) else max_col_gap
     if eff_gap >= 0:
@@ -332,7 +358,12 @@ def compute_safety_bits_v1(
         has_can_in_pusher = False
     elif can_shift == 0:
         can_r0 = 13
-        can_frac, can_hsv_med, can_active_rgb = _eval_can_pocket(per[:, 13:16, 2:14], c, max_col_gap=1)
+        can_frac, can_hsv_med, can_active_rgb = _eval_can_pocket(
+            per[:, 13:16, 2:14],
+            c,
+            max_col_gap=1,
+            target_can=target_can,
+        )
         has_can_in_pusher = can_frac >= c.can_in_pusher_frac
     else:
         r_top = max(4, 13 - can_shift)
@@ -346,6 +377,7 @@ def compute_safety_bits_v1(
                 c,
                 contiguous_centered_min_side=c.can_in_pusher_tilt_min_side_frac,
                 max_col_gap=0,
+                target_can=target_can,
             )
             if f_try > can_frac:
                 can_r0, can_frac, can_hsv_med, can_active_rgb = r_try, f_try, hsv_try, rgb_try

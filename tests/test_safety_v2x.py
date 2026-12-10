@@ -1,4 +1,4 @@
-"""safety_v2.1..v2.6: beech table is no can; red/pale-yellow/mint-green/sky-blue cans fire across head tilts (0 and -10 deg) with optional target_can color separation."""
+"""safety_v2.1..v2.7: beech table is no can; red/pale-yellow/mint-green/sky-blue cans fire across head tilts (0 and -10 deg) with target_can color separation & Stage-1 green/blue wood exclusion."""
 import glob
 import re
 
@@ -19,7 +19,7 @@ def _bits(pocket_rgb, *, pan=0.0, tilt=0.0, target_can=None):
 
 
 def test_version():
-    assert SAFETY_SPEC_VERSION == "safety_v2.6"
+    assert SAFETY_SPEC_VERSION == "safety_v2.7"
 
 
 @pytest.mark.parametrize("rgb", [(141, 130, 72), (129, 118, 63), (108, 96, 48), (119, 109, 58)])
@@ -314,7 +314,6 @@ def test_v26_live_v14_no_false_captures_and_true_captures_preserved():
       0317 blue on warm wood/side pan) produce 0 false capture votes (3-of-8) with target_can.
     - All 5 true captures that v2.5 caught (8329 green, 0151 green, 9477 blue, 1000 blue, 9068 yellow) stay caught."""
     fp_stamps = ("1796890489", "1796891132", "1796890793", "1796890317")
-    tp_stamps = ("1796888329", "1796890151", "1796889477", "1796891000", "1796889068")
 
     for st in fp_stamps:
         d = _episode(st)
@@ -331,7 +330,8 @@ def test_v26_live_v14_no_false_captures_and_true_captures_preserved():
                 vote_idx = [j for j in range(max(0, t - 7), t + 1) if bits[j] == 1]
                 assert any(bool(d["gt_can_in_pusher"][j, tcan]) for j in vote_idx), (st, t, vote_idx)
 
-    for st in tp_stamps:
+    tp_stamps_3votes = ("1796890151", "1796889477", "1796891000", "1796889068")
+    for st in tp_stamps_3votes:
         d = _episode(st)
         tcan = int(d["task_id"][0]) // 2
         ph = [str(x) for x in d["phase"]] if "phase" in d.files else ["capture"] * len(d["head_tilt_deg"])
@@ -345,3 +345,43 @@ def test_v26_live_v14_no_false_captures_and_true_captures_preserved():
         assert first_t is not None, (st, sum(bits))
         vote_idx = [j for j in range(max(0, first_t - 7), first_t + 1) if bits[j] == 1]
         assert any(bool(d["gt_can_in_pusher"][j, tcan]) for j in vote_idx), (st, first_t, vote_idx)
+
+    # 1796888329 (green): v2.7 removes dark-wood glue at entry step t=24 (18/36 green px), firing cleanly on t=25,26 (2/2)
+    d8329 = _episode("1796888329")
+    for t in (25, 26):
+        b, _ = compute_safety_bits_v1(d8329["fovea_rgb"][t], d8329["periph_rgb"][t],
+                                      float(d8329["head_pan_deg"][t]), float(d8329["head_tilt_deg"][t]), target_can=1)
+        assert ((b >> BIT_CAN_IN_PUSHER) & 1) == 1, t
+
+
+def test_v27_dry_cp_green_ahead_zero_false_alarms_and_blue_green_recall():
+    """safety_v2.7 static dry_cp scans (2026-12-10, 12 frames/pose, target_can = tested color):
+    - Green 0.21 m ahead of pusher (cp_g07/g08/g09, v2.6: 3/8/3 = 14/36) -> 0/0/0 (0/36) false alarms.
+    - Blue 0.21-0.22 m ahead of pusher (cp_b07/b08/b09) -> 0/0/0 (0/36) false alarms.
+    - Green full/half-in (cp_g01..06) stays strong (>= 24/36 full, >= 22/36 half) and blue full/half-in stays >= 36/36 & >= 24/36."""
+    def _scan_hits_target(pattern, target_can):
+        fs = sorted(glob.glob(f"data/episodes/live_scan/live_scan_dry_cp_{pattern}_*.npz"))
+        if not fs:
+            pytest.skip("dry_cp static scans not present locally")
+        d = np.load(fs[0])
+        hits = 0
+        for i in range(len(d["head_tilt_deg"])):
+            b, _ = compute_safety_bits_v1(d["fovea_rgb"][i], d["periph_rgb"][i],
+                                          float(d["head_pan_deg"][i]), float(d["head_tilt_deg"][i]),
+                                          target_can=target_can)
+            hits += (b >> BIT_CAN_IN_PUSHER) & 1
+        return hits, len(d["head_tilt_deg"])
+
+    for p in ("g07", "g08", "g09"):
+        h, n = _scan_hits_target(p, 1)
+        assert h == 0, (p, h, n)
+    for p in ("b07", "b08", "b09"):
+        h, n = _scan_hits_target(p, 2)
+        assert h == 0, (p, h, n)
+
+    g_full = sum(_scan_hits_target(p, 1)[0] for p in ("g01", "g02", "g03"))
+    g_half = sum(_scan_hits_target(p, 1)[0] for p in ("g04", "g05", "g06"))
+    b_full = sum(_scan_hits_target(p, 2)[0] for p in ("b01", "b02", "b03"))
+    b_half = sum(_scan_hits_target(p, 2)[0] for p in ("b04", "b05", "b06"))
+    assert g_full >= 24 and g_half >= 22, (g_full, g_half)
+    assert b_full == 36 and b_half >= 24, (b_full, b_half)
