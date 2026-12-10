@@ -111,6 +111,9 @@ class Randomization:
     can_light_lid_p: float = 0.0         # je Dose: Wahrscheinlichkeit fuer einen hellen Deckel (Weiss/Silber/Gold)
     can_rim_p: float = 0.0               # je Dose: grauer Metallring (~5 mm) um den farbigen Deckel, oben am Rand
                                          # (Nutzer 2026-12-06: echte Dosen haben ihn); 0 = aus, keine Zufallszuege
+    can_rubber_p: float = 0.0            # je Dose: zwei schmale gelbe Gummiringe (2-3 mm, 2-3 cm vom oberen und
+                                         # unteren Rand; Nutzer 2026-12-10: so sehen alle echten Dosen aus, statt der
+                                         # breiten Zufallsbaender); 0 = aus, keine Zufallszuege
     # Umgebung und Tore (NetResearch 2026-12-05, nur Optik): live hielt unser Encoder Loetstation, Holztuer und nahe
     # Dosen fuer Tor B. 0 = aus (Standard; keine Zufallszuege, Szenen wie bisher). generate --scene-look setzt sie.
     clutter_p: float = 0.0               # je Szene: Wahrscheinlichkeit fuer 2-7 Stoerobjekte knapp ausserhalb der Bande
@@ -363,6 +366,7 @@ def head_quat(pan_deg: float, tilt_deg: float) -> np.ndarray:
 
 
 BAND_RGB = ((0.95, 0.85, 0.15), (0.95, 0.95, 0.92), (0.78, 0.66, 0.30), (0.08, 0.08, 0.08), (0.75, 0.75, 0.78))
+RUBBER_RGB = (0.95, 0.80, 0.12)
 LID_RGB = ((0.92, 0.92, 0.90), (0.75, 0.75, 0.78), (0.78, 0.66, 0.30))
 
 
@@ -376,6 +380,12 @@ def _can_look(rng, R, body_rgb, jit):
             c = BAND_RGB[int(rng.integers(len(BAND_RGB)))] if rng.random() < 0.8 else rng.uniform(0.05, 0.95, 3)
             out.append(f'<geom type="cylinder" size="{CAN_R + 0.0008:.4f} {w / 2:.4f}" pos="0 0 {z:.4f}"'
                        f' rgba="{_rgb(c, rng, jit)} 1" contype="0" conaffinity="0" mass="0"/>')
+    if R.can_rubber_p > 0 and rng.random() < R.can_rubber_p:
+        c = _rgb(RUBBER_RGB, rng, jit)
+        for sgn in (1, -1):
+            w, off = rng.uniform(0.002, 0.003), rng.uniform(0.02, 0.03)
+            out.append(f'<geom type="cylinder" size="{CAN_R + 0.0008:.4f} {w / 2:.4f}" pos="0 0 {sgn * (CAN_H / 2 - off):.4f}"'
+                       f' rgba="{c} 1" contype="0" conaffinity="0" mass="0"/>')
     lid = None
     if R.can_light_lid_p > 0 and rng.random() < R.can_light_lid_p:
         lid = _rgb(LID_RGB[int(rng.integers(len(LID_RGB)))], rng, jit)

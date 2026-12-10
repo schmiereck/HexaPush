@@ -74,6 +74,8 @@ def _worker(args):
     seed, n, policy, out_dir, max_steps, shield, spec, can_look, scene_look, real_look = args
     # helle Deckel aus (Nutzer 2026-12-05: alle echten Dosen haben Deckel in Dosenfarbe); Baender bleiben
     look = dict(can_bands_p=0.7, can_light_lid_p=0.0, can_rim_p=0.9, can_real_rgb_p=0.7) if can_look else {}
+    if can_look == "real":           # Nutzer 2026-12-10: keine breiten Zufallsbaender, dafuer zwei gelbe Gummiringe
+        look.update(can_bands_p=0.0, can_rubber_p=1.0)
     if scene_look or real_look:
         look.update(clutter_p=0.8, goal_look_p=0.8)
     if real_look:
@@ -109,6 +111,8 @@ def main():
     ap.add_argument("--no-shield", action="store_true")
     ap.add_argument("--spec", choices=list(SIM_SPECS), default=SIM_SPEC_VERSION)
     ap.add_argument("--can-look", action="store_true", help="zufaellige Baender an den Dosen (Deckel in Dosenfarbe)")
+    ap.add_argument("--can-rubber", action="store_true",
+                    help="mit --can-look: statt der breiten Zufallsbaender zwei schmale gelbe Gummiringe je Dose")
     ap.add_argument("--scene-look", action="store_true",
                     help="Stoerobjekte ausserhalb der Bande (p 0,8) und zufaelliges Aussehen der Tor-Tafeln (p 0,8)")
     ap.add_argument("--real-look", action="store_true",
@@ -118,7 +122,7 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     per = [a.episodes // a.workers + (i < a.episodes % a.workers) for i in range(a.workers)]
-    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield, a.spec, a.can_look, a.scene_look, a.real_look) for i, n in enumerate(per) if n > 0]
+    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield, a.spec, ("real" if a.can_rubber else True) if a.can_look else False, a.scene_look, a.real_look) for i, n in enumerate(per) if n > 0]
     t0 = time.time()
     if a.workers > 1:
         with Pool(a.workers) as p:
