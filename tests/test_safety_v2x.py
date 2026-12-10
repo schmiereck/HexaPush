@@ -1,25 +1,25 @@
-"""safety_v2.1..v2.5: beech table is no can; red/pale-yellow/mint-green/sky-blue cans fire across head tilts (0 and -10 deg)."""
+"""safety_v2.1..v2.6: beech table is no can; red/pale-yellow/mint-green/sky-blue cans fire across head tilts (0 and -10 deg) with optional target_can color separation."""
 import glob
 import re
 
 import numpy as np
 import pytest
 
-from sim.safety_detector import BIT_CAN_IN_PUSHER, SAFETY_SPEC_VERSION, compute_safety_bits_v1
+from sim.safety_detector import BIT_CAN_IN_PUSHER, SAFETY_SPEC_VERSION, SafetyTrackerV2, compute_safety_bits_v1
 
 EP = "data/episodes/live_fsm/"
 
 
-def _bits(pocket_rgb):
+def _bits(pocket_rgb, *, pan=0.0, tilt=0.0, target_can=None):
     per = np.full((3, 16, 16), 90, np.uint8)
     per[:, 13:16, 2:14] = np.array(pocket_rgb, np.uint8)[:, None, None]
     fov = np.full((3, 48, 48), 90, np.uint8)
-    b, _ = compute_safety_bits_v1(fov, per, 0.0, 0.0)
+    b, _ = compute_safety_bits_v1(fov, per, pan, tilt, target_can=target_can)
     return (b >> BIT_CAN_IN_PUSHER) & 1
 
 
 def test_version():
-    assert SAFETY_SPEC_VERSION == "safety_v2.5"
+    assert SAFETY_SPEC_VERSION == "safety_v2.6"
 
 
 @pytest.mark.parametrize("rgb", [(141, 130, 72), (129, 118, 63), (108, 96, 48), (119, 109, 58)])
@@ -265,3 +265,83 @@ def test_live_pale_yellow_1796845195_and_no_wood_false_alarms():
         m = dn["gt_valid"].astype(bool) & (~dn["gt_can_in_pusher"].any(1)) & dn["gt_cans_valid"][:, tcan]
         neg_fp += sum(_live_bit(dn, int(i)) for i in np.flatnonzero(m))
     assert neg_fp <= 2, neg_fp
+
+
+def test_v26_target_can_color_separation_and_pan_guard():
+    """safety_v2.6 synthetic checks (2026-12-10):
+    - Exact 4x4 diagonal separation across all 4 can classes (real & MuJoCo RGBs) when target_can is given.
+    - Shadowed warm beech wood (H ~ 50-57 deg, S ~ 0.56-0.60) and greenish-AWB wood (H ~ 90 deg, S ~ 0.33, G-R ~ +25) fire 0.
+    - Large head pan (|pan| >= 25 deg) suppresses can_in_pusher (camera looks beside pusher).
+    - SafetyTrackerV2 forwards target_can cleanly and keeps target_can=None backwards compatible."""
+    samples = [
+        (0, (204, 36, 26)),     # red (real/MuJoCo)
+        (0, (196, 88, 144)),    # AWB close-up red (hue ~329 deg)
+        (1, (150, 230, 150)),   # real mint green
+        (1, (38, 158, 51)),     # MuJoCo green
+        (2, (40, 180, 230)),    # real sky blue
+        (2, (31, 64, 204)),     # MuJoCo blue
+        (3, (220, 178, 46)),    # ochre/MuJoCo yellow
+        (3, (206, 250, 204)),   # lamp-overexposed pale yellow
+    ]
+    for true_can, rgb in samples:
+        assert _bits(rgb, target_can=None) == 1, (true_can, rgb)
+        for q_can in range(4):
+            expected = 1 if q_can == true_can else 0
+            assert _bits(rgb, target_can=q_can) == expected, (true_can, q_can, rgb)
+
+    # Warm shadowed wood (1796890793 / 1796890151) & greenish-AWB wood (1796890489 / 1796890664)
+    for wood_rgb in ((146, 130, 65), (128, 118, 56), (132, 153, 102), (135, 161, 109)):
+        assert _bits(wood_rgb, target_can=None) == 0, wood_rgb
+
+    # Large side pan (|pan| >= 25 deg) blocks can_in_pusher; |pan| = 15 deg (live_scan) stays allowed
+    assert _bits((204, 36, 26), pan=-30.0, target_can=0) == 0
+    assert _bits((204, 36, 26), pan=15.0, target_can=0) == 1
+
+    # SafetyTrackerV2 target_can propagation
+    fov = np.full((3, 48, 48), 90, np.uint8)
+    per = np.full((3, 16, 16), 90, np.uint8)
+    per[:, 13:16, 2:14] = np.array([150, 230, 150], np.uint8)[:, None, None]  # green can
+    tr_y = SafetyTrackerV2(target_can=3)
+    b_y, dg_y = tr_y.update(fov, per, 0.0, 0.0)
+    assert ((b_y >> BIT_CAN_IN_PUSHER) & 1) == 0 and dg_y["can_color_match"] == 0.0
+    b_g, dg_g = tr_y.update(fov, per, 0.0, 0.0, target_can=1)
+    assert ((b_g >> BIT_CAN_IN_PUSHER) & 1) == 1 and dg_g["can_color_match"] == 1.0
+
+
+def test_v26_live_v14_no_false_captures_and_true_captures_preserved():
+    """Live v14 series (2026-12-10, 16 runs 1796888329..1796891281):
+    - All 4 v2.5 false-capture runs (0489 yellow on green/wood, 1132 yellow on green can, 0793/0151 warm wood,
+      0317 blue on warm wood/side pan) produce 0 false capture votes (3-of-8) with target_can.
+    - All 5 true captures that v2.5 caught (8329 green, 0151 green, 9477 blue, 1000 blue, 9068 yellow) stay caught."""
+    fp_stamps = ("1796890489", "1796891132", "1796890793", "1796890317")
+    tp_stamps = ("1796888329", "1796890151", "1796889477", "1796891000", "1796889068")
+
+    for st in fp_stamps:
+        d = _episode(st)
+        tcan = int(d["task_id"][0]) // 2
+        ph = [str(x) for x in d["phase"]] if "phase" in d.files else ["capture"] * len(d["head_tilt_deg"])
+        cap_end = next((i for i, p in enumerate(ph) if p != "capture"), len(ph))
+        bits = [
+            (compute_safety_bits_v1(d["fovea_rgb"][i], d["periph_rgb"][i], float(d["head_pan_deg"][i]),
+                                    float(d["head_tilt_deg"][i]), target_can=tcan)[0] >> BIT_CAN_IN_PUSHER) & 1
+            for i in range(cap_end)
+        ]
+        for t in range(len(bits)):
+            if sum(bits[max(0, t - 7):t + 1]) >= 3:
+                vote_idx = [j for j in range(max(0, t - 7), t + 1) if bits[j] == 1]
+                assert any(bool(d["gt_can_in_pusher"][j, tcan]) for j in vote_idx), (st, t, vote_idx)
+
+    for st in tp_stamps:
+        d = _episode(st)
+        tcan = int(d["task_id"][0]) // 2
+        ph = [str(x) for x in d["phase"]] if "phase" in d.files else ["capture"] * len(d["head_tilt_deg"])
+        cap_end = next((i for i, p in enumerate(ph) if p != "capture"), len(ph))
+        bits = [
+            (compute_safety_bits_v1(d["fovea_rgb"][i], d["periph_rgb"][i], float(d["head_pan_deg"][i]),
+                                    float(d["head_tilt_deg"][i]), target_can=tcan)[0] >> BIT_CAN_IN_PUSHER) & 1
+            for i in range(cap_end)
+        ]
+        first_t = next((t for t in range(len(bits)) if sum(bits[max(0, t - 7):t + 1]) >= 3), None)
+        assert first_t is not None, (st, sum(bits))
+        vote_idx = [j for j in range(max(0, first_t - 7), first_t + 1) if bits[j] == 1]
+        assert any(bool(d["gt_can_in_pusher"][j, tcan]) for j in vote_idx), (st, first_t, vote_idx)
