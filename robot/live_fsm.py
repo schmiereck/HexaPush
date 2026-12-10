@@ -47,6 +47,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH_ROOT))
 
 from robot.episode_io import EpisodeRecorder
+from robot.target_memory import ObjectMemory, code_v0 as code_v0_local
 from robot.overhead_client import OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
 from sim.retina import extract_retina_v1
@@ -245,6 +246,10 @@ def main() -> None:
                          "(alt: schon 1 Stimme im Fenster reichte)")
     ap.add_argument("--home-without-capture", action="store_true",
                     help="Heimweg auch, wenn die Dose bis --steps nicht gefangen wurde (Standard: dann Ende, Lauf 19)")
+    ap.add_argument("--target-memory", action="store_true",
+                    help="Fangphase: code_v0 aus dem E3a-lite-Objektgedaechtnis (robot/target_memory.py) statt je Bild neu; "
+                         "Encoder-Wahrnehmung per policy_server op hexa_percept, Eigenbewegung je ausgefuehrter Aktion "
+                         "(Nutzer 2026-12-10: Ziel flackerte, Roboter lief vor und zurueck)")
     ap.add_argument("--overhead", default=None, metavar="URL",
                     help="Deckenkamera-Orakel (overhead_v1), z. B. http://127.0.0.1:5560; nur Messung, nie Steuerung")
     args = ap.parse_args()
@@ -296,6 +301,8 @@ def main() -> None:
     rec = EpisodeRecorder(task_id=args.task, source=f"real_fsm_{mode}")
     tracker = SafetyTrackerV2(target_can=args.task // 2 if args.pixel_target_color else None)
     codes: list[int] = []
+    raw_codes: list[int] = []
+    memory = ObjectMemory() if args.target_memory else None
     phases: list[str] = []
     mirrors: list[bool] = []
     amounts: list[float] = []
@@ -336,8 +343,15 @@ def main() -> None:
                 "head": np.array([[pan_deg, tilt_deg]], np.float32),
                 "task": np.array([args.task], np.int64),
             }
+            raw_code = -1
             if phase == "release":
                 code = 0
+            elif phase == "capture" and memory is not None:
+                a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
+                pc_pos, pc_vis = np.asarray(a_pc["pos"][0], float), np.asarray(a_pc["vis"][0], float)
+                raw_code = int(code_v0_local(pc_pos, pc_vis, pan_deg, args.task // 2, args.task % 2))
+                memory.observe(pc_pos, pc_vis, pan_deg, tilt_deg)
+                code = memory.code(pan_deg, args.task // 2, args.task % 2) & 0xFFF
             else:
                 op = "hexa_home_code" if phase == "home" else "hexa_code"
                 code = int(_call(conn, {"op": op}, arrs)[1]["code"][0]) & 0xFFF
@@ -436,6 +450,7 @@ def main() -> None:
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
             tilts.append(float(tilt_deg))
             codes.append(code)
+            raw_codes.append(raw_code)
             learned_ps.append(learned_p if learned_p is not None else np.full(4, np.nan, np.float32))
             learned_votes.append(bool(phase_in == "capture" and learned_p is not None
                                       and learned_thr is not None and learned_p[args.task // 2] >= learned_thr))
@@ -451,6 +466,8 @@ def main() -> None:
                 time.sleep(args.settle)
                 step_t0 += args.settle  # Haltezeit der Beine nicht verkuerzen
             bridge.apply_action(act)
+            if memory is not None and phase_in == "capture":
+                memory.move(act, args.hold * cycles if act in LOCOMOTION else 0.0)
             prev_exec = act
             prev_exec_gru = act
             if quit_req:
@@ -508,6 +525,8 @@ def main() -> None:
         hold_sec=np.asarray(float(args.hold)),
         head_dt_sec=np.asarray(float(args.head_dt)),
         encoder=np.asarray(args.encoder),
+        target_memory=np.asarray(bool(args.target_memory)),
+        code_v0_raw=np.asarray(raw_codes, np.int32),
         no_timeout_capture=np.asarray(bool(args.no_timeout_capture)),
         safety_target_can=np.asarray(args.task // 2 if args.pixel_target_color else -1, np.int8),
         dt_sec=np.asarray(float(args.dt)),
