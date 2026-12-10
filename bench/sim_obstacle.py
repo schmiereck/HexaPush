@@ -59,7 +59,7 @@ HEXAPUSH = Path(__file__).resolve().parents[1]
 if str(HEXAPUSH) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH))
 
-from sim.hexapush_sim import CAN_H, CAN_R, GOAL_W, TABLE_X, TABLE_Y  # noqa: E402
+from sim.hexapush_sim import CAN_H, CAN_R, GOAL_W, SIM_SPECS, TABLE_X, TABLE_Y  # noqa: E402
 
 BENCH_VERSION = "sim_obstacle_v1"
 FAMILIES = ("corridor", "leg", "rail", "home_b", "home_own")
@@ -415,7 +415,7 @@ def main(argv=None):
     ap.add_argument("--scene-seed", type=int, default=7)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--procs", type=int, default=4)
-    ap.add_argument("--spec", default="sim_s1_v5", choices=["sim_s1_v4", "sim_s1_v5"])
+    ap.add_argument("--spec", default="sim_s1_v5", choices=list(SIM_SPECS))
     ap.add_argument("--netresearch", default=os.environ.get("NETRESEARCH_ROOT", str(HEXAPUSH.parent / "NetResearch")))
     ap.add_argument("--out", default=None, help="append one JSON row per family and player (with per-episode rows)")
     a = ap.parse_args(argv)
