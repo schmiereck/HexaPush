@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from robot.live_fsm import capture_vote
+from robot.live_fsm import capture_vote, timeout_fails
 
 
 def test_pixel_bit_alone_still_votes():
@@ -34,3 +34,16 @@ def test_pixel_gate_blocks_wrong_can():
     assert capture_vote(True, np.zeros(4, np.float32), 2, 0.5) == (True, False)
     # ohne Kopf-Ausgabe wirkt das Gate nicht
     assert capture_vote(True, None, 2, 0.5, pixel_gate=0.2) == (True, False)
+
+
+def test_timeout_capture_rule():
+    # alt: am letzten Schritt reicht 1 Stimme fuer den Heimweg, nur 0 Stimmen = capture_failed
+    assert timeout_fails(0, True, False, None) is True
+    assert timeout_fails(1, True, False, None) is False
+    # --no-timeout-capture: unter --capture-votes Stimmen = capture_failed
+    assert timeout_fails(1, True, False, 3) is True
+    assert timeout_fails(2, True, False, 3) is True
+    assert timeout_fails(3, True, False, 3) is False
+    # nur am letzten Schritt, und --home-without-capture hat Vorrang
+    assert timeout_fails(0, False, False, 3) is False
+    assert timeout_fails(0, True, True, 3) is False

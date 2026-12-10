@@ -140,6 +140,14 @@ def _call(conn: Any, head: dict[str, Any], arrays: dict[str, np.ndarray] | None 
     return h, a
 
 
+def timeout_fails(votes: int, last_step: bool, home_without_capture: bool, need_votes: int | None) -> bool:
+    """Ende der Fangphase ohne Fang? Alt: nur bei 0 Stimmen im Fenster. Mit need_votes (--no-timeout-capture):
+    schon unter need_votes Stimmen (d04 1796899021: 1 Pixel-Treffer + 1 Kopf-Stimme -> Heimweg ohne Dose)."""
+    if not last_step or home_without_capture:
+        return False
+    return votes == 0 if need_votes is None else votes < need_votes
+
+
 def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int, thr: float,
                  pixel_gate: float | None = None) -> tuple[bool, bool]:
     """Stimme fuer 'Dose im Schieber' in der Fang-Abstimmung: Pixel-Bit (safety_v2.x) ODER gelernter Kopf.
@@ -232,6 +240,9 @@ def main() -> None:
     ap.add_argument("--capture-learned-thr", type=float, default=None,
                     help="Schwelle fuer den gelernten Kopf (Default: vom Encoder empfohlene 'thr')")
     ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
+    ap.add_argument("--no-timeout-capture", action="store_true",
+                    help="nach --steps nur mit >= --capture-votes Stimmen als gefangen werten, sonst capture_failed "
+                         "(alt: schon 1 Stimme im Fenster reichte)")
     ap.add_argument("--home-without-capture", action="store_true",
                     help="Heimweg auch, wenn die Dose bis --steps nicht gefangen wurde (Standard: dann Ende, Lauf 19)")
     ap.add_argument("--overhead", default=None, metavar="URL",
@@ -371,7 +382,9 @@ def main() -> None:
                 if votes >= args.capture_votes:
                     print(f"[live_fsm] Dose {votes}x in den letzten {len(cip_hist)} Schritten im Schieber -> gefangen")
                     capt_run = args.capture_done
-                if votes == 0 and step + 1 == args.steps and not args.home_without_capture:
+                if capt_run < args.capture_done and timeout_fails(
+                        votes, step + 1 == args.steps, args.home_without_capture,
+                        args.capture_votes if args.no_timeout_capture else None):
                     print(f"[live_fsm] Dose nach {args.steps} Schritten nicht gefangen -> kein Heimweg, Ende")
                     capture_failed = True
                 elif capt_run >= args.capture_done or step + 1 == args.steps:
@@ -495,6 +508,7 @@ def main() -> None:
         hold_sec=np.asarray(float(args.hold)),
         head_dt_sec=np.asarray(float(args.head_dt)),
         encoder=np.asarray(args.encoder),
+        no_timeout_capture=np.asarray(bool(args.no_timeout_capture)),
         safety_target_can=np.asarray(args.task // 2 if args.pixel_target_color else -1, np.int8),
         dt_sec=np.asarray(float(args.dt)),
         phase=np.asarray(phases),
