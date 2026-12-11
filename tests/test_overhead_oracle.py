@@ -561,3 +561,21 @@ def test_border_yellow_rim_bridge_rail_glare_and_radial_wall_dedup() -> None:
     sel_reacq = tracker.select_gated_cans(cands2, timestamp=11.5)
     assert sel_reacq["yellow"] is not None
 
+
+
+def test_head_rel_round_trip_and_fallback():
+    from robot.overhead_oracle import apply_head_rel, body_from_head, head_to_body_rel, HEAD_REL_MAX_S
+    body, head = (0.10, -0.05, 30.0), (0.08, 0.04, 42.0)
+    rel = head_to_body_rel(body, head)
+    assert np.allclose(body_from_head(head, rel), body, atol=1e-9)
+    # robot moved and turned, L/R hidden: the same relation carries the head marker to the body
+    head2 = (0.30, 0.20, -60.0)
+    body2 = body_from_head(head2, rel)
+    assert abs(math.hypot(body2[0] - head2[0], body2[1] - head2[1]) - math.hypot(body[0] - head[0], body[1] - head[1])) < 1e-9
+    r = {"mode": "aruco_head_only", "x_m": 0.0, "y_m": 0.0, "yaw_deg": -60.0, "head_pose": list(head2), "marker_ids": [2]}
+    out = apply_head_rel(r, (rel, 100.0), 105.0)
+    assert out["mode"] == "aruco_head_rel" and np.allclose([out["x_m"], out["y_m"], out["yaw_deg"]], body2)
+    assert apply_head_rel(r, (rel, 100.0), 100.0 + HEAD_REL_MAX_S + 1)["mode"] == "aruco_head_only"   # too old
+    assert apply_head_rel(r, None, 105.0) is r
+    r_lr = dict(r, mode="aruco_lr")
+    assert apply_head_rel(r_lr, (rel, 100.0), 105.0) is r_lr

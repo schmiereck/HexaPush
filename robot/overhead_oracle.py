@@ -66,6 +66,10 @@ ROBOT_HEAD_MARKER_H_M = 0.145
 ARUCO_ID_LEFT = 0
 ARUCO_ID_RIGHT = 1
 ARUCO_ID_HEAD = 2
+# Rumpf-Modi mit voller Pose. "aruco_head_rel": L/R kurz verdeckt (Kopfschatten, Kabel), Rumpf aus dem Kopf-Marker und
+# dessen zuletzt mit L/R gemessener Lage zum Rumpf (Nutzer 2026-12-11), hoechstens HEAD_REL_MAX_S alt.
+BODY_MODES = ("aruco_lr", "aruco_l", "aruco_r", "aruco", "aruco_head_rel")
+HEAD_REL_MAX_S = 10.0
 
 CAN_NAMES: tuple[str, ...] = ("red", "green", "blue", "yellow")
 CAN_BGR_DRAW: dict[str, tuple[int, int, int]] = {
@@ -933,12 +937,27 @@ def _detect_aruco_robot(
         "yaw_deg": float(yaw_deg),
         "head_pan_deg": head_pan_deg,
         "marker_ids": sorted(found.keys()),
+        "head_pose": None if p_h is None else [float(p_h[0]), float(p_h[1]), float(p_h[2])],
         "template_ids": template_recovered,
         "markers_bev": {mid: c.tolist() for mid, c in found.items()},
         "u_mm": float(u_mm),
         "v_mm": float(v_mm),
         "conf": float(conf),
     }
+
+
+def head_to_body_rel(body: tuple[float, float, float], head: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Rumpf-Pose `(x, y, yaw_deg)` im Rahmen des Kopf-Markers ausgedrueckt -> `(dx, dy, dyaw_deg)`."""
+    rad = math.radians(head[2])
+    ex, ey = body[0] - head[0], body[1] - head[1]
+    return (math.cos(rad) * ex + math.sin(rad) * ey, -math.sin(rad) * ex + math.cos(rad) * ey, _wrap_deg(body[2] - head[2]))
+
+
+def body_from_head(head: tuple[float, float, float], rel: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Umkehrung von `head_to_body_rel`: Kopf-Marker-Pose + gemessene Lage -> Rumpf-Pose `(x, y, yaw_deg)`."""
+    rad = math.radians(head[2])
+    return (head[0] + math.cos(rad) * rel[0] - math.sin(rad) * rel[1],
+            head[1] + math.sin(rad) * rel[0] + math.cos(rad) * rel[1], _wrap_deg(head[2] + rel[2]))
 
 
 def _estimate_yaw_from_prongs(bev_bgr: np.ndarray, u_mm: float, v_mm: float, geom: TableGeometry) -> tuple[float | None, float]:
@@ -1162,7 +1181,7 @@ def _extract_body_pose(
     """Extrahiert eine vertrauenswuerdige Rumpf-Pose `((x_m, y_m), yaw_deg)` fuer Schieber-Prior & Co-Rotation."""
     if robot is not None and robot.get("yaw_deg") is not None:
         mode = str(robot.get("mode", ""))
-        if mode in ("aruco_lr", "aruco_l", "aruco_r", "aruco"):
+        if mode in BODY_MODES:
             return (float(robot["x_m"]), float(robot["y_m"])), float(robot["yaw_deg"])
         if mode == "aruco_head_only" and last_valid_body is not None:
             last_pan = last_valid_body.get("head_pan_deg")
@@ -1173,6 +1192,19 @@ def _extract_body_pose(
         if now_ts is not None and last_ts is not None and 0.0 <= (float(now_ts) - float(last_ts)) <= 0.5:
             return (float(last_valid_body["x_m"]), float(last_valid_body["y_m"])), float(last_valid_body["yaw_deg"])
     return None
+
+
+def apply_head_rel(robot: dict[str, Any] | None, head_rel: tuple[tuple[float, float, float], float] | None,
+                   ts: float) -> dict[str, Any] | None:
+    """Nur Kopf-Marker sichtbar und Lage Kopf->Rumpf hoechstens HEAD_REL_MAX_S alt -> Rumpf-Pose daraus (aruco_head_rel)."""
+    if robot is None or robot.get("mode") != "aruco_head_only" or head_rel is None or robot.get("head_pose") is None:
+        return robot
+    rel, rel_ts = head_rel
+    if not (0.0 <= ts - rel_ts <= HEAD_REL_MAX_S):
+        return robot
+    x, y, yaw = body_from_head(tuple(float(v) for v in robot["head_pose"]), rel)
+    out = dict(robot, mode="aruco_head_rel", x_m=x, y_m=y, yaw_deg=yaw, head_pan_deg=-rel[2], conf=0.9)
+    return out
 
 
 class OracleTracker:
@@ -1200,6 +1232,7 @@ class OracleTracker:
         self.bump_streaks: dict[str, int] = {}
         self.prev_robot: tuple[float, float] | None = None
         self.last_valid_body: dict[str, Any] | None = None
+        self.head_rel: tuple[tuple[float, float, float], float] | None = None   # (Rumpf im Kopf-Rahmen, Zeitstempel)
         self.step_count: int = 0
 
     def reset(self) -> None:
@@ -1210,6 +1243,7 @@ class OracleTracker:
         self.bump_streaks.clear()
         self.prev_robot = None
         self.last_valid_body = None
+        self.head_rel = None
         self.step_count = 0
 
     def _record_can_track(
@@ -1365,7 +1399,11 @@ class OracleTracker:
 
         r_xy = (robot["x_m"], robot["y_m"]) if robot is not None else None
         r_yaw = robot.get("yaw_deg") if robot is not None else None
-        robot_trusted = (robot is not None) and (robot.get("mode") in ("aruco_lr", "aruco_l", "aruco_r", "aruco"))
+        robot_trusted = (robot is not None) and (robot.get("mode") in BODY_MODES)
+        if (robot is not None and robot.get("mode") in ("aruco_lr", "aruco_l", "aruco_r")
+                and robot.get("head_pose") is not None and robot.get("yaw_deg") is not None):
+            self.head_rel = (head_to_body_rel((float(robot["x_m"]), float(robot["y_m"]), float(robot["yaw_deg"])),
+                                              tuple(float(v) for v in robot["head_pose"])), ts)
 
         # Wand-Naehe nur bei sicherer Rumpf-ArUco-Pose melden (verhindert Fehlalarme durch chassis_prongs-Fallback
         # auf dunkle Randobjekte wie den Loethalter bei y ~ +0.29 m!)
@@ -1763,7 +1801,7 @@ def format_api_snapshot(
                 round(math.radians(robot_yaw_deg), 5),
             ]
         # Roboter-Pose gilt als vollwertige Grundwahrheit, sobald mindestens ein fester Rumpf-Marker (L/R) sitzt
-        gt_valid = robot_mode in ("aruco_lr", "aruco_l", "aruco_r")
+        gt_valid = robot_mode in ("aruco_lr", "aruco_l", "aruco_r", "aruco_head_rel")
 
     cans_dict = state.get("cans", {})
     cans_xy: list[list[float] | None] = []
@@ -1981,6 +2019,7 @@ class OverheadOracle:
         bev = self.geom.warp_bev(raw_bgr)
         # Erst ArUco-Marker auf dem Roboter erkennen, dann deren Flaechen aus den Dosenmasken ausstanzen!
         aruco_robot = _detect_aruco_robot(bev, self.geom, prior_pose=self.tracker.last_valid_body)
+        aruco_robot = apply_head_rel(aruco_robot, self.tracker.head_rel, ts)
         exclude_polys = (
             [np.asarray(pts, dtype=np.float32) for pts in aruco_robot.get("markers_bev", {}).values()]
             if aruco_robot is not None
