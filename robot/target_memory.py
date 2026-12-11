@@ -13,9 +13,13 @@ Per object the memory keeps a position in the robot frame and a log-odds confide
     seen     (vis > 0.5) near the remembered position: position blends towards the measurement, confidence rises;
              far from a confident memory: the memory loses confidence, a new place is taken only once it is weak
     unseen   while the remembered position lies in the camera's field of view: confidence drops a little;
-             outside the field of view (behind, beside, under the pusher) nothing is lost
-    output   visible while the confidence is above `on`, and stays so until it falls below `off` (hysteresis)
-A single wrong frame therefore no longer flips bit 0 or the bearing; repeated evidence still changes the picture.
+             outside the field of view (behind, beside, under the pusher) it only fades slowly (decay)
+    output   a sighting that fits the memory is reported at once (as without memory); an unseen object is reported
+             ('held') once its confidence passed `on` until it falls to `off`, and only while it lies within
+             hold_max_deg of straight ahead
+    match    by distance or, since the encoder's range is poor far away, by bearing (gate_deg)
+Dropouts of a confirmed object therefore no longer flip bit 0; v1 (d06, 2026-12-11) also delayed the first report
+until a second sighting and lost far targets a turning robot sees for one frame only.
 """
 
 from __future__ import annotations
@@ -105,14 +109,27 @@ class MemoryParams:
     hit_obj: tuple = (1.0, 0.7, 1.0, 0.7, 1.0, 1.0)
     miss: float = 0.35        # log-odds loss when expected in view but not seen
     conflict: float = 0.6     # log-odds loss when seen far from a confident memory
-    decay: float = 0.0        # log-odds loss per step out of view
-    on: float = 1.5           # becomes visible above this confidence
-    off: float = 0.0          # stays visible until below this confidence
-    lo: float = -2.0
+    decay: float = 0.05       # log-odds loss per step out of view (a single unconfirmed sighting fades in ~20 steps)
+    on: float = 1.5           # held (reported while unseen) above this confidence
+    off: float = 0.0          # held until it falls to this confidence
+    lo: float = 0.0           # misses do not pile up below 'unknown': the next true sighting counts in full
     hi: float = 4.0
     blend: float = 0.5        # position weight of a matching sighting
     gate: float = 0.12        # match radius in m, plus gate_rel * distance
     gate_rel: float = 0.35
+    # Live d06 (2026-12-11): far away the encoder's range jumps by 0.2-0.4 m from frame to frame (0.24/0.44/0.65 m for a
+    # can at 0.85 m) while its bearing holds, so a sighting also matches when its bearing is within gate_deg.
+    gate_deg: float = 25.0
+    # Live d06 (2026-12-11, 4/10 instead of 7/10 without memory): waiting for a second sighting before reporting an object
+    # loses the far target, which a turning robot often sees in a single frame (198 of 451 true sighting bursts in the
+    # live data are one frame long, so are 173 of 248 false ones: duration does not separate them). So a sighting that
+    # fits the memory is reported at once, as without memory; `on`/`off` only decide how long the memory HOLDS an object
+    # that is not seen (dropouts, turned out of view): from `on` (2 sightings, green/yellow 3) until below `off`.
+    pass_through: bool = True
+    # The FSM (fsm_v8_scan30) answers every target sector with an ARC (forward + slow turn), also for a target behind the
+    # robot, which the camera alone never reports. A held, unseen object is therefore reported only up to this bearing;
+    # further round the FSM gets 'not visible' and searches by turning on the spot, as without memory.
+    hold_max_deg: float = 60.0
     view_margin_deg: float = 4.0   # 'expected in view' only well inside the image
 
 
@@ -128,15 +145,20 @@ class ObjectMemory:
         self.conf = np.full(N_OBJ, self.p.lo)
         self.known = np.zeros(N_OBJ, bool)
         self.shown = np.zeros(N_OBJ, bool)
+        self.held = np.zeros(N_OBJ, bool)
+        self.fits = np.zeros(N_OBJ, bool)
+        self.missed = np.zeros(N_OBJ, bool)   # last frame: expected in view but not seen
 
     def move(self, action: int, cycles: float = 1.0) -> None:
         """Apply the executed action's ego-motion (call after the action was sent).
 
         A can in the pusher funnel travels with the robot: it only turns with it, the forward part is not applied.
+        Not when the last frame should have shown it and did not (live d06: a wrongly remembered close can otherwise
+        stays 'in the pusher' for good and the FSM keeps trying to capture it).
         """
         moved = ego_motion(self.pos, action, cycles)
         x, y = self.pos[:4, 0] - FRONT, self.pos[:4, 1]
-        carried = (x < PUSHER_DEPTH) & (np.abs(y) < PUSHER_HALF_W) & self.known[:4]
+        carried = (x < PUSHER_DEPTH) & (np.abs(y) < PUSHER_HALF_W) & self.known[:4] & ~self.missed[:4]
         if carried.any():
             yaw = math.radians(MOTION_V5.get(int(action), (0.0, 0.0, 0.0))[2] * cycles)
             c, s = math.cos(yaw), math.sin(yaw)
@@ -149,31 +171,49 @@ class ObjectMemory:
         p = self.p
         pos = np.asarray(pos, float)
         vis = np.asarray(vis, float)
+        self.missed[:] = False
         for k in range(N_OBJ):
             seen = vis[k] > 0.5
+            fits = False
             if seen:
+                fits = True
                 if not self.known[k]:
                     self.pos[k], self.conf[k], self.known[k] = pos[k], p.hit * p.hit_obj[k], True
                 else:
-                    gate = p.gate + p.gate_rel * float(np.hypot(*self.pos[k]))
-                    if float(np.hypot(*(pos[k] - self.pos[k]))) <= gate:
+                    if self._match(pos[k], self.pos[k]):
                         self.pos[k] = self.pos[k] + p.blend * (pos[k] - self.pos[k])
                         self.conf[k] = min(p.hi, self.conf[k] + p.hit * p.hit_obj[k])
-                    elif self.conf[k] <= p.off:
-                        self.pos[k], self.conf[k] = pos[k], p.hit * p.hit_obj[k]
+                    elif not self.held[k] or not self._ahead(self.pos[k]):   # a held place out of the FSM's range
+                        self.pos[k], self.conf[k] = pos[k], p.hit * p.hit_obj[k]   # loses against a fresh sighting
                     else:
+                        fits = False
                         self.conf[k] = max(p.lo, self.conf[k] - p.conflict)
             elif self.known[k]:
                 z0, z1 = OBJ_Z[k]
                 if in_view(self.pos[k], pan, tilt, z0, z1, p.view_margin_deg):
+                    self.missed[k] = True
                     self.conf[k] = max(p.lo, self.conf[k] - p.miss)
                 else:
                     self.conf[k] = max(p.lo, self.conf[k] - p.decay)
-            if self.shown[k]:
-                self.shown[k] = self.conf[k] > p.off
+            if self.held[k]:
+                self.held[k] = self.conf[k] > p.off
             else:
-                self.shown[k] = self.conf[k] > p.on
+                self.held[k] = self.conf[k] > p.on
+            self.fits[k] = fits
+            self.shown[k] = (self.held[k] and (fits or self._ahead(self.pos[k]))) or (p.pass_through and fits)
         return self.pos.copy(), self.shown.astype(float)
+
+    def _ahead(self, rel: np.ndarray) -> bool:
+        return abs(math.degrees(math.atan2(rel[1], rel[0]))) <= self.p.hold_max_deg
+
+    def _match(self, seen: np.ndarray, mem: np.ndarray) -> bool:
+        p = self.p
+        if float(np.hypot(*(seen - mem))) <= p.gate + p.gate_rel * float(np.hypot(*mem)):
+            return True
+        if p.gate_deg <= 0 or min(np.hypot(*seen), np.hypot(*mem)) < 0.05:
+            return False
+        da = math.degrees(math.atan2(seen[1], seen[0]) - math.atan2(mem[1], mem[0]))
+        return abs((da + 180.0) % 360.0 - 180.0) <= p.gate_deg
 
     def code(self, pan: float, target_can: int, target_goal: int) -> int:
         return code_v0(self.pos, self.shown.astype(float), pan, target_can, target_goal)

@@ -40,13 +40,21 @@ def test_ego_motion_forward_and_turn():
     assert q[0, 1] < 0 and math.hypot(*q[0]) == pytest.approx(0.5)
 
 
-def test_single_false_frame_does_not_switch_on():
+def test_single_frame_passes_through_but_is_not_held():
     m = ObjectMemory()
     m.observe(*_percept((0.10 + FRONT, 0.0)), 0.0, 0.0)
-    assert m.code(0.0, 1, 0) & 1 == 0
-    for _ in range(3):
-        m.observe(*_percept(), 0.0, 0.0)
-    assert m.code(0.0, 1, 0) & 1 == 0
+    assert m.code(0.0, 1, 0) & 1 == 1            # reported at once, as without memory (live d06)
+    m.observe(*_percept(), 0.0, 0.0)
+    assert m.code(0.0, 1, 0) & 1 == 0            # one sighting is not enough to hold it
+
+
+def test_far_sightings_with_jumping_range_confirm_each_other():
+    m = ObjectMemory()                           # live d06: can at 0.85 m read as 0.24 / 0.44 / 0.65 m, bearing steady
+    for r in (0.24, 0.44, 0.65):
+        m.observe(*_percept((r, 0.02)), 0.0, 0.0)
+    assert m.held[1]
+    m.observe(*_percept(), 0.0, 0.0)
+    assert m.code(0.0, 1, 0) & 1 == 1
 
 
 def test_flicker_is_bridged_and_repeated_misses_switch_off():
@@ -65,12 +73,17 @@ def test_out_of_view_is_remembered_and_moves_with_the_robot():
     m = ObjectMemory()
     for _ in range(3):
         m.observe(*_percept((0.45, 0.0)), 0.0, 0.0)
-    for _ in range(6):                           # turn left 6 x 14.9 deg: target leaves the image to the right
+    for _ in range(3):                           # turn left 3 x 14.9 deg: target leaves the image to the right
         m.move(3)
         m.observe(*_percept(), 0.0, 0.0)
     c = m.code(0.0, 1, 0)
     assert c & 1 == 1
     assert (c >> 1) & 7 in (2, 3)               # remembered to the right
+    for _ in range(3):                           # 90 deg off: the FSM would arc away, so 'not visible' (search)
+        m.move(3)
+        m.observe(*_percept(), 0.0, 0.0)
+    assert m.code(0.0, 1, 0) & 1 == 0
+    assert m.held[1]
 
 
 def test_can_in_pusher_rides_along():
@@ -82,12 +95,11 @@ def test_can_in_pusher_rides_along():
     assert m.pos[1] == pytest.approx(before, abs=0.005)
 
 
-def test_green_needs_more_sightings_than_red():
+def test_green_is_held_after_more_sightings_than_red():
     red, green = ObjectMemory(), ObjectMemory()
     for _ in range(2):
         red.observe(*_percept((0.45, 0.0), k=0), 0.0, 0.0)
         green.observe(*_percept((0.45, 0.0), k=1), 0.0, 0.0)
-    assert red.code(0.0, 0, 0) & 1 == 1
-    assert green.code(0.0, 1, 0) & 1 == 0
+    assert red.held[0] and not green.held[1]
     green.observe(*_percept((0.45, 0.0), k=1), 0.0, 0.0)
-    assert green.code(0.0, 1, 0) & 1 == 1
+    assert green.held[1]
