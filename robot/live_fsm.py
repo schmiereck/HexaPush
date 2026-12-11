@@ -47,6 +47,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH_ROOT))
 
 from robot.episode_io import EpisodeRecorder
+from robot.home_check import HomeCheck
 from robot.target_memory import ObjectMemory, code_v0 as code_v0_local
 from robot.overhead_client import OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
@@ -240,6 +241,9 @@ def main() -> None:
                          "(Farb-Gate, NetResearch-Vorschlag 0.2 nach s18)")
     ap.add_argument("--capture-learned-thr", type=float, default=None,
                     help="Schwelle fuer den gelernten Kopf (Default: vom Encoder empfohlene 'thr')")
+    ap.add_argument("--home-check", action="store_true",
+                    help="Kontrollblick (robot/home_check.py): haelt die Heim-FSM an, dreht der Roboter sich zum nahen Tor A "
+                         "um, korrigiert den Abstand auf 0.75 m und gibt an die Heim-FSM zurueck (einmal je Episode)")
     ap.add_argument("--home-only", action="store_true", help="nur Heimweg, keine Fangphase")
     ap.add_argument("--no-timeout-capture", action="store_true",
                     help="nach --steps nur mit >= --capture-votes Stimmen als gefangen werten, sonst capture_failed "
@@ -303,6 +307,9 @@ def main() -> None:
     codes: list[int] = []
     raw_codes: list[int] = []
     memory = ObjectMemory() if args.target_memory else None
+    check = HomeCheck() if args.home_check else None
+    home_stops, home_left = 0, args.home_steps
+    check_states: list[str] = []
     phases: list[str] = []
     mirrors: list[bool] = []
     amounts: list[float] = []
@@ -385,6 +392,21 @@ def main() -> None:
                     prop = int(_SWAP[prop])
                 cycles = float(amt_tab[state_in, port_fsm]) * amt_unit if amt_tab is not None else 1.0
                 state = int(nxt_tab[state_in, port_fsm])
+                if phase_in == "home" and check is not None:
+                    home_left -= 1
+                    home_stops = home_stops + 1 if prop == ACTION_STOP else 0
+                    if check.state == "idle" and home_stops >= 2 and home_left >= 30:
+                        print("[live_fsm] Heim-FSM steht -> Kontrollblick zum nahen Tor", flush=True)
+                        check.start()
+                    if check.active:
+                        a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
+                        g = 4 + args.task % 2
+                        c_act = check.step(np.asarray(a_pc["pos"][0][g], float), float(a_pc["vis"][0][g]))
+                        if c_act is None:
+                            print(f"[live_fsm] Kontrollblick fertig: {check.result} -> Heim-FSM von vorn", flush=True)
+                            state, home_stops = int(home["initial_state"]), 0
+                        else:
+                            prop, cycles, state = c_act, 1.0, state_in
             act = apply_safety_shield_v1(prop, sb)
             if phase == "capture" and home is not None:
                 cip, learned_vote = capture_vote(bool((sb >> BIT_CAN_IN_PUSHER) & 1), learned_p, args.task // 2,
@@ -460,6 +482,7 @@ def main() -> None:
             proposed.append(prop)
             amounts.append(cycles)
             gru_acts.append(gru)
+            check_states.append(check.state if check is not None else "")
 
             if (act in LOCOMOTION and prev_exec in (ACTION_LOOK_LEFT, ACTION_LOOK_RIGHT, ACTION_LOOK_DOWN, ACTION_LOOK_HOME)
                     and args.settle > 0):
@@ -526,6 +549,8 @@ def main() -> None:
         head_dt_sec=np.asarray(float(args.head_dt)),
         encoder=np.asarray(args.encoder),
         target_memory=np.asarray(bool(args.target_memory)),
+        home_check=np.asarray(check.result if check is not None else ""),
+        home_check_state=np.asarray(check_states),
         code_v0_raw=np.asarray(raw_codes, np.int32),
         no_timeout_capture=np.asarray(bool(args.no_timeout_capture)),
         safety_target_can=np.asarray(args.task // 2 if args.pixel_target_color else -1, np.int8),
