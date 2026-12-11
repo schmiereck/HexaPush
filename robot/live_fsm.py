@@ -48,7 +48,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 
 from robot.episode_io import EpisodeRecorder
 from robot.home_check import HomeCheck
-from robot.target_memory import ObjectMemory, code_v0 as code_v0_local
+from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.overhead_client import OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
 from sim.retina import extract_retina_v1
@@ -254,6 +254,10 @@ def main() -> None:
                     help="Fangphase: code_v0 aus dem E3a-lite-Objektgedaechtnis (robot/target_memory.py) statt je Bild neu; "
                          "Encoder-Wahrnehmung per policy_server op hexa_percept, Eigenbewegung je ausgefuehrter Aktion "
                          "(Nutzer 2026-12-10: Ziel flackerte, Roboter lief vor und zurueck)")
+    ap.add_argument("--range-head", choices=["off", "cls", "geo"], default="off",
+                    help="Entfernungs-Kopf des Encoders (ab v16, Nutzer 2026-12-11): Abstand je Objekt aus hexa_percept "
+                         "dist_cls/dist_geo, Peilung weiter aus pos; code_v0 und h0 werden dann lokal gebildet "
+                         "(Fang, Gedaechtnis, Heimweg, Kontrollblick)")
     ap.add_argument("--overhead", default=None, metavar="URL",
                     help="Deckenkamera-Orakel (overhead_v1), z. B. http://127.0.0.1:5560; nur Messung, nie Steuerung")
     args = ap.parse_args()
@@ -296,6 +300,7 @@ def main() -> None:
                  "cip_encoder": args.cip_encoder})
     if args.gru:
         _call(conn, {"op": "hexa_reset"})
+    range_key = {"cls": "dist_cls", "geo": "dist_geo"}.get(args.range_head)
     learned_thr = args.capture_learned_thr
     learned_ps: list[np.ndarray] = []
     learned_votes: list[bool] = []
@@ -310,6 +315,7 @@ def main() -> None:
     check = HomeCheck() if args.home_check else None
     home_stops, home_left = 0, args.home_steps
     check_states: list[str] = []
+    pc_dists: list[np.ndarray] = []
     phases: list[str] = []
     mirrors: list[bool] = []
     amounts: list[float] = []
@@ -351,14 +357,26 @@ def main() -> None:
                 "task": np.array([args.task], np.int64),
             }
             raw_code = -1
+            pc_pos = pc_vis = None
+            pc_dist = np.full(6, np.nan, np.float32)
+            if phase != "release" and (range_key is not None or (phase == "capture" and memory is not None)):
+                a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
+                pc_pos, pc_vis = np.asarray(a_pc["pos"][0], float), np.asarray(a_pc["vis"][0], float)
+                if range_key is not None:
+                    if range_key not in a_pc:
+                        raise SystemExit(f"--range-head {args.range_head}: Encoder {args.encoder} hat keinen Entfernungs-Kopf")
+                    pc_dist = np.asarray(a_pc[range_key][0], np.float32)
+                    pc_pos = with_range(pc_pos, pc_dist)
+            pc_dists.append(pc_dist)
             if phase == "release":
                 code = 0
             elif phase == "capture" and memory is not None:
-                a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
-                pc_pos, pc_vis = np.asarray(a_pc["pos"][0], float), np.asarray(a_pc["vis"][0], float)
                 raw_code = int(code_v0_local(pc_pos, pc_vis, pan_deg, args.task // 2, args.task % 2))
                 memory.observe(pc_pos, pc_vis, pan_deg, tilt_deg)
                 code = memory.code(pan_deg, args.task // 2, args.task % 2) & 0xFFF
+            elif range_key is not None:
+                code = (code_h0_local(pc_pos, pc_vis, args.task % 2) if phase == "home"
+                        else code_v0_local(pc_pos, pc_vis, pan_deg, args.task // 2, args.task % 2)) & 0xFFF
             else:
                 op = "hexa_home_code" if phase == "home" else "hexa_code"
                 code = int(_call(conn, {"op": op}, arrs)[1]["code"][0]) & 0xFFF
@@ -399,9 +417,11 @@ def main() -> None:
                         print("[live_fsm] Heim-FSM steht -> Kontrollblick zum nahen Tor", flush=True)
                         check.start()
                     if check.active:
-                        a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
+                        if pc_pos is None:
+                            a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
+                            pc_pos, pc_vis = np.asarray(a_pc["pos"][0], float), np.asarray(a_pc["vis"][0], float)
                         g = 4 + args.task % 2
-                        c_act = check.step(np.asarray(a_pc["pos"][0][g], float), float(a_pc["vis"][0][g]))
+                        c_act = check.step(np.asarray(pc_pos[g], float), float(pc_vis[g]))
                         if c_act is None:
                             print(f"[live_fsm] Kontrollblick fertig: {check.result} -> Heim-FSM von vorn", flush=True)
                             state, home_stops = int(home["initial_state"]), 0
@@ -552,6 +572,8 @@ def main() -> None:
         home_check=np.asarray(check.result if check is not None else ""),
         home_check_state=np.asarray(check_states),
         code_v0_raw=np.asarray(raw_codes, np.int32),
+        range_head=np.asarray(args.range_head),
+        percept_dist=np.asarray(pc_dists, np.float32).reshape(-1, 6),
         no_timeout_capture=np.asarray(bool(args.no_timeout_capture)),
         safety_target_can=np.asarray(args.task // 2 if args.pixel_target_color else -1, np.int8),
         dt_sec=np.asarray(float(args.dt)),

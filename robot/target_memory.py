@@ -76,6 +76,33 @@ def code_v0(pos, vis, pan: float, target_can: int, target_goal: int) -> int:
     return c | (p << 10)
 
 
+def dist_bin_h0(d: float) -> int:
+    """Distance bins of the homing code h0 (NetResearch hexa_home.dist_bin)."""
+    return 0 if d < 0.40 else 1 if d < 0.60 else 2 if d < 0.90 else 3
+
+
+def code_h0(pos, vis, target_goal: int) -> int:
+    """Same bits as NetResearch hexa_home.code_h0: goal A (task goal) bits 0-5, goal B bits 6-11."""
+    c = 0
+    for g, sh in ((4 + target_goal, 0), (5 - target_goal, 6)):
+        if vis[g] > 0.5:
+            x, y = pos[g]
+            c |= (1 | sector8(math.degrees(math.atan2(y, x))) << 1 | dist_bin_h0(math.hypot(x, y)) << 4) << sh
+    return c
+
+
+def with_range(pos, dist) -> np.ndarray:
+    """Encoder range head (v16 on, user 2026-12-11): keep each object's bearing from `pos` [6,2], take its distance
+    (robot centre -> object) from `dist` [6] (hexa_percept dist_cls or dist_geo). Objects without a usable bearing or
+    distance keep `pos`."""
+    pos = np.asarray(pos, float).copy()
+    dist = np.asarray(dist, float)
+    r = np.hypot(pos[:, 0], pos[:, 1])
+    ok = (r > 1e-3) & np.isfinite(dist) & (dist > 0)
+    pos[ok] *= (dist[ok] / r[ok])[:, None]
+    return pos
+
+
 def in_view(rel, pan: float, tilt: float, z0: float, z1: float, margin_deg: float = 0.0) -> bool:
     """Object at robot-frame rel [2] inside the camera's field of view (NetResearch hexa_percept.in_view)."""
     dx, dy = rel[0] - CAM_X, rel[1]
