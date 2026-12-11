@@ -1,0 +1,40 @@
+{
+  "camera_index": 1,
+  "frame_w": 1280,
+  "frame_h": 720,
+  "exposure": -8.0,
+  "gamma": 140.0,
+  "contrast": 32.0,
+  "brightness": 0.0,
+  "median_frames": 4,
+  "focal_scale": 0.75,
+  "k1": -0.445,
+  "raw_corners_px": [
+    [
+      225.1,
+      162.8
+    ],
+    [
+      1079.6,
+      204.1
+    ],
+    [
+      1043.0,
+      658.4
+    ],
+    [
+      209.1,
+      614.2
+    ]
+  ],
+  "goal_b_on_left": true,
+  "camera_height_m": 1.5,
+  "nadir_xy_m": [
+    0.02,
+    0.05
+  ],
+  "ignore_boxes_m": [],
+  "aruco_lr_half_span_m": 0.0725,
+  "aruco_head_x_offset_m": -0.015,
+  "aruco_marker_yaw_offset_deg": 180.0
+}

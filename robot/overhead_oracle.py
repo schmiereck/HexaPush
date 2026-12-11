@@ -52,6 +52,8 @@ HALF_X = TABLE_W_M / 2.0  # 0.75 m
 HALF_Y = TABLE_H_M / 2.0  # 0.40 m
 BEV_W = 1500              # 1 px = 1 mm
 BEV_H = 800
+# Rand der Vorschau-Draufsicht rund um den Tisch (nur Anzeige, die Erkennung arbeitet auf der reinen Tischflaeche)
+VIEW_MARGIN_MM = 80
 CAN_H_M = 0.11
 CAN_R_M = 0.0375
 ROBOT_BODY_MARKER_H_M = 0.095
@@ -157,6 +159,15 @@ class TableGeometry:
             raw_bgr = cv2.resize(raw_bgr, (self.calib.frame_w, self.calib.frame_h))
         und = cv2.remap(raw_bgr, self.map1, self.map2, cv2.INTER_LINEAR)
         return cv2.warpPerspective(und, self.H, (BEV_W, BEV_H))
+
+    def warp_bev_view(self, raw_bgr: np.ndarray, margin_mm: int = VIEW_MARGIN_MM) -> np.ndarray:
+        """Wie `warp_bev`, aber mit `margin_mm` Rand rundherum, damit die Bande sichtbar bleibt (nur Anzeige)."""
+        if raw_bgr.shape[1] != self.calib.frame_w or raw_bgr.shape[0] != self.calib.frame_h:
+            raw_bgr = cv2.resize(raw_bgr, (self.calib.frame_w, self.calib.frame_h))
+        und = cv2.remap(raw_bgr, self.map1, self.map2, cv2.INTER_LINEAR)
+        m = int(margin_mm)
+        shift = np.array([[1.0, 0.0, m], [0.0, 1.0, m], [0.0, 0.0, 1.0]], dtype=np.float64)
+        return cv2.warpPerspective(und, shift @ self.H, (BEV_W + 2 * m, BEV_H + 2 * m))
 
     def bev_px_to_world(self, u: float, v: float, height_m: float = 0.0) -> tuple[float, float]:
         """BEV-Pixel `(u, v)` -> Weltkoordinaten `(X, Y)` in Metern inkl. optionaler Hoehen-Parallaxe."""
@@ -1592,6 +1603,20 @@ def render_overlay(bev_bgr: np.ndarray, geom: TableGeometry, state: dict[str, An
     return vis
 
 
+def render_view(
+    raw_bgr: np.ndarray, bev_bgr: np.ndarray, geom: TableGeometry, state: dict[str, Any], margin_mm: int = VIEW_MARGIN_MM
+) -> np.ndarray:
+    """Overlay wie `render_overlay`, eingebettet in eine Draufsicht mit `margin_mm` Rand (Bande sichtbar)."""
+    vis = render_overlay(bev_bgr, geom, state)
+    m = int(margin_mm)
+    if m <= 0 or raw_bgr is None:
+        return vis
+    view = geom.warp_bev_view(raw_bgr, m)
+    view[m : m + BEV_H, m : m + BEV_W] = vis
+    cv2.rectangle(view, (m, m), (m + BEV_W, m + BEV_H), (255, 255, 255), 1)
+    return view
+
+
 def generate_aruco_printable(out_path: Path, dpi: int = 300) -> Path:
     """Erzeugt eine A4-Druckvorlage (300 DPI) mit ArUco-Markern (ID 0: Rumpf, ID 1: Kopf) in 35/45/55 mm."""
     aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
@@ -1934,6 +1959,7 @@ class OverheadOracle:
         self.tracker = OracleTracker(target_can_id=target_can_id)
         self.cam = FlickerFreeCamera(self.calib, threaded=threaded)
         self._aruco_seen = False
+        self.last_raw: np.ndarray | None = None
 
     def open(self) -> None:
         self.cam.open()
@@ -1951,6 +1977,7 @@ class OverheadOracle:
     def analyze_raw(self, raw_bgr: np.ndarray, timestamp: float | None = None) -> tuple[dict[str, Any], np.ndarray]:
         """Analysiert ein Rohbild (z. B. offline oder frisch von der Kamera) -> `(state_dict, bev_bgr)`."""
         ts = time.time() if timestamp is None else float(timestamp)
+        self.last_raw = raw_bgr
         bev = self.geom.warp_bev(raw_bgr)
         # Erst ArUco-Marker auf dem Roboter erkennen, dann deren Flaechen aus den Dosenmasken ausstanzen!
         aruco_robot = _detect_aruco_robot(bev, self.geom, prior_pose=self.tracker.last_valid_body)
@@ -2008,6 +2035,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--log", type=Path, default=None, help="Kontinuierlich als JSONL mitloggen")
     ap.add_argument("--hz", type=float, default=12.0, help="Abtastrate in Hz (Standard: 12.0 fuer <=50 ms Sync)")
     ap.add_argument("--duration", type=float, default=0.0, help="Begrenzte Laufzeit in Sekunden (0 = unbegrenzt)")
+    ap.add_argument("--view-margin-mm", type=int, default=VIEW_MARGIN_MM, help=f"Rand um den Tisch in Vorschau/--save-vis (mm, Standard: {VIEW_MARGIN_MM})")
     ap.add_argument("--calibrate", action="store_true", help="Interaktive 4-Ecken-Kalibrierung starten")
     ap.add_argument("--make-aruco", type=Path, default=None, help="ArUco-Druckvorlage erzeugen (PNG, 300 DPI)")
     args = ap.parse_args(argv)
@@ -2039,7 +2067,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(state, indent=2, ensure_ascii=False))
         if args.save_vis is not None:
             args.save_vis.parent.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(args.save_vis), render_overlay(bev, oracle.geom, state))
+            cv2.imwrite(str(args.save_vis), render_view(oracle.last_raw, bev, oracle.geom, state, args.view_margin_mm))
         return 0
 
     with OverheadOracle(calib=calib, target_can_id=args.target_can, threaded=not args.once) as oracle:
@@ -2048,7 +2076,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(state, indent=2, ensure_ascii=False))
             if args.save_vis is not None:
                 args.save_vis.parent.mkdir(parents=True, exist_ok=True)
-                cv2.imwrite(str(args.save_vis), render_overlay(bev, oracle.geom, state))
+                cv2.imwrite(str(args.save_vis), render_view(oracle.last_raw, bev, oracle.geom, state, args.view_margin_mm))
             return 0
 
         history = OverheadHistory()
@@ -2090,8 +2118,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[{state['step']:04d}] robot={r_s} cans={list(state['cans'].keys())}", flush=True)
 
                 if args.preview:
-                    vis = render_overlay(bev, oracle.geom, state)
-                    cv2.imshow("HexaPush Overhead-Orakel (Q = Ende)", cv2.resize(vis, (1125, 600)))
+                    vis = render_view(oracle.last_raw, bev, oracle.geom, state, args.view_margin_mm)
+                    scale = 1125.0 / vis.shape[1]
+                    cv2.imshow("HexaPush Overhead-Orakel (Q = Ende)", cv2.resize(vis, (1125, int(round(vis.shape[0] * scale)))))
                     if (cv2.waitKey(1) & 0xFF) in (ord("q"), ord("Q"), 27):
                         break
                 if args.duration > 0.0 and (time.monotonic() - t_start) >= args.duration:
