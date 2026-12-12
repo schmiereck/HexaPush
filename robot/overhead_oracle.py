@@ -58,6 +58,7 @@ CAN_H_M = 0.11
 CAN_R_M = 0.0375
 ROBOT_BODY_MARKER_H_M = 0.095
 ROBOT_HEAD_MARKER_H_M = 0.145
+ARUCO_TOLERANT_POLY_RATE = 0.05  # zweiter ArUco-Durchlauf fuer angeschnittene Marker (siehe _detect_aruco_robot)
 
 # ArUco-Belegung auf dem RaspClaws (DICT_4X4_50, je 6x6 cm mit ~5 mm weissem Rand, live verifiziert):
 #   ID 0: Rumpf LINKS  (+y_rel, Abstand zur Mitte = lr_half_span_m)
@@ -863,6 +864,21 @@ def _detect_aruco_robot(
             m = int(mid)
             if m in (ARUCO_ID_HEAD, ARUCO_ID_LEFT, ARUCO_ID_RIGHT) and m not in found:
                 found[m] = corners.reshape(4, 2)
+
+    # Zweiter Durchlauf nur fuer fehlende Marker mit toleranterer Polygon-Naeherung (Standard 0.03): ein Kabel oder der
+    # Kopf ueber einer Marker-Ecke verbiegt die Kontur des schwarzen Rands etwas, der Marker selbst ist klar lesbar
+    # (Live 2026-12-12, d12 S1: Kabel ueber der Kopf-Marker-Ecke -> kein Marker erkannt; mit 0.05 Kopf-Marker da).
+    if any(m not in found for m in (ARUCO_ID_HEAD, ARUCO_ID_LEFT, ARUCO_ID_RIGHT)):
+        params.polygonalApproxAccuracyRate = ARUCO_TOLERANT_POLY_RATE
+        detector_tol = cv2.aruco.ArucoDetector(aruco_dict, params)
+        for img_g in (gray, clahe):
+            corners_list, ids, _ = detector_tol.detectMarkers(img_g)
+            if ids is None:
+                continue
+            for corners, mid in zip(corners_list, ids.flatten()):
+                m = int(mid)
+                if m in (ARUCO_ID_HEAD, ARUCO_ID_LEFT, ARUCO_ID_RIGHT) and m not in found:
+                    found[m] = corners.reshape(4, 2)
 
     # Prior fuer lueckentolerante Nachsuche nach fehlenden Rumpf-Markern (ID 0 / ID 1) bestimmen:
     # Entweder aus dem gerade erkannten Kopf-Marker (ID 2) oder aus dem zeitlichen Vorgaenger `prior_pose`.

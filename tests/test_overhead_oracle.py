@@ -579,3 +579,23 @@ def test_head_rel_round_trip_and_fallback():
     assert apply_head_rel(r, None, 105.0) is r
     r_lr = dict(r, mode="aruco_lr")
     assert apply_head_rel(r_lr, (rel, 100.0), 105.0) is r_lr
+
+
+def test_head_marker_with_cable_over_its_corner_is_found():
+    """Live 2026-12-12 (d12 S1): cable across the head marker's corner, left marker under the head, right marker crossed
+    by the cable -> the standard ArUco pass found nothing; the tolerant second pass finds the head marker."""
+    from pathlib import Path
+
+    import pytest
+
+    import cv2
+
+    from robot.overhead_oracle import DEFAULT_CALIB_PATH, OverheadCalib, TableGeometry, _detect_aruco_robot
+
+    f = Path(__file__).resolve().parent.parent / "data" / "overhead_regress" / "cable_over_head_corner_2026-12-12_raw.png"
+    if not f.exists():
+        pytest.skip("local regression frame not present")
+    g = TableGeometry(OverheadCalib.load(DEFAULT_CALIB_PATH))
+    r = _detect_aruco_robot(g.warp_bev(cv2.imread(str(f))), g)
+    assert r is not None and 2 in r["marker_ids"]
+    assert abs(r["head_pose"][0] - 0.33) < 0.03 and abs(r["head_pose"][1] - 0.07) < 0.03
