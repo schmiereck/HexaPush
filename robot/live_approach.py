@@ -23,9 +23,9 @@ Gespeichert (npz wie live_scan, plus): series, run_id, run_note, light, start_po
 phase (0 approach, 1 back), tilt_target_deg, stop_reason_*; Deckenkamera als gt_*; Video (.mp4); approach_index.csv.
 
 Aufruf (ProveNet-venv; Orakel laeuft: robot/overhead_oracle.py --serve --port 5560):
-    ...python.exe robot/live_approach.py --series d11 --run-id B_far_mid --start -0.45,0,B --act forward \
+    ...python.exe robot/live_approach.py --series d11 --run-id B_far_mid --start=-0.45,0,B --act forward \
         --cycles 30 --back-cycles 8 --target B --overhead http://127.0.0.1:5560
-Startrichtung: Grad (0 = +x = auf Tor B), A/B (auf die Tormitte), oder A+30 / B-20 (Tormitte plus Versatz in Grad).
+Startwert mit "=" anhaengen, wenn x negativ ist (--start=-0.45,0,B). Startrichtung: Grad (0 = +x = auf Tor B), A/B (auf die Tormitte), oder A+30 / B-20 (Tormitte plus Versatz in Grad).
 """
 
 from __future__ import annotations
