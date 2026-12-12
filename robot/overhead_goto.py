@@ -158,6 +158,7 @@ def goto(bridge, oh, target: tuple[float, float, float], cfg: GotoConfig = GotoC
     moves = 0
     reason = "max_moves"
     placed = False
+    still = 0      # pulses in a row without any measured motion (d12 S1: Pi lost, commands went nowhere)
     while moves < max_moves:
         if not in_bounds(pose[0], pose[1]):
             reason = "pose_out_of_bounds"
@@ -173,9 +174,15 @@ def goto(bridge, oh, target: tuple[float, float, float], cfg: GotoConfig = GotoC
         bridge.apply_action(ACTION_STOP)
         sleep(settle)
         moves += 1
+        prev = pose
         pose, _ = measure_wait(oh, polls, poll_gap, lost_wait, sleep, log)
         if pose is None:
             reason = "no_pose"
+            break
+        moved = math.hypot(pose[0] - prev[0], pose[1] - prev[1]) > 0.005 or abs(_wrap_deg(pose[2] - prev[2])) > 2.0
+        still = 0 if moved else still + 1
+        if still >= 3:
+            reason = "robot_not_moving"
             break
     out = {"ok": reason == "arrived", "reason": reason, "moves": moves, "pose": pose}
     if pose is not None:

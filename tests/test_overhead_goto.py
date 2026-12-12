@@ -108,3 +108,14 @@ def test_goto_waits_through_a_short_marker_dropout() -> None:
     w = _Gap(0.0, 0.0, 0.0, seed=3)
     res = goto(w, w, (0.2, 0.1, 0.0), sleep=w.sleep, log=lambda *_: None)
     assert res["ok"], res
+
+
+def test_goto_gives_up_when_the_robot_does_not_move() -> None:
+    """d12 S1 (2026-12-12): the Pi dropped off the network, the commands went nowhere and goto kept sending."""
+    class _Dead(_World):
+        def apply_action(self, a):
+            pass
+
+    w = _Dead(0.0, 0.0, 0.0, seed=1)
+    res = goto(w, w, (0.3, 0.0, 0.0), sleep=w.sleep, log=lambda *_: None)
+    assert res["reason"] == "robot_not_moving" and res["moves"] <= 6   # pose noise can reset the count once
