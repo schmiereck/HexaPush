@@ -52,6 +52,8 @@ from sim.safety_detector import (
     ACTION_FORWARD,
     ACTION_NAMES,
     ACTION_STOP,
+    ACTION_TURN_LEFT,
+    ACTION_TURN_RIGHT,
 )
 
 ACTS = {"forward": ACTION_FORWARD, "arc_left": ACTION_ARC_LEFT, "arc_right": ACTION_ARC_RIGHT}
@@ -118,7 +120,7 @@ def stop_reason(pose, cans, act: int, target_can: int | None, cfg: StopConfig = 
             continue
         rx, ry = to_robot(pose, c)
         if k == target_can:
-            if math.hypot(rx, ry) < cfg.stop_m:
+            if fwd and math.hypot(rx, ry) < cfg.stop_m:     # backing away from it is fine
                 return "target_reached"
             continue
         if abs(ry) < cfg.half_width and ((-0.05 < rx < cfg.corridor) if fwd else (-cfg.corridor < rx < 0.05)):
@@ -310,7 +312,18 @@ def main() -> None:
         if not args.no_goto:
             print(f"[approach] goto Start ({start[0]:+.2f},{start[1]:+.2f},{start[2]:+.0f})")
             robot.look_home()
-            goto_res = goto(bridge, oh, start, GotoConfig(tol_m=args.start_tol_cm / 100.0), can_clear=0.15)
+            for attempt in range(3):
+                goto_res = goto(bridge, oh, start, GotoConfig(tol_m=args.start_tol_cm / 100.0), can_clear=0.15)
+                if goto_res.get("reason") != "no_pose" or attempt == 2:
+                    break
+                # d11/d12: in some headings (x ~ 0.3, facing ~ -60..-90 deg) all markers vanish from the overhead
+                # view; turning on the spot is safe and brings them back
+                turn = ACTION_TURN_LEFT if attempt == 0 else ACTION_TURN_RIGHT
+                print(f"[approach] Pose verloren - drehe {ACTION_NAMES[turn]} und versuche es erneut")
+                bridge.apply_action(turn)
+                wait(1.5 * args.hold * (1 if attempt == 0 else 2))
+                bridge.apply_action(ACTION_STOP)
+                wait(args.settle)
             print(f"[approach] goto -> {goto_res}")
             if not goto_res.get("ok"):
                 reason = f"goto_{goto_res.get('reason')}"
