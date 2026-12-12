@@ -326,6 +326,7 @@ def main() -> None:
     guard_blocked: list[bool] = []
     can_guard = CanGuard() if args.can_guard else None
     can_guard_why: list[str] = []
+    pre_guard_action: list[int] = []       # FSM / home-check proposal before the can guard (fsm_proposed_action is after)
     home_stops, home_left = 0, args.home_steps
     check_states: list[str] = []
     pc_dists: list[np.ndarray] = []
@@ -452,6 +453,9 @@ def main() -> None:
                         else:
                             prop, cycles, state = c_act, 1.0, state_in
             cg_why = ""
+            pre_guard_action.append(int(prop))
+            if can_guard is not None and pc_pos is not None:
+                can_guard.observe(pc_pos, pc_vis, pan_deg, tilt_deg)
             if phase_in == "home" and can_guard is not None:
                 cip_any = bool((compute_safety_bits_v1(fovea, periph, pan_deg, tilt_deg)[0] >> BIT_CAN_IN_PUSHER) & 1)
                 prop_cg, why_cg = can_guard.filter(prop, pc_pos, pc_vis, cip_any)
@@ -545,6 +549,8 @@ def main() -> None:
                 memory.move(act, args.hold * cycles if act in LOCOMOTION else 0.0)
             if guard is not None and phase_in == "home":
                 guard.move(act, args.hold * cycles if act in LOCOMOTION else 0.0)
+            if can_guard is not None:
+                can_guard.move(act, args.hold * cycles if act in LOCOMOTION else 0.0)
             prev_exec = act
             prev_exec_gru = act
             if quit_req:
@@ -611,6 +617,7 @@ def main() -> None:
         goal_guard_blocked=np.asarray(guard_blocked, bool),
         can_guard=np.asarray(bool(args.can_guard)),
         can_guard_why=np.asarray(can_guard_why[:len(guard_blocked)]),
+        pre_guard_action=np.asarray(pre_guard_action[:len(guard_blocked)], np.uint8),
         percept_dist=np.asarray(pc_dists, np.float32).reshape(-1, 6),
         no_timeout_capture=np.asarray(bool(args.no_timeout_capture)),
         safety_target_can=np.asarray(args.task // 2 if args.pixel_target_color else -1, np.int8),

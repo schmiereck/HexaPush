@@ -25,8 +25,28 @@ def test_released_can_ahead_turns_away_instead_of_arcing_into_it():
 
 def test_foreign_can_in_pusher_backs_off():
     g = CanGuard()
-    act, why = g.filter(ACTION_FORWARD, *_percept(), True)
+    act, why = g.filter(ACTION_TURN_LEFT, *_percept(2, (FRONT + 0.04, 0.01)), True)
     assert (act, why) == (ACTION_BACKWARD, "pusher")
+
+
+def test_pixel_bit_on_bare_table_is_ignored_without_a_seen_can():
+    """Live d20: the colour-free bit fired on the bright bare table (10 of 96 fires true) and kept backing the robot."""
+    g = CanGuard()
+    assert g.filter(ACTION_FORWARD, *_percept(), True) == (ACTION_FORWARD, None)
+    assert g.filter(ACTION_TURN_LEFT, *_percept(1, (FRONT + 0.40, 0.0)), True) == (ACTION_TURN_LEFT, None)
+    g = CanGuard(CanGuardParams(pixel_needs_net=False))
+    assert g.filter(ACTION_FORWARD, *_percept(), True) == (ACTION_BACKWARD, "pusher")
+
+
+def test_turning_into_a_can_beside_the_body_backs_off_first():
+    """Live d20 run 1: blue 12 cm ahead, 12-15 cm left; TURN_LEFT swept it 7 cm with wing and legs."""
+    g = CanGuard()
+    assert g.filter(ACTION_TURN_LEFT, *_percept(2, (0.12, 0.14)), False) == (ACTION_BACKWARD, "side")
+    assert g.filter(ACTION_TURN_RIGHT, *_percept(2, (0.12, -0.14)), False) == (ACTION_BACKWARD, "side")
+    # turning away from it, or the can far enough ahead or aside: no change
+    assert g.filter(ACTION_TURN_RIGHT, *_percept(2, (0.12, 0.14)), False) == (ACTION_TURN_RIGHT, None)
+    assert g.filter(ACTION_TURN_LEFT, *_percept(2, (FRONT + 0.20, 0.14)), False) == (ACTION_TURN_LEFT, None)
+    assert g.filter(ACTION_TURN_LEFT, *_percept(2, (0.12, 0.30)), False) == (ACTION_TURN_LEFT, None)
 
 
 def test_no_can_or_can_aside_or_far_leaves_the_fsm_alone():
@@ -53,4 +73,35 @@ def test_nearest_can_decides_the_turn():
 
 def test_pixel_rule_can_be_switched_off():
     g = CanGuard(CanGuardParams(back_on_pixel=False))
-    assert g.filter(ACTION_FORWARD, *_percept(), True) == (ACTION_FORWARD, None)
+    assert g.filter(ACTION_STOP, *_percept(2, (FRONT + 0.04, 0.0)), True) == (ACTION_STOP, None)
+
+
+def test_memory_keeps_a_can_that_left_the_view_beside_the_body():
+    """Live d21 run 6: red 12 cm ahead / 14 cm right was out of view; TURN_RIGHT swept it 10 cm."""
+    g = CanGuard()
+    g.observe(*_percept(0, (0.25, -0.15)), 0.0, 0.0)          # seen ahead-right
+    for _ in range(4):                                         # walks forward, can drifts aside and out of view
+        g.move(ACTION_FORWARD)
+        g.observe(*_percept(), 0.0, 0.0)
+    assert 0 in g.mem_pos
+    x, y = g.mem_pos[0]
+    assert x < 0.22 and y < -0.09
+    assert g.filter(ACTION_TURN_RIGHT, *_percept(), False) == (ACTION_BACKWARD, "side")
+    assert g.filter(ACTION_TURN_LEFT, *_percept(), False) == (ACTION_TURN_LEFT, None)
+
+
+def test_memory_drops_a_can_in_view_that_is_not_seen_and_old_ones():
+    g = CanGuard()
+    g.observe(*_percept(1, (0.40, 0.0)), 0.0, 0.0)
+    g.observe(*_percept(), 0.0, 0.0)                           # straight ahead in view but unseen -> gone
+    assert 1 not in g.mem_pos
+    g.observe(*_percept(1, (0.15, 0.18)), 0.0, 0.0)
+    for _ in range(CanGuardParams().mem_steps + 1):
+        g.move(ACTION_STOP)
+    assert 1 not in g.mem_pos
+
+
+def test_memory_can_be_switched_off():
+    g = CanGuard(CanGuardParams(memory=False))
+    g.observe(*_percept(0, (0.15, -0.14)), 0.0, 0.0)
+    assert g.filter(ACTION_TURN_RIGHT, *_percept(), False) == (ACTION_TURN_RIGHT, None)
