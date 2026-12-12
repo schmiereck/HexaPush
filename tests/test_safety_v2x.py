@@ -120,6 +120,16 @@ def test_no_false_capture_vote_on_live_runs():
         cv = d["gt_cans_valid"] if "gt_cans_valid" in d else np.ones((len(d["head_tilt_deg"]), 4), dtype=bool)
         free = (~d["gt_can_in_pusher"].any(1)) & cv[:, tcan]
         r, cans = d["gt_robot_xy_yaw"], d["gt_cans_xy"]
+        # a can that was in the pusher and then vanished from the overhead view is hidden under the robot, still in the
+        # pusher (live d09 run 8, 2026-12-11): not a free pusher
+        cip_gt = d["gt_can_in_pusher"]
+        last_cip = np.zeros(4, bool)               # pusher state at the last frame with robot and can both seen
+        for i in range(len(free)):
+            gone = np.isnan(cans[i, :, 0])
+            if not np.isnan(r[i, 0]):
+                last_cip = np.where(gone, last_cip, cip_gt[i])
+            if np.any(gone & last_cip):
+                free[i] = False
         for i in range(len(free)):                 # also skip a can right in front of the pusher (< 0.30 m, |y| < 7 cm)
             if not free[i] or np.isnan(r[i, 0]):
                 free[i] = False
