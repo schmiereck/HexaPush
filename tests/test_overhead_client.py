@@ -92,3 +92,58 @@ def test_summary_home_error_foreign_touch_turn():
     assert s["capture_pose"] == [-0.3, 0.0, 180.0] and s["release_pose"][0] == -0.38
     s1 = summarize(to_arrays(snaps, [0.0] * 5), phases, task=1)  # task 1: home faces goal A at -x
     assert s1["home_yaw_deg"] == pytest.approx(170.0, abs=1.0)
+
+
+class _FakeOracle:
+    """Oracle with ~10 fps frames that become queryable only `proc_s` after their capture time (processing latency)."""
+
+    def __init__(self, clock, fps=10.0, proc_s=0.15):
+        self.clock, self.dt, self.proc_s = clock, 1.0 / fps, proc_s
+        self.queries = []
+
+    def state(self, t=None):
+        now = self.clock()
+        n_ready = int((now - self.proc_s) / self.dt)            # frames 0..n_ready already processed
+        frames = [k * self.dt for k in range(n_ready + 1)]
+        cap = min(frames, key=lambda f: abs(f - t))
+        self.queries.append((now, t))
+        return {"schema": SCHEMA, "dt_ms": (cap - t) * 1000.0}
+
+
+def test_deferred_states_query_only_after_the_lag():
+    from robot.overhead_client import DeferredStates
+
+    now = [0.0]
+    oracle = _FakeOracle(lambda: now[0])
+    gt = DeferredStates(oracle, lag_s=0.5, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+    for k in range(10):                    # robot frames every 0.25 s, each 0.03 s old
+        now[0] = 1.0 + 0.25 * k
+        gt.add(now[0] - 0.03)
+        assert all(q_now - t >= 0.5 for q_now, t in oracle.queries)
+    snaps = gt.finish()
+    assert len(snaps) == 10 and all(s is not None for s in snaps)
+    assert len(oracle.queries) == 10
+    assert max(abs(s["dt_ms"]) for s in snaps) <= 50.0 + 1e-6    # nearest frame at 10 fps
+
+
+def test_immediate_query_is_late_but_deferred_is_not():
+    from robot.overhead_client import DeferredStates
+
+    now = [0.0]
+    oracle = _FakeOracle(lambda: now[0], proc_s=0.15)
+    late = []
+    gt = DeferredStates(oracle, lag_s=0.5, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+    for k in range(20):
+        now[0] = 1.0 + 0.27 * k
+        late.append(oracle.state(now[0] - 0.03)["dt_ms"])    # the old way: ask right away
+        gt.add(now[0] - 0.03)
+    snaps = gt.finish()
+    assert np.median(late) < -100.0
+    assert np.median(np.abs([s["dt_ms"] for s in snaps])) <= 50.0
+
+
+def test_deferred_states_without_frames():
+    from robot.overhead_client import DeferredStates
+
+    gt = DeferredStates(object(), sleep=lambda s: pytest.fail("no wait without frames"))
+    assert gt.finish() == []

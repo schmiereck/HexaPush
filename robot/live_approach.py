@@ -196,7 +196,7 @@ def main() -> None:
 
     from robot.episode_io import EpisodeRecorder
     from robot.live_fsm import _hud_frame
-    from robot.overhead_client import OverheadClient, to_arrays as overhead_arrays
+    from robot.overhead_client import DeferredStates, OverheadClient, to_arrays as overhead_arrays
     from robot.overhead_goto import GotoConfig, goto
     from robot.s0_runner import RaspClawsHardwareBridge
     from sim.retina import extract_retina_v1
@@ -210,7 +210,7 @@ def main() -> None:
     rec = EpisodeRecorder(task_id=0, source="real_approach")
     tracker = SafetyTrackerV2()
     extra: dict[str, list] = {"phase": [], "tilt_target_deg": [], "cycles_walked": []}
-    snaps: list = []
+    gt = DeferredStates(oh)        # GT erst abfragen, wenn das passende Deckenbild verarbeitet ist
     hud_frames: list[np.ndarray] = []
     raw_frames: list[np.ndarray] = []
     stops: dict[str, str] = {}
@@ -257,8 +257,7 @@ def main() -> None:
             tilt_t = tilt_at(walked, args.tilt_period, args.tilt0)
             set_tilt(tilt_t)
             rgb, age = bridge.capture_rgb()
-            s = oh.state(time.time() - float(age or 0.0))
-            snaps.append(s)
+            gt.add(time.time() - float(age or 0.0))
             pose, cans = _state_pose(oh.state())     # aktuelle Pose fuer die Entscheidung
             fovea, periph = extract_retina_v1(rgb)
             pan, tilt = bridge.head_angles_deg()
@@ -364,6 +363,7 @@ def main() -> None:
         stop_reason_approach=np.asarray(stops.get("approach", "")), stop_reason_back=np.asarray(stops.get("back", "")),
         goto_reason=np.asarray(str(goto_res.get("reason"))), hold_sec=np.asarray(float(args.hold)),
     )
+    snaps = gt.finish()
     payload.update(overhead_arrays(snaps[:n], extra["tilt_target_deg"][:n]), overhead_url=np.asarray(args.overhead),
                    gt_head_tilt_source=np.asarray("commanded"))
     np.savez_compressed(npz_path, **payload)

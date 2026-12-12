@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import urllib.request
 from typing import Any
 
@@ -52,6 +53,42 @@ class OverheadClient:
         if isinstance(e, dict):
             e = e.get("events")
         return e if isinstance(e, list) else []
+
+
+class DeferredStates:
+    """Ground truth per robot frame, queried only once the oracle has processed the matching overhead frame.
+
+    The oracle needs ~100-200 ms per overhead frame, so a /state?t= query made right after a robot capture finds only
+    older frames (live d12: dt -80..-160 ms, up to -400 ms). add(t) reserves a slot and asks /state?t= only when t lies
+    lag_s in the past; the oracle's ring buffer holds ~16 s at ~10 fps. finish() waits out the lag for the last frames.
+    """
+
+    def __init__(self, client: "OverheadClient", lag_s: float = 0.5, clock=time.time, sleep=time.sleep):
+        self.client, self.lag_s, self._clock, self._sleep = client, float(lag_s), clock, sleep
+        self.snaps: list[dict | None] = []
+        self._pending: list[tuple[int, float]] = []
+
+    def add(self, t: float) -> int:
+        self.snaps.append(None)
+        self._pending.append((len(self.snaps) - 1, float(t)))
+        self.poll()
+        return len(self.snaps) - 1
+
+    def poll(self) -> None:
+        now = self._clock()
+        while self._pending and self._pending[0][1] <= now - self.lag_s:
+            i, t = self._pending.pop(0)
+            self.snaps[i] = self.client.state(t)
+
+    def finish(self) -> list[dict | None]:
+        if self._pending:
+            rest = self._pending[-1][1] + self.lag_s - self._clock()
+            if rest > 0:
+                self._sleep(rest)
+            for i, t in self._pending:
+                self.snaps[i] = self.client.state(t)
+            self._pending = []
+        return self.snaps
 
 
 def to_arrays(snaps: list[dict | None], tilt_cmd_deg: list[float]) -> dict[str, np.ndarray]:

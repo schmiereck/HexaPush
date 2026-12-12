@@ -50,7 +50,7 @@ from robot.episode_io import EpisodeRecorder
 from robot.home_check import HomeCheck
 from robot.goal_guard import GoalGuard
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
-from robot.overhead_client import OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
+from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
 from sim.retina import extract_retina_v1
 from sim.safety_detector import (
@@ -331,7 +331,7 @@ def main() -> None:
     frames_bgr: list[np.ndarray] = []
 
     overhead = None
-    snaps: list[dict | None] = []
+    gt = None
     tilts: list[float] = []
     t_wall0 = time.time()
     if args.overhead:
@@ -339,6 +339,7 @@ def main() -> None:
         h = overhead.health()
         print(f"[live_fsm] Deckenkamera: {'bereit ' + json.dumps(h) if h else 'NICHT erreichbar (Lauf geht ohne)'}")
         overhead.reset(args.task // 2)
+        gt = DeferredStates(overhead)   # GT erst abfragen, wenn das passende Deckenbild verarbeitet ist
 
     bridge = RaspClawsHardwareBridge(host=args.host)
     prev_exec = ACTION_STOP
@@ -350,7 +351,7 @@ def main() -> None:
             step_t0 = time.monotonic()
             rgb, frame_age = bridge.capture_rgb()
             if overhead is not None:   # nur Messung: der Schnappschuss geht nirgends in die Steuerung
-                snaps.append(overhead.state(time.time() - float(frame_age or 0.0)))
+                gt.add(time.time() - float(frame_age or 0.0))
             fovea, periph = extract_retina_v1(rgb)
             pan_deg, tilt_deg = bridge.head_angles_deg()
             sb, _ = tracker.update(fovea, periph, pan_deg, tilt_deg, prev_action_id=prev_exec, frame_age_sec=frame_age)
@@ -608,6 +609,7 @@ def main() -> None:
         cip_encoder=np.asarray(args.cip_encoder or ""),
         capture_pixel_gate=np.asarray(args.capture_pixel_gate if args.capture_pixel_gate is not None else np.nan, np.float32),
     )
+    snaps = gt.finish() if gt is not None else []
     if overhead is not None and snaps:
         n = len(phases)
         if len(snaps) > n:      # Abbruch zwischen Bild und Aufzeichnung
