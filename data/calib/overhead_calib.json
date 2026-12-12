@@ -36,5 +36,11 @@
   "ignore_boxes_m": [],
   "aruco_lr_half_span_m": 0.0725,
   "aruco_head_x_offset_m": -0.015,
-  "aruco_marker_yaw_offset_deg": 180.0
+  "aruco_marker_yaw_offset_deg": 180.0,
+  "saturation": 96.0,
+  "auto_exposure_target_v": 135.0,
+  "exposure_range": [
+    -12.0,
+    -6.0
+  ]
 }

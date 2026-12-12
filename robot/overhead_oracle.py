@@ -97,6 +97,13 @@ class OverheadCalib:
     gamma: float = 140.0
     contrast: float = 32.0
     brightness: float = 0.0
+    # Farbsaettigung (UVC, Werkswert 64): nach Ab-/Anstecken faellt die Kamera auf 64 zurueck, Holz und Gelb werden blass
+    # und Gelb nicht mehr erkannt (2026-12-12); 96 gibt die Farben der Dosen-Schwellen (Holz HSV ~25/55/135).
+    saturation: float = 96.0
+    # Belichtung beim Start so waehlen, dass der Tisch (Median V, HSV) nahe diesem Wert liegt (Tageslicht vs. Lampe);
+    # 0 = feste `exposure`. Gesucht wird in ganzen Stufen in `exposure_range`.
+    auto_exposure_target_v: float = 135.0
+    exposure_range: list[float] = field(default_factory=lambda: [-12.0, -6.0])
     median_frames: int = 4
     focal_scale: float = 0.75
     k1: float = -0.50
@@ -236,6 +243,11 @@ class FlickerFreeCamera:
         cap.set(cv2.CAP_PROP_GAMMA, float(self.calib.gamma))
         cap.set(cv2.CAP_PROP_CONTRAST, float(self.calib.contrast))
         cap.set(cv2.CAP_PROP_BRIGHTNESS, float(self.calib.brightness))
+        cap.set(cv2.CAP_PROP_SATURATION, float(self.calib.saturation))
+        if float(self.calib.auto_exposure_target_v) > 0:
+            self.exposure_used = self._pick_exposure(cap)
+        else:
+            self.exposure_used = float(self.calib.exposure)
         time.sleep(0.25)
         # Warmlauf-Frames verwerfen, damit Belichtung sicher eingerastet ist
         for _ in range(6):
@@ -252,6 +264,42 @@ class FlickerFreeCamera:
                     if len(self._buf) >= self._buf.maxlen:
                         break
                 time.sleep(0.02)
+
+    def _table_v(self, frame: np.ndarray) -> float:
+        """Median-Helligkeit (HSV V) der Tischflaeche im Rohbild (Viereck der inneren Bandenecken, etwas eingerueckt)."""
+        if frame.shape[1] != self.calib.frame_w or frame.shape[0] != self.calib.frame_h:
+            frame = cv2.resize(frame, (self.calib.frame_w, self.calib.frame_h))
+        pts = np.asarray(self.calib.raw_corners_px, np.float32)
+        pts = (pts - pts.mean(0)) * 0.8 + pts.mean(0)
+        mask = np.zeros(frame.shape[:2], np.uint8)
+        cv2.fillConvexPoly(mask, pts.astype(np.int32), 255)
+        v = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[..., 2]
+        return float(np.median(v[mask > 0]))
+
+    def _pick_exposure(self, cap: Any) -> float:
+        """Belichtungsstufe, deren Tischhelligkeit dem Ziel am naechsten kommt (Helligkeit steigt mit der Stufe)."""
+        target = float(self.calib.auto_exposure_target_v)
+        lo, hi = (int(round(x)) for x in self.calib.exposure_range)
+        best, best_err = float(self.calib.exposure), None
+        for e in range(lo, hi + 1):
+            cap.set(cv2.CAP_PROP_EXPOSURE, float(e))
+            time.sleep(0.3)
+            frame = None
+            for _ in range(5):
+                ok, f = cap.read()
+                if ok:
+                    frame = f
+            if frame is None:
+                continue
+            v = self._table_v(frame)
+            err = abs(v - target)
+            if best_err is None or err < best_err:
+                best, best_err = float(e), err
+            if v > target + 40:
+                break
+        cap.set(cv2.CAP_PROP_EXPOSURE, best)
+        print(f"[overhead] Belichtung {best:.0f} (Tisch-Helligkeit Ziel {target:.0f})", flush=True)
+        return best
 
     def _loop(self) -> None:
         while not self._stop.is_set() and self.cap is not None:
@@ -2089,6 +2137,7 @@ def main(argv: list[str] | None = None) -> int:
         calib.camera_index = int(args.cam)
     if args.exposure is not None:
         calib.exposure = float(args.exposure)
+        calib.auto_exposure_target_v = 0.0   # feste Belichtung von Hand
     if not args.calib.exists() and not args.calibrate:
         calib.save(args.calib)
 
