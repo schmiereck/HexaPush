@@ -49,6 +49,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 from robot.episode_io import EpisodeRecorder
 from robot.home_check import HomeCheck
 from robot.goal_guard import GoalGuard
+from robot.can_guard import CanGuard
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
@@ -71,6 +72,7 @@ from sim.safety_detector import (
     ACTION_TURN_RIGHT,
     SafetyTrackerV2,
     apply_safety_shield_v1,
+    compute_safety_bits_v1,
 )
 
 LOCOMOTION = frozenset(
@@ -262,6 +264,9 @@ def main() -> None:
     ap.add_argument("--goal-guard", action="store_true",
                     help="Heimweg: Tor-Meldungen gegen die eigene Bewegung pruefen (robot/goal_guard.py); kommt ein Tor "
                          "beim Darauf-zu-Laufen nicht naeher, gilt es kurz als nicht gesehen (h0 dann lokal)")
+    ap.add_argument("--can-guard", action="store_true",
+                    help="Heimweg: nie in eine gesehene Dose laufen (Dose im Korridor vor dem Schieber -> wegdrehen) und "
+                         "nie eine Dose heimtragen (farbfreies Pixel-Bit -> zurueck), robot/can_guard.py; live d17-d19")
     ap.add_argument("--overhead", default=None, metavar="URL",
                     help="Deckenkamera-Orakel (overhead_v1), z. B. http://127.0.0.1:5560; nur Messung, nie Steuerung")
     args = ap.parse_args()
@@ -319,6 +324,8 @@ def main() -> None:
     check = HomeCheck() if args.home_check else None
     guard = GoalGuard() if args.goal_guard else None
     guard_blocked: list[bool] = []
+    can_guard = CanGuard() if args.can_guard else None
+    can_guard_why: list[str] = []
     home_stops, home_left = 0, args.home_steps
     check_states: list[str] = []
     pc_dists: list[np.ndarray] = []
@@ -367,7 +374,7 @@ def main() -> None:
             pc_pos = pc_vis = None
             pc_dist = np.full(6, np.nan, np.float32)
             if phase != "release" and (range_key is not None or (phase == "capture" and memory is not None)
-                                       or (phase == "home" and guard is not None)):
+                                       or (phase == "home" and (guard is not None or can_guard is not None))):
                 a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
                 pc_pos, pc_vis = np.asarray(a_pc["pos"][0], float), np.asarray(a_pc["vis"][0], float)
                 if range_key is not None:
@@ -444,6 +451,14 @@ def main() -> None:
                             state, home_stops = int(home["initial_state"]), 0
                         else:
                             prop, cycles, state = c_act, 1.0, state_in
+            cg_why = ""
+            if phase_in == "home" and can_guard is not None:
+                cip_any = bool((compute_safety_bits_v1(fovea, periph, pan_deg, tilt_deg)[0] >> BIT_CAN_IN_PUSHER) & 1)
+                prop_cg, why_cg = can_guard.filter(prop, pc_pos, pc_vis, cip_any)
+                if why_cg is not None:
+                    print(f"[live_fsm] Dosen-Waechter ({why_cg}): {ACTION_NAMES[prop]} -> {ACTION_NAMES[prop_cg]}", flush=True)
+                    prop, cycles, cg_why = prop_cg, 1.0, why_cg
+            can_guard_why.append(cg_why)
             act = apply_safety_shield_v1(prop, sb)
             if phase == "capture" and home is not None:
                 cip, learned_vote = capture_vote(bool((sb >> BIT_CAN_IN_PUSHER) & 1), learned_p, args.task // 2,
@@ -594,6 +609,8 @@ def main() -> None:
         range_head=np.asarray(args.range_head),
         goal_guard=np.asarray(bool(args.goal_guard)),
         goal_guard_blocked=np.asarray(guard_blocked, bool),
+        can_guard=np.asarray(bool(args.can_guard)),
+        can_guard_why=np.asarray(can_guard_why[:len(guard_blocked)]),
         percept_dist=np.asarray(pc_dists, np.float32).reshape(-1, 6),
         no_timeout_capture=np.asarray(bool(args.no_timeout_capture)),
         safety_target_can=np.asarray(args.task // 2 if args.pixel_target_color else -1, np.int8),
