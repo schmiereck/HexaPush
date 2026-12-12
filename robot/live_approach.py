@@ -165,6 +165,8 @@ def main() -> None:
     ap.add_argument("--light", default="lamp_on", help="z. B. lamp_on, daylight, lamp_left")
     ap.add_argument("--start", required=True, help="x,y,richtung (Grad | A | B | A+30 | B-20)")
     ap.add_argument("--no-goto", action="store_true", help="Startpose nicht anfahren (Roboter steht schon)")
+    ap.add_argument("--start-tol-cm", type=float, default=6.0,
+                    help="Startpose: Ortstoleranz (d11 Lauf 2: mit 3 cm pendelte goto 60 Pulse lang um den Punkt)")
     ap.add_argument("--act", choices=sorted(ACTS), default="forward")
     ap.add_argument("--cycles", type=float, default=30.0, help="hoechstens so viele Gangzyklen Anfahrt")
     ap.add_argument("--back-cycles", type=float, default=0.0, help="danach so viele Gangzyklen rueckwaerts")
@@ -193,7 +195,7 @@ def main() -> None:
     from robot.episode_io import EpisodeRecorder
     from robot.live_fsm import _hud_frame
     from robot.overhead_client import OverheadClient, to_arrays as overhead_arrays
-    from robot.overhead_goto import goto
+    from robot.overhead_goto import GotoConfig, goto
     from robot.s0_runner import RaspClawsHardwareBridge
     from sim.retina import extract_retina_v1
     from sim.safety_detector import SafetyTrackerV2, apply_safety_shield_v1
@@ -308,7 +310,7 @@ def main() -> None:
         if not args.no_goto:
             print(f"[approach] goto Start ({start[0]:+.2f},{start[1]:+.2f},{start[2]:+.0f})")
             robot.look_home()
-            goto_res = goto(bridge, oh, start, can_clear=0.15)
+            goto_res = goto(bridge, oh, start, GotoConfig(tol_m=args.start_tol_cm / 100.0), can_clear=0.15)
             print(f"[approach] goto -> {goto_res}")
             if not goto_res.get("ok"):
                 reason = f"goto_{goto_res.get('reason')}"
