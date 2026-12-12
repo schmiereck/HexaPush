@@ -48,6 +48,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 
 from robot.episode_io import EpisodeRecorder
 from robot.home_check import HomeCheck
+from robot.goal_guard import GoalGuard
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.overhead_client import OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
@@ -258,6 +259,9 @@ def main() -> None:
                     help="Entfernungs-Kopf des Encoders (ab v16, Nutzer 2026-12-11): Abstand je Objekt aus hexa_percept "
                          "dist_cls/dist_geo, Peilung weiter aus pos; code_v0 und h0 werden dann lokal gebildet "
                          "(Fang, Gedaechtnis, Heimweg, Kontrollblick)")
+    ap.add_argument("--goal-guard", action="store_true",
+                    help="Heimweg: Tor-Meldungen gegen die eigene Bewegung pruefen (robot/goal_guard.py); kommt ein Tor "
+                         "beim Darauf-zu-Laufen nicht naeher, gilt es kurz als nicht gesehen (h0 dann lokal)")
     ap.add_argument("--overhead", default=None, metavar="URL",
                     help="Deckenkamera-Orakel (overhead_v1), z. B. http://127.0.0.1:5560; nur Messung, nie Steuerung")
     args = ap.parse_args()
@@ -313,6 +317,8 @@ def main() -> None:
     raw_codes: list[int] = []
     memory = ObjectMemory() if args.target_memory else None
     check = HomeCheck() if args.home_check else None
+    guard = GoalGuard() if args.goal_guard else None
+    guard_blocked: list[bool] = []
     home_stops, home_left = 0, args.home_steps
     check_states: list[str] = []
     pc_dists: list[np.ndarray] = []
@@ -359,7 +365,8 @@ def main() -> None:
             raw_code = -1
             pc_pos = pc_vis = None
             pc_dist = np.full(6, np.nan, np.float32)
-            if phase != "release" and (range_key is not None or (phase == "capture" and memory is not None)):
+            if phase != "release" and (range_key is not None or (phase == "capture" and memory is not None)
+                                       or (phase == "home" and guard is not None)):
                 a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
                 pc_pos, pc_vis = np.asarray(a_pc["pos"][0], float), np.asarray(a_pc["vis"][0], float)
                 if range_key is not None:
@@ -368,13 +375,22 @@ def main() -> None:
                     pc_dist = np.asarray(a_pc[range_key][0], np.float32)
                     pc_pos = with_range(pc_pos, pc_dist)
             pc_dists.append(pc_dist)
+            g_blocked = False
+            if phase == "home" and guard is not None:
+                n_blocks = guard.blocks
+                vis_g = guard.filter(pc_pos, pc_vis)
+                g_blocked = bool(np.any((pc_vis[4:] > 0.5) & (vis_g[4:] <= 0.5)))
+                if guard.blocks > n_blocks:
+                    print("[live_fsm] Tor kommt beim Darauf-zu-Laufen nicht naeher -> gilt kurz als nicht gesehen", flush=True)
+                pc_vis = vis_g
+            guard_blocked.append(g_blocked)
             if phase == "release":
                 code = 0
             elif phase == "capture" and memory is not None:
                 raw_code = int(code_v0_local(pc_pos, pc_vis, pan_deg, args.task // 2, args.task % 2))
                 memory.observe(pc_pos, pc_vis, pan_deg, tilt_deg)
                 code = memory.code(pan_deg, args.task // 2, args.task % 2) & 0xFFF
-            elif range_key is not None:
+            elif range_key is not None or (phase == "home" and guard is not None):
                 code = (code_h0_local(pc_pos, pc_vis, args.task % 2) if phase == "home"
                         else code_v0_local(pc_pos, pc_vis, pan_deg, args.task // 2, args.task % 2)) & 0xFFF
             else:
@@ -511,6 +527,8 @@ def main() -> None:
             bridge.apply_action(act)
             if memory is not None and phase_in == "capture":
                 memory.move(act, args.hold * cycles if act in LOCOMOTION else 0.0)
+            if guard is not None and phase_in == "home":
+                guard.move(act, args.hold * cycles if act in LOCOMOTION else 0.0)
             prev_exec = act
             prev_exec_gru = act
             if quit_req:
@@ -573,6 +591,8 @@ def main() -> None:
         home_check_state=np.asarray(check_states),
         code_v0_raw=np.asarray(raw_codes, np.int32),
         range_head=np.asarray(args.range_head),
+        goal_guard=np.asarray(bool(args.goal_guard)),
+        goal_guard_blocked=np.asarray(guard_blocked, bool),
         percept_dist=np.asarray(pc_dists, np.float32).reshape(-1, 6),
         no_timeout_capture=np.asarray(bool(args.no_timeout_capture)),
         safety_target_can=np.asarray(args.task // 2 if args.pixel_target_color else -1, np.int8),
