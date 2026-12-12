@@ -18,6 +18,7 @@ Per object the memory keeps a position in the robot frame and a log-odds confide
              ('held') once its confidence passed `on` until it falls to `off`, and only while it lies within
              hold_max_deg of straight ahead
     match    by distance or, since the encoder's range is poor far away, by bearing (gate_deg)
+A held can that is not seen gives way to another can seen on (nearly) the same spot (clash_m, live d14).
 Dropouts of a confirmed object therefore no longer flip bit 0; v1 (d06, 2026-12-11) also delayed the first report
 until a second sighting and lost far targets a turning robot sees for one frame only.
 """
@@ -158,6 +159,14 @@ class MemoryParams:
     # further round the FSM gets 'not visible' and searches by turning on the spot, as without memory.
     hold_max_deg: float = 60.0
     view_margin_deg: float = 4.0   # 'expected in view' only well inside the image
+    # Live d14 task 7 (2026-12-12, v17a): the target walked out of the image to the side, the memory still held it straight
+    # ahead (its percept had read the target too central), while another can was seen 7 cm from that remembered place; the
+    # FSM kept steering at the 'target' and caught the other can. Two cans cannot stand on one spot: a held can that is not
+    # seen this frame is dropped when another can is seen within clash_m of its remembered place. 0 switches this off.
+    # Only a clear sighting (vis >= clash_vis) counts: in d10 task 6 the encoder read the true yellow target as green with
+    # p 0.5-0.76 for a few frames, the wrong-target cases of d14 saw the other can with p >= 0.97.
+    clash_m: float = 0.10
+    clash_vis: float = 0.9
 
 
 class ObjectMemory:
@@ -227,7 +236,15 @@ class ObjectMemory:
             else:
                 self.held[k] = self.conf[k] > p.on
             self.fits[k] = fits
-            self.shown[k] = (self.held[k] and (fits or self._ahead(self.pos[k]))) or (p.pass_through and fits)
+        if p.clash_m > 0:
+            for k in range(4):
+                if self.held[k] and not self.fits[k] and any(
+                        j != k and self.fits[j] and vis[j] >= p.clash_vis
+                        and float(np.hypot(*(self.pos[j] - self.pos[k]))) < p.clash_m
+                        for j in range(4)):
+                    self.conf[k], self.held[k] = p.lo, False
+        for k in range(N_OBJ):
+            self.shown[k] = (self.held[k] and (self.fits[k] or self._ahead(self.pos[k]))) or (p.pass_through and self.fits[k])
         return self.pos.copy(), self.shown.astype(float)
 
     def _ahead(self, rel: np.ndarray) -> bool:

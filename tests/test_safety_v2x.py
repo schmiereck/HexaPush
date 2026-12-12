@@ -130,7 +130,9 @@ def test_no_false_capture_vote_on_live_runs():
                 last_cip = np.where(gone, last_cip, cip_gt[i])
             if np.any(gone & last_cip):
                 free[i] = False
-        for i in range(len(free)):                 # also skip a can right in front of the pusher (< 0.30 m, |y| < 7 cm)
+        # also skip a can right in front of the pusher (< 0.30 m) whose rim reaches into the funnel opening: |y| < funnel
+        # half width 6 cm + can radius 3.3 cm (live d14 task 4 home phase: the released can 8-9 cm to the side, 3 true bits)
+        for i in range(len(free)):
             if not free[i] or np.isnan(r[i, 0]):
                 free[i] = False
                 continue
@@ -138,7 +140,7 @@ def test_no_false_capture_vote_on_live_runs():
             dx, dy = cans[i, :, 0] - r[i, 0], cans[i, :, 1] - r[i, 1]
             rx, ry = c * dx + s_ * dy, -s_ * dx + c * dy
             valid_c = ~np.isnan(rx)
-            if np.any(valid_c & (rx > 0.07) & (rx < 0.30) & (np.abs(ry) < 0.07)):
+            if np.any(valid_c & (rx > 0.07) & (rx < 0.30) & (np.abs(ry) < 0.095)):
                 free[i] = False
         bits = np.array([_live_bit(d, i) if free[i] else 0 for i in range(len(free))])
         for t in range(len(bits)):

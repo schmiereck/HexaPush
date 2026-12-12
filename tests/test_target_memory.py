@@ -132,3 +132,50 @@ def test_code_h0_bits_match_hexa_home_layout():
     assert code_h0(pos, vis, 1) == ((c >> 6) | ((c & 0x3F) << 6))   # task goal 1 swaps A and B
     vis[4] = 0.2
     assert code_h0(pos, vis, 0) & 0x3F == 0
+
+
+def _two(target_xy, other_xy, p_target=0.9, p_other=0.0, k=3, j=2):
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[k], vis[k] = target_xy, p_target
+    pos[j], vis[j] = other_xy, p_other
+    return pos, vis
+
+
+def _held_target(m, xy=(0.35, -0.06)):
+    for _ in range(5):
+        m.observe(*_two(xy, (0.0, 0.0)), 0.0, 0.0)
+    assert m.held[3] and m.code(0.0, 3, 1) & 1 == 1
+
+
+def test_held_target_gives_way_to_another_can_seen_on_its_spot():
+    """Live d14 task 7: yellow left the image to the side, the memory held it ahead, blue was seen 7 cm away."""
+    m = ObjectMemory()
+    _held_target(m)
+    m.observe(*_two((0.0, 0.0), (0.33, -0.01), p_target=0.06, p_other=0.99), 0.0, 0.0)
+    assert not m.held[3]
+    assert m.code(0.0, 3, 1) & 1 == 0            # FSM gets 'target not visible' and searches again
+    assert m.code(0.0, 2, 1) & 1 == 1            # the blue can itself is still reported
+
+
+def test_unclear_other_sighting_does_not_drop_the_target():
+    """Live d10 task 6: the true yellow target was read as green with p 0.5-0.76 for a few frames."""
+    m = ObjectMemory()
+    _held_target(m)
+    m.observe(*_two((0.0, 0.0), (0.34, -0.05), p_target=0.1, p_other=0.75, j=1), 0.0, 0.0)
+    assert m.held[3] and m.code(0.0, 3, 1) & 1 == 1
+
+
+def test_other_can_away_from_the_target_does_not_drop_it():
+    m = ObjectMemory()
+    _held_target(m)
+    m.observe(*_two((0.0, 0.0), (0.33, 0.20), p_target=0.06, p_other=0.99), 0.0, 0.0)
+    assert m.held[3] and m.code(0.0, 3, 1) & 1 == 1
+
+
+def test_clash_rule_can_be_switched_off():
+    from robot.target_memory import MemoryParams
+
+    m = ObjectMemory(MemoryParams(clash_m=0.0))
+    _held_target(m)
+    m.observe(*_two((0.0, 0.0), (0.33, -0.01), p_target=0.06, p_other=0.99), 0.0, 0.0)
+    assert m.held[3]
