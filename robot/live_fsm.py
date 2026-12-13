@@ -228,6 +228,10 @@ def main() -> None:
     ap.add_argument("--home-npz", type=Path, default=None, help="Heim-FSM (Code h0), z. B. exports/hexapush_home_h2.npz")
     ap.add_argument("--home-steps", type=int, default=120)
     ap.add_argument("--release-steps", type=int, default=3, help="BACKWARD-Schritte zwischen Fang und Heimweg")
+    ap.add_argument("--nudge-steps", type=int, default=0,
+                    help="FORWARD-Schritte direkt nach dem Fang, bevor losgelassen wird (nur Farben aus --nudge-colors). "
+                         "Live f01 Lauf 4: Gelb meldete den Fang schon an der Schieberkante (18 cm statt <= 16 cm)")
+    ap.add_argument("--nudge-colors", type=str, default="3", help="Zielfarben fuer --nudge-steps, z. B. '3' = gelb")
     ap.add_argument("--capture-window", type=int, default=8, help="Fenster (Schritte) fuer --capture-votes")
     ap.add_argument("--capture-votes", type=int, default=3,
                     help="so oft 'Dose im Schieber' im Fenster = gefangen (Lauf 32: Bit flackerte 109-118 bei gefangener Dose)")
@@ -244,6 +248,9 @@ def main() -> None:
     ap.add_argument("--capture-pixel-gate", type=float, default=None,
                     help="mit --capture-learned: Pixel-Bit zaehlt nur, wenn der Kopf fuer die Zieldose p >= Wert sagt "
                          "(Farb-Gate, NetResearch-Vorschlag 0.2 nach s18)")
+    ap.add_argument("--capture-pixel-gate-colors", type=str, default="0 1 2 3",
+                    help="Zielfarben, fuer die --capture-pixel-gate gilt (2026-12-13: nur '3' = gelb; Replay v16acy: "
+                         "Gate kostet bei rot/gruen/blau 8 von 126 echten Faengen ohne einen Fehlfang zu verhindern)")
     ap.add_argument("--capture-learned-thr", type=float, default=None,
                     help="Schwelle fuer den gelernten Kopf (Default: vom Encoder empfohlene 'thr')")
     ap.add_argument("--home-check", action="store_true",
@@ -290,8 +297,11 @@ def main() -> None:
     phase = "home" if args.home_only else "capture"
     if phase == "home":
         nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
+    nudge_colors = {int(t) for t in args.nudge_colors.replace(",", " ").split()}
+    pixel_gate_on = (args.task // 2) in {int(t) for t in args.capture_pixel_gate_colors.replace(",", " ").split()}
+    nudge_left = args.nudge_steps if (args.task // 2) in nudge_colors else 0
     total_steps = (0 if args.home_only else args.steps) + (
-        (0 if args.home_only else args.release_steps) + args.home_steps if home is not None else 0)
+        (0 if args.home_only else args.release_steps + nudge_left) + args.home_steps if home is not None else 0)
     capt_run, release_left = 0, args.release_steps
     cip_hist: list[bool] = []  # Lauf 32: Schieber-Bit flackert bei gefangener Dose
     capture_failed = False
@@ -384,7 +394,7 @@ def main() -> None:
             raw_code = -1
             pc_pos = pc_vis = None
             pc_dist = np.full(6, np.nan, np.float32)
-            if phase != "release" and (range_key is not None or (phase == "capture" and memory is not None)
+            if phase not in ("release", "nudge") and (range_key is not None or (phase == "capture" and memory is not None)
                                        or (phase == "home" and (guard is not None or can_guard is not None))):
                 a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
                 pc_pos, pc_vis = np.asarray(a_pc["pos"][0], float), np.asarray(a_pc["vis"][0], float)
@@ -403,7 +413,7 @@ def main() -> None:
                     print("[live_fsm] Tor kommt beim Darauf-zu-Laufen nicht naeher -> gilt kurz als nicht gesehen", flush=True)
                 pc_vis = vis_g
             guard_blocked.append(g_blocked)
-            if phase == "release":
+            if phase in ("release", "nudge"):
                 code = 0
             elif phase == "capture" and memory is not None:
                 raw_code = int(code_v0_local(pc_pos, pc_vis, pan_deg, args.task // 2, args.task % 2))
@@ -430,7 +440,17 @@ def main() -> None:
             state_in = state
             mirror_in = mirror
             phase_in = phase
-            if phase == "release":
+            if phase == "nudge":
+                prop = ACTION_FORWARD
+                nudge_left -= 1
+                if nudge_left <= 0:
+                    phase = "release" if args.release_steps > 0 else "home"
+                    if phase == "home":
+                        mirror = (not mirror) if args.mirror == "alternate" else mirror
+                        nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
+                        amt_tab, amt_unit = amount_tab(home)
+                cycles = 1.0
+            elif phase == "release":
                 prop = ACTION_BACKWARD
                 release_left -= 1
                 if release_left <= 0:
@@ -494,7 +514,7 @@ def main() -> None:
             if phase == "capture" and home is not None:
                 cip, learned_vote = capture_vote(bool((sb >> BIT_CAN_IN_PUSHER) & 1), learned_p, args.task // 2,
                                                  learned_thr if learned_thr is not None else 1.0,
-                                                 args.capture_pixel_gate if args.capture_learned else None)
+                                                 args.capture_pixel_gate if (args.capture_learned and pixel_gate_on) else None)
                 capt_run = capt_run + 1 if (cip and prop == ACTION_STOP) else 0
                 cip_hist = (cip_hist + [cip])[-args.capture_window:]
                 votes = sum(cip_hist)
@@ -507,7 +527,12 @@ def main() -> None:
                     print(f"[live_fsm] Dose nach {args.steps} Schritten nicht gefangen -> kein Heimweg, Ende")
                     capture_failed = True
                 elif capt_run >= args.capture_done or step + 1 == args.steps:
-                    phase = "release" if args.release_steps > 0 else "home"
+                    if nudge_left > 0 and capt_run >= args.capture_done:
+                        print(f"[live_fsm] Nachschieben: {nudge_left}x FORWARD, damit die Dose ganz im Schieber sitzt",
+                              flush=True)
+                        phase = "nudge"
+                    else:
+                        phase = "release" if args.release_steps > 0 else "home"
                     if phase == "home":
                         mirror = (not mirror) if args.mirror == "alternate" else mirror
                         nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])

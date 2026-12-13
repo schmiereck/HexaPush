@@ -135,6 +135,15 @@ class SafetyDetectorConfig:
     can_color_blue_hue_min: float = 180.0
     can_color_blue_rb_max: float = -50.0
     can_color_yellow_hue_max: float = 86.0
+    # safety_v2.7 (user release 2026-12-13): yellow needs G - R >= 12 in the pocket. Bright beech wood under the lamp
+    # reads hue 62-68 deg at G - R 1-11 and fired the yellow bit 20-40 cm before the can (live d19-r08); real yellow
+    # in the pusher reads G - R 14-31 (p10-p90). Replay of 53 live yellow episodes: 11/11 correct captures kept,
+    # early/false captures 7 -> 2 (both at the pusher edge, 17-18 cm).
+    can_color_yellow_gr_min: float = 12.0
+    # ... unless strongly saturated ochre (MuJoCo yellow 220/178/46: G - R -42, HSV sat 0.79, hue 45 deg); live wood
+    # stays below sat 0.65, red cans seen as orange read hue 35-40 deg.
+    can_color_yellow_sat_ochre_min: float = 0.70
+    can_color_yellow_sat_hue_min: float = 42.0
     can_color_yellow_gr_max: float = 26.0
     can_color_yellow_pale_hue_max: float = 130.0
     can_color_yellow_pale_r_min: float = 150.0
@@ -331,7 +340,8 @@ def _matches_target_can_color(
             and (r_med >= c.can_color_yellow_pale_r_min)
             and (gr_med <= c.can_color_yellow_pale_gr_max)
         )
-        ok = is_ochre or is_pale
+        is_saturated = s_med >= c.can_color_yellow_sat_ochre_min and h_circ >= c.can_color_yellow_sat_hue_min
+        ok = (is_ochre or is_pale) and (gr_med >= c.can_color_yellow_gr_min or is_saturated)
     return bool(ok), h_circ, gr_med
 
 

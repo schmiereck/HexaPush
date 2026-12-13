@@ -70,6 +70,7 @@ class HomeOverhead:
         self.last = None
         self.arrived = False
         self.stall = 0
+        self.escape: list[int] = []
 
     def _blocking(self, a, b, cans, skip=()):
         best = None
@@ -125,6 +126,18 @@ class HomeOverhead:
             self.stall = self.stall + 1 if moved < 0.005 else 0
             if self.stall >= self.p.stall_steps:      # blocked (wall_near shield, a rail): give up the waypoint
                 self.wp, self.stall = None, 0
+                # ... and leave the spot: live f05 run 4 stood 120 steps in the middle of the table because lamp glare
+                # on the wood read as wall_near and the shield turned every ARC/FORWARD into STOP. Back off one step
+                # turn two steps away from the bearing and walk two steps that way, so the next approach comes from
+                # another spot and angle (TURN and BACKWARD always pass the shield).
+                rx, ry = to_robot(pose, (0.0, 0.0))
+                turn = TURN_RIGHT if math.atan2(ry, rx) > 0 else TURN_LEFT
+                self.escape = [BACKWARD, turn, turn, FORWARD, FORWARD]
+        if self.escape:
+            act = self.escape.pop(0)
+            self.why = "escape"
+            self.last = (act, pose)
+            return act
         act = self._step(pose, cans)
         self.last = (act, pose)
         return act
@@ -141,7 +154,7 @@ class HomeOverhead:
         if self.arrived:
             self.wp = None
             e = _wrap(math.atan2(self.face[1] - pose[1], self.face[0] - pose[0]) - pose[2])
-            if abs(math.degrees(e)) <= self.p.tol_deg:
+            if abs(math.degrees(e)) <= self.p.tol_deg + (6.0 if self.why == "done" else 0.0):   # overhead yaw jitters +-5 deg
                 self.why = "done"
                 return STOP
             act = TURN_LEFT if e > 0 else TURN_RIGHT

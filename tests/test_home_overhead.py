@@ -43,3 +43,24 @@ def test_backs_off_the_released_can_and_walks_around_a_can_in_the_way():
 def test_no_pose_means_stop():
     c = HomeOverhead(0)
     assert c.step(None, [None] * 4) == STOP and c.why == "lost"
+
+
+def test_escapes_a_false_wall_that_blocks_every_forward_step():
+    """Live f05 run 4: lamp glare on the wood read as wall_near at (-0.29, 0.09) facing -29 deg; the shield turned each
+    ARC/FORWARD into STOP and the robot stood still for 120 steps. The controller must back off, turn and walk on."""
+    glare, glare_yaw = (-0.29, 0.09), math.radians(-29)
+    c = HomeOverhead(0)
+    x, y, yaw = glare[0], glare[1], glare_yaw
+    whys = []
+    for _ in range(150):
+        a = c.step((x, y, yaw), [None] * 4)
+        whys.append(c.why)
+        if c.why == "done":
+            break
+        dyaw_g = math.degrees(math.atan2(math.sin(yaw - glare_yaw), math.cos(yaw - glare_yaw)))
+        if a in (FORWARD, 5, 6) and math.hypot(x - glare[0], y - glare[1]) < 0.05 and abs(dyaw_g) < 20:
+            a = STOP                                  # the safety shield: wall_near blocks FORWARD and ARC
+        f, dyaw = MOVE[a]
+        x, y = x + f * math.cos(yaw), y + f * math.sin(yaw)
+        yaw = math.atan2(math.sin(yaw + math.radians(dyaw)), math.cos(yaw + math.radians(dyaw)))
+    assert "escape" in whys and c.why == "done" and math.hypot(x, y) < 0.10
