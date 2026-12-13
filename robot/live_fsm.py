@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from multiprocessing.connection import Client
 from pathlib import Path
 import subprocess
@@ -50,6 +51,7 @@ from robot.episode_io import EpisodeRecorder
 from robot.home_check import HomeCheck
 from robot.goal_guard import GoalGuard
 from robot.can_guard import CanGuard
+from robot.home_overhead import HomeOverhead
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
@@ -268,8 +270,14 @@ def main() -> None:
                     help="Heimweg: nie in eine gesehene Dose laufen (Dose im Korridor vor dem Schieber -> wegdrehen) und "
                          "nie eine Dose heimtragen (farbfreies Pixel-Bit -> zurueck), robot/can_guard.py; live d17-d19")
     ap.add_argument("--overhead", default=None, metavar="URL",
-                    help="Deckenkamera-Orakel (overhead_v1), z. B. http://127.0.0.1:5560; nur Messung, nie Steuerung")
+                    help="Deckenkamera-Orakel (overhead_v1), z. B. http://127.0.0.1:5560; beim Fangen nur Messung")
+    ap.add_argument("--home-overhead", action="store_true",
+                    help="Heimweg per Deckenkamera (Nutzer 2026-12-13: der Heimweg ist ein Service): Pose und Dosen aus "
+                         "dem Orakel, direkt zur Mitte, Dosen umgehen (robot/home_overhead.py); ersetzt Heim-FSM, "
+                         "Kontrollblick und Dosen-Waechter; endet, sobald er steht. Fangphase unveraendert")
     args = ap.parse_args()
+    if args.home_overhead and not args.overhead:
+        ap.error("--home-overhead braucht --overhead")
     if args.home_only and args.home_npz is None:
         ap.error("--home-only braucht --home-npz")
 
@@ -321,10 +329,12 @@ def main() -> None:
     codes: list[int] = []
     raw_codes: list[int] = []
     memory = ObjectMemory() if args.target_memory else None
-    check = HomeCheck() if args.home_check else None
+    check = HomeCheck() if args.home_check and not args.home_overhead else None
     guard = GoalGuard() if args.goal_guard else None
     guard_blocked: list[bool] = []
-    can_guard = CanGuard() if args.can_guard else None
+    can_guard = CanGuard() if args.can_guard and not args.home_overhead else None
+    home_ovh = HomeOverhead(args.task % 2) if args.home_overhead else None
+    home_done = 0
     can_guard_why: list[str] = []
     pre_guard_action: list[int] = []       # FSM / home-check proposal before the can guard (fsm_proposed_action is after)
     home_stops, home_left = 0, args.home_steps
@@ -452,6 +462,21 @@ def main() -> None:
                             state, home_stops = int(home["initial_state"]), 0
                         else:
                             prop, cycles, state = c_act, 1.0, state_in
+            if phase_in == "home" and home_ovh is not None:
+                st = overhead.state()       # Heimweg: die Deckenkamera steuert (Nutzer 2026-12-13)
+                pose = None
+                if st and st.get("robot_xy_yaw") is not None and (st.get("gt_valid")
+                                                                 or st.get("robot_mode") == "aruco_head_only"):
+                    pose = tuple(float(v) for v in st["robot_xy_yaw"])
+                cans = [tuple(map(float, c)) if (c is not None and v) else None
+                        for c, v in zip((st or {}).get("cans_xy") or [None] * 4, (st or {}).get("cans_valid") or [False] * 4)]
+                why0 = home_ovh.why
+                prop, cycles = home_ovh.step(pose, cans), 1.0
+                if home_ovh.why != why0:
+                    print(f"[live_fsm] Heimweg Deckenkamera: {home_ovh.why}"
+                          + (f" (Pose {pose[0]:+.2f},{pose[1]:+.2f},{math.degrees(pose[2]):+.0f})" if pose else ""),
+                          flush=True)
+                home_done = home_done + 1 if home_ovh.why == "done" else 0
             cg_why = ""
             pre_guard_action.append(int(prop))
             if can_guard is not None and pc_pos is not None:
@@ -460,7 +485,9 @@ def main() -> None:
                 cip_any = bool((compute_safety_bits_v1(fovea, periph, pan_deg, tilt_deg)[0] >> BIT_CAN_IN_PUSHER) & 1)
                 prop_cg, why_cg = can_guard.filter(prop, pc_pos, pc_vis, cip_any)
                 if why_cg is not None:
-                    print(f"[live_fsm] Dosen-Waechter ({why_cg}): {ACTION_NAMES[prop]} -> {ACTION_NAMES[prop_cg]}", flush=True)
+                    if why_cg != "stuck" or (can_guard_why and can_guard_why[-1] != "stuck"):
+                        print(f"[live_fsm] Dosen-Waechter ({why_cg}): {ACTION_NAMES[prop]} -> {ACTION_NAMES[prop_cg]}"
+                              + (" - gibt auf, Roboter bleibt stehen" if why_cg == "stuck" else ""), flush=True)
                     prop, cycles, cg_why = prop_cg, 1.0, why_cg
             can_guard_why.append(cg_why)
             act = apply_safety_shield_v1(prop, sb)
@@ -523,6 +550,10 @@ def main() -> None:
                 quit_req = True
                 act = ACTION_STOP
                 reason = "capture_failed"
+            elif home_done >= 3:
+                quit_req = True
+                act = ACTION_STOP
+                reason = "home_done"
 
             last = quit_req or step + 1 == total_steps
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)

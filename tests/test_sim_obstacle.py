@@ -39,7 +39,8 @@ def test_scenes_deterministic_and_valid(family):
             assert rel == pytest.approx((PUSHER_X, 0.0), abs=1e-3)
             assert math.hypot(*t) >= 0.15
         for k in set(cans) - {tc} - set(sc["blockers"]):
-            assert math.hypot(cans[k][0] - pose[0], cans[k][1] - pose[1]) >= 0.25
+            # home_scatter follows the live placement rule (>= 0.20 m between cans and robot)
+            assert math.hypot(cans[k][0] - pose[0], cans[k][1] - pose[1]) >= (0.20 if family == "home_scatter" else 0.25)
         if family == "corridor":
             assert len(sc["blockers"]) == 1 + (e // 8) % 2 and tc not in sc["blockers"]
             for k in sc["blockers"]:

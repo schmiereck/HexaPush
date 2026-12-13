@@ -21,6 +21,16 @@ The guard only replaces the action the FSM proposes; safety bits, codes and the 
                position of each can, shifted by the robot's own motion (target_memory.ego_motion), while it is out of
                view; a remembered can that should be in view but is not seen is dropped, as is one older than
                mem_steps or farther than mem_range_m. The rules use seen and remembered cans alike.
+    detour     live 2026-12-13 (cans anywhere on the table, not only in the corners): between the robot and goal A
+               'ahead' turned the robot away, the FSM turned it straight back to the goal, 58 fires in one run, the
+               robot never got past. Now 'ahead' starts a detour that ignores the FSM until it is over: turn on the
+               spot away from the can (one fixed direction) until the corridor is clear by clear_w, then walk
+               FORWARD until the can is beside the body's rear half (x - FRONT < pass_dx, from the memory), then
+               hand back. A new can in the corridor while passing restarts the turn.
+    give up    live 2026-12-13 (a broken leg servo made BACKWARD walk forward): 'pusher' fired 67 times in a row and
+               shoved two cans into the rail. After pusher_max pusher fires in a row, or give_n interventions within
+               the last give_window steps, the guard stops the robot for the rest of the home phase (reason 'stuck').
+    look       head moves (LOOK_*) and STOP never move the body and are never replaced.
 """
 
 from __future__ import annotations
@@ -30,10 +40,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from robot.target_memory import FRONT, OBJ_Z, ego_motion, in_view
-from sim.safety_detector import (ACTION_ARC_LEFT, ACTION_ARC_RIGHT, ACTION_BACKWARD, ACTION_FORWARD, ACTION_TURN_LEFT,
-                                 ACTION_TURN_RIGHT)
+from sim.safety_detector import (ACTION_ARC_LEFT, ACTION_ARC_RIGHT, ACTION_BACKWARD, ACTION_FORWARD, ACTION_STOP,
+                                 ACTION_STRAFE_LEFT, ACTION_STRAFE_RIGHT, ACTION_TURN_LEFT, ACTION_TURN_RIGHT)
 
 ADVANCING = (ACTION_FORWARD, ACTION_ARC_LEFT, ACTION_ARC_RIGHT)
+BODY_MOVES = (ACTION_FORWARD, ACTION_BACKWARD, ACTION_TURN_LEFT, ACTION_TURN_RIGHT, ACTION_ARC_LEFT, ACTION_ARC_RIGHT,
+              ACTION_STRAFE_LEFT, ACTION_STRAFE_RIGHT)
 
 
 @dataclass
@@ -49,6 +61,14 @@ class CanGuardParams:
     memory: bool = True
     mem_steps: int = 15          # forget a remembered can after this many steps out of view
     mem_range_m: float = 0.45    # only the near field matters
+    detour: bool = True
+    clear_w: float = 0.14        # detour turn ends when no can is in the corridor this wide (half width)
+    max_turn: int = 7            # 7 x 14.9 deg ~ 105 deg
+    pass_dx: float = -0.15       # the can is passed once it is this far behind the body edge (beside the rear legs)
+    max_pass: int = 14           # ~3 cm per FORWARD step
+    pusher_max: int = 6
+    give_window: int = 30
+    give_n: int = 24
 
 
 class CanGuard:
@@ -59,6 +79,13 @@ class CanGuard:
         self.fired_side = 0
         self.mem_pos: dict[int, np.ndarray] = {}
         self.mem_age: dict[int, int] = {}
+        self.fired_detour = 0
+        self.mode: str | None = None     # None / "turn" / "pass" / "stuck"
+        self.det_k: int | None = None
+        self.det_turn = ACTION_TURN_LEFT
+        self.det_n = 0
+        self.pusher_run = 0
+        self.recent: list[bool] = []
 
     def observe(self, pos, vis, pan: float, tilt: float) -> None:
         """Update the near-field can memory from one percept (call once per step, before filter)."""
@@ -98,14 +125,57 @@ class CanGuard:
                 best, best_x = k, dx
         return best
 
+    def _in_corridor(self, seen, half_w: float) -> dict[int, tuple[float, float]]:
+        return {k: v for k, v in seen.items() if -0.02 < v[0] < self.p.ahead_m and abs(v[1]) < half_w}
+
+    def _detour(self, seen) -> int | None:
+        """Next detour action, or None when the detour is over."""
+        if self.mode == "turn":
+            if not self._in_corridor(seen, self.p.clear_w) or self.det_n >= self.p.max_turn:
+                self.mode, self.det_n = "pass", 0
+            else:
+                self.det_n += 1
+                return self.det_turn
+        if self.mode == "pass":
+            can = seen.get(self.det_k) if self.det_k is not None else None
+            if self.det_n >= self.p.max_pass or (can is not None and can[0] < self.p.pass_dx) or (
+                    can is None and self.det_n >= 4):
+                self.mode = None
+                return None
+            if self._in_corridor(seen, self.p.half_w):            # another can in the way: turn again
+                self.mode, self.det_n = "turn", 1
+                return self.det_turn
+            self.det_n += 1
+            return ACTION_FORWARD
+        return None
+
     def filter(self, action: int, pos, vis, can_in_pusher_any: bool) -> tuple[int, str | None]:
-        """Action to execute instead of the FSM's `action`, plus the reason ('pusher' / 'ahead' / 'side') or None."""
+        """Action to execute instead of the FSM's `action`, plus the reason ('pusher' / 'ahead' / 'side' / 'detour' /
+        'stuck') or None."""
+        if self.mode == "stuck":
+            return ACTION_STOP, "stuck"
+        act, why = self._filter(action, pos, vis, can_in_pusher_any)
+        self.pusher_run = self.pusher_run + 1 if why == "pusher" else 0
+        self.recent = (self.recent + [why is not None])[-self.p.give_window:]
+        if self.pusher_run > self.p.pusher_max or sum(self.recent) >= self.p.give_n:
+            self.mode = "stuck"
+            return ACTION_STOP, "stuck"
+        return act, why
+
+    def _filter(self, action: int, pos, vis, can_in_pusher_any: bool) -> tuple[int, str | None]:
         seen = self._seen(pos, vis)
-        if self.p.back_on_pixel and can_in_pusher_any and action != ACTION_BACKWARD and (
+        moves = action in BODY_MOVES or self.mode is not None
+        if self.p.back_on_pixel and can_in_pusher_any and moves and action != ACTION_BACKWARD and (
                 not self.p.pixel_needs_net
                 or any(dx < self.p.pusher_m and abs(y) < self.p.half_w for dx, y in seen.values())):
             self.fired_pusher += 1
+            self.mode = None
             return ACTION_BACKWARD, "pusher"
+        if self.mode is not None:
+            a = self._detour(seen)
+            if a is not None:
+                self.fired_detour += 1
+                return a, "detour"
         if action in (ACTION_TURN_LEFT, ACTION_TURN_RIGHT):
             sign = 1.0 if action == ACTION_TURN_LEFT else -1.0      # +y = left
             if any(-0.05 < dx < self.p.side_m and self.p.half_w <= sign * y < self.p.side_w for dx, y in seen.values()):
@@ -115,5 +185,8 @@ class CanGuard:
             k = self.blocking_can(pos, vis)
             if k is not None:
                 self.fired_ahead += 1
-                return (ACTION_TURN_RIGHT if seen[k][1] >= 0.0 else ACTION_TURN_LEFT), "ahead"
+                turn = ACTION_TURN_RIGHT if seen[k][1] >= 0.0 else ACTION_TURN_LEFT
+                if self.p.detour:
+                    self.mode, self.det_k, self.det_turn, self.det_n = "turn", k, turn, 1
+                return turn, "ahead"
         return action, None

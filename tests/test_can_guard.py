@@ -3,7 +3,7 @@ import numpy as np
 
 from robot.can_guard import CanGuard, CanGuardParams
 from robot.target_memory import FRONT
-from sim.safety_detector import (ACTION_ARC_LEFT, ACTION_ARC_RIGHT, ACTION_BACKWARD, ACTION_FORWARD, ACTION_STOP,
+from sim.safety_detector import (ACTION_ARC_LEFT, ACTION_ARC_RIGHT, ACTION_BACKWARD, ACTION_FORWARD, ACTION_LOOK_HOME, ACTION_STOP,
                                  ACTION_TURN_LEFT, ACTION_TURN_RIGHT)
 
 
@@ -19,7 +19,7 @@ def test_released_can_ahead_turns_away_instead_of_arcing_into_it():
     g = CanGuard()
     act, why = g.filter(ACTION_ARC_LEFT, *_percept(2, (0.17, 0.05)), False)
     assert why == "ahead" and act == ACTION_TURN_RIGHT          # can on the left -> turn right
-    act, _ = g.filter(ACTION_FORWARD, *_percept(2, (0.20, -0.04)), False)
+    act, _ = CanGuard().filter(ACTION_FORWARD, *_percept(2, (0.20, -0.04)), False)
     assert act == ACTION_TURN_LEFT
 
 
@@ -105,3 +105,48 @@ def test_memory_can_be_switched_off():
     g = CanGuard(CanGuardParams(memory=False))
     g.observe(*_percept(0, (0.15, -0.14)), 0.0, 0.0)
     assert g.filter(ACTION_TURN_RIGHT, *_percept(), False) == (ACTION_TURN_RIGHT, None)
+
+
+def _walk(g, action, can, n=1):
+    """Run the guard with the can (world = start robot frame) seen while in view; returns the executed actions."""
+    from robot.target_memory import ego_motion, in_view
+    out = []
+    for _ in range(n):
+        pos, vis = _percept()
+        rel = can["rel"]
+        if in_view(rel, 0.0, 0.0, 0.0, 0.11):
+            pos[2], vis[2] = rel, 0.95
+        g.observe(pos, vis, 0.0, 0.0)
+        a, why = g.filter(action, pos, vis, False)
+        out.append((a, why))
+        can["rel"] = ego_motion(np.asarray(rel)[None], a)[0]
+    return out
+
+
+def test_detour_turns_away_then_walks_past_the_can_and_hands_back():
+    """Live 2026-12-13: cans between robot and goal A; 'ahead' alone turned away, the FSM turned straight back (58x)."""
+    g = CanGuard()
+    can = {"rel": np.array([FRONT + 0.15, 0.03])}
+    acts = _walk(g, ACTION_FORWARD, can, 30)            # the FSM keeps proposing FORWARD towards the goal
+    whys = [w for _, w in acts]
+    assert whys[0] == "ahead" and acts[0][0] == ACTION_TURN_RIGHT
+    turns = [a for a, w in acts if w == "detour" and a == ACTION_TURN_RIGHT]
+    fwd = [a for a, w in acts if w == "detour" and a == ACTION_FORWARD]
+    assert 1 <= len(turns) <= 7 and len(fwd) >= 3
+    assert ACTION_TURN_LEFT not in [a for a, _ in acts[:len(turns) + len(fwd) + 1]]     # no dithering
+    assert None in whys and g.mode is None and "stuck" not in whys
+    assert can["rel"][0] - FRONT < -0.10                   # the robot got past the can
+
+
+def test_pusher_loop_gives_up_and_stops():
+    """Live 2026-12-13: BACKWARD walked forward (broken servo), 'pusher' fired 67x in a row."""
+    g = CanGuard()
+    out = [g.filter(ACTION_TURN_LEFT, *_percept(2, (FRONT + 0.04, 0.0)), True) for _ in range(10)]
+    assert [w for _, w in out[:6]] == ["pusher"] * 6
+    assert out[-1] == (ACTION_STOP, "stuck") and g.filter(ACTION_FORWARD, *_percept(), False) == (ACTION_STOP, "stuck")
+
+
+def test_head_moves_and_stop_are_never_replaced():
+    g = CanGuard()
+    for a in (ACTION_LOOK_HOME, ACTION_STOP):
+        assert g.filter(a, *_percept(2, (FRONT + 0.04, 0.0)), True) == (a, None)

@@ -16,6 +16,9 @@ Families (target can = task // 2, task = episode % 8; "goal B" = the other goal 
     home_b     can in the pusher, robot 0.36-0.50 m from the midpoint towards goal B (|y| < 0.12, heading B +-40 deg)
     home_own   can in the pusher, robot 0.38-0.58 m from the midpoint (|y| < 0.25) facing it (+-30 deg): the dropped
                can lies between the robot and its home pose
+    home_scatter  (live 2026-12-13, cans anywhere on the table) can in the pusher, robot 0.20-0.55 m from the midpoint,
+               any heading; the 3 other cans uniformly in |x| < 0.55, |y| < 0.23, >= 0.20 m apart and from the robot,
+               >= 0.25 m from the midpoint (the live placement rule, scratchpad rand_layout.py)
 The other cans stand >= 0.25 m from the robot, >= 0.12 m from the line robot -> target, >= 0.15 m from the midpoint
 (home pose) and outside the goal zones; in the home families the dropped can is >= 0.15 m from the midpoint too.
 
@@ -34,6 +37,10 @@ Measures (per family and player):
     home:    ok_rate (<= 10 cm, <= 15 deg), pos_cm_median, yaw_deg_median, own_can_moved_rate (dropped can moved
              > 2 cm during homing), foreign_moved_rate, turn_rev_median / turn_rev_max (total turning in
              revolutions), spin_rate (turned > 2 revolutions), blocked_steps
+
+--can-guard runs the homing players behind robot.can_guard (as live_fsm --can-guard), fed with the player's own percept
+(cans 0-3) and the simulation's can_in_pusher (any can) as the colour-free pixel bit; measures guard_fires_median,
+stuck_rate (the guard gave up and stopped the robot).
 
 Players: fsm:<file.npz> (state machine as data on code v0 / h0 from our encoder) and fsmgt:<file.npz> (the same on
 the simulation's truth). The encoder, FSM runner and codes come from NetResearch (netresearch.hexa_code /
@@ -62,9 +69,9 @@ if str(HEXAPUSH) not in sys.path:
 from sim.hexapush_sim import CAN_H, CAN_R, GOAL_W, SIM_SPECS, TABLE_X, TABLE_Y  # noqa: E402
 
 BENCH_VERSION = "sim_obstacle_v1"
-FAMILIES = ("corridor", "leg", "rail", "home_b", "home_own")
+FAMILIES = ("corridor", "leg", "rail", "home_b", "home_own", "home_scatter")
 CAPTURE_FAMILIES = ("corridor", "leg", "rail")
-HOME_FAMILIES = ("home_b", "home_own")
+HOME_FAMILIES = ("home_b", "home_own", "home_scatter")
 STOP, FORWARD, BACKWARD = 0, 1, 2
 LOCOMOTION = range(1, 9)
 TOL_CM, TOL_DEG = 10.0, 15.0
@@ -190,7 +197,12 @@ def make_scene(family: str, scene_seed: int, e: int) -> dict:
             pose = (px, py, math.atan2(target[1] - py, target[0] - px) + math.radians(rng.uniform(-15, 15)))
             objs = [target]
         else:
-            if family == "home_b":
+            if family == "home_scatter":
+                r, phi = rng.uniform(0.20, 0.55), rng.uniform(-math.pi, math.pi)
+                pose = (r * math.cos(phi), r * math.sin(phi), rng.uniform(-math.pi, math.pi))
+                if abs(pose[0]) > 0.55 or abs(pose[1]) > 0.25:
+                    continue
+            elif family == "home_b":
                 pose = (sb * rng.uniform(0.36, 0.50), rng.uniform(-0.12, 0.12),
                         (0.0 if sb > 0 else math.pi) + math.radians(rng.uniform(-40, 40)))
             else:
@@ -212,7 +224,21 @@ def make_scene(family: str, scene_seed: int, e: int) -> dict:
         if family in HOME_FAMILIES and math.hypot(*target) < 0.15:      # the home pose itself stays free
             continue
         sc["cans"][tc] = [round(target[0], 4), round(target[1], 4)]
-        if not _fill_others(rng, sc, pose, target, list(objs)):
+        if family == "home_scatter":
+            placed = list(objs)
+            for k in range(4):
+                if k == tc:
+                    continue
+                for _ in range(2000):
+                    q = (rng.uniform(-0.55, 0.55), rng.uniform(-0.23, 0.23))
+                    if (math.hypot(*q) >= 0.25 and math.hypot(q[0] - pose[0], q[1] - pose[1]) >= 0.20
+                            and all(math.hypot(q[0] - o[0], q[1] - o[1]) >= 0.20 for o in placed)):
+                        sc["cans"][k] = [round(q[0], 4), round(q[1], 4)]
+                        placed.append(q)
+                        break
+            if len(sc["cans"]) < 4:
+                continue
+        elif not _fill_others(rng, sc, pose, target, list(objs)):
             continue
         sc["robot"] = [round(pose[0], 4), round(pose[1], 4), round(pose[2], 4)]
         sc["cans"] = {k: sc["cans"][k] for k in range(4)}
@@ -256,8 +282,40 @@ def _init(encoder, seed, threads, netresearch):
     _W["reader"] = Reader(encoder, seed) if encoder else None
 
 
+class _Oracle:
+    """Upper bound for homing: netresearch.hexa_home.oracle (go-to-pose with the simulation's true pose)."""
+    cycles = 1
+
+    def __init__(self):
+        self.sim, self.tg = None, 0
+
+    def reset(self):
+        pass
+
+    def step(self, word):
+        from netresearch.hexa_home import oracle
+        return oracle(self.sim, self.tg)
+
+
+class _Overhead(_Oracle):
+    """robot.home_overhead on the simulation's true robot pose and can positions (what the overhead camera gives)."""
+
+    def reset(self):
+        from robot.home_overhead import HomeOverhead
+        self.ctl = HomeOverhead(self.tg)
+
+    def step(self, word):
+        x, y, yaw = self.sim.robot_pose()
+        cans = [tuple(map(float, c)) for c in self.sim.cans_xyz()[:, :2]]
+        return self.ctl.step((float(x), float(y), float(yaw)), cans)
+
+
 def _player(player):
     from netresearch.hexa_code import FSM
+    if player == "oracle":
+        return True, _Oracle()
+    if player == "overhead":
+        return True, _Overhead()
     kind, path = player.split(":", 1)
     assert kind in ("fsm", "fsmgt"), player
     return kind == "fsmgt", FSM(path)
@@ -269,7 +327,8 @@ def run_episode(job):
     from netresearch.hexa_home import code_h0, target_yaw, wrap
     from sim.hexapush_sim import HexaPushSim, SimConfig
     from sim.safety_detector import apply_safety_shield_v1
-    family, seed, e, cap_p, home_p, steps, home_steps, spec = job
+    family, seed, e, cap_p, home_p, steps, home_steps, spec = job[:8]
+    use_guard = len(job) > 8 and bool(job[8])
     sc = make_scene(family, seed, e)
     sim = HexaPushSim(SimConfig(max_steps=100_000, spec=spec), seed=seed * 100_000 + 50_000 + e)
     obs = setup(sim, sc)
@@ -310,33 +369,50 @@ def run_episode(job):
                    wrong_capture=wrong, vis0=bool(vis0))
     else:
         gt, ctl = _player(home_p)
+        if isinstance(ctl, _Oracle):
+            ctl.sim, ctl.tg = sim, tg
         for _ in range(3):
             obs, _, _ = sim.step(apply_safety_shield_v1(BACKWARD, obs["safety_bits"]))
         own0 = sim.cans_xyz()[tc, :2].copy()
         yaw_prev, turned = sim.robot_pose()[2], 0.0
         ctl.reset()
         used = 0
+        guard = None
+        if use_guard:
+            from robot.can_guard import CanGuard, CanGuardParams
+            guard = CanGuard(CanGuardParams(detour=os.environ.get("CAN_GUARD_DETOUR", "1") != "0"))
         while used < home_steps:
             pos, vis = percept(obs)
             word = code_h0(pos, vis, tg) | (int(obs["safety_bits"]) << 12)
             p = ctl.step(word)
+            why = None
+            if guard is not None:
+                pan, tilt = float(sim.pan), float(sim.tilt)
+                guard.observe(pos, vis, pan, tilt)
+                p, why = guard.filter(p, pos, vis, bool(sim.can_in_pusher().any()))
             x = apply_safety_shield_v1(p, obs["safety_bits"])
             blocked += x != p
             hold = 1
-            if x == p and x in LOCOMOTION:
+            if x == p and x in LOCOMOTION and why is None:
                 hold = min(int(ctl.cycles), home_steps - used)
             for _ in range(hold):
                 obs, _, _ = sim.step(x)
                 yaw = sim.robot_pose()[2]
                 turned += abs(wrap(yaw - yaw_prev))
                 yaw_prev = yaw
+            if guard is not None:
+                guard.move(x, float(hold) if x in LOCOMOTION else 0.0)
             used += hold
         rx, ry, ryaw = sim.robot_pose()
         perr = 100 * math.hypot(rx, ry)
         yerr = abs(math.degrees(wrap(target_yaw(sim.gt()["gt_goals_xy"], tg) - ryaw)))
         own_cm = 100 * float(np.hypot(*(sim.cans_xyz()[tc, :2] - own0)))
         row.update(ok=perr <= TOL_CM and yerr <= TOL_DEG, pos_cm=round(perr, 1), yaw_deg=round(yerr, 1),
-                   own_moved_cm=round(own_cm, 1), turn_rev=round(turned / (2 * math.pi), 2))
+                   own_moved_cm=round(own_cm, 1), turn_rev=round(turned / (2 * math.pi), 2),
+                   guard_fires=int((guard.fired_ahead + guard.fired_side
+                                                                   + guard.fired_pusher + guard.fired_detour))
+                   if guard is not None else 0,
+                   stuck=bool(guard is not None and guard.mode == "stuck"))
     c1 = sim.cans_xyz()[:, :2]
     fm = [100 * float(np.hypot(*(c1[k] - c0[k]))) for k in others]
     row.update(foreign_moved_cm=round(max(fm), 1), blocked=int(blocked))
@@ -371,7 +447,9 @@ def summarize(family, rows):
                    yaw_deg_median=round(float(np.median([r["yaw_deg"] for r in rows])), 1),
                    own_can_moved_rate=round(float(np.mean([r["own_moved_cm"] > 2.0 for r in rows])), 3),
                    turn_rev_median=round(float(np.median(T)), 2), turn_rev_max=round(float(T.max()), 2),
-                   spin_rate=round(float(np.mean(T > 2.0)), 3))
+                   spin_rate=round(float(np.mean(T > 2.0)), 3),
+                   guard_fires_median=float(np.median([r.get("guard_fires", 0) for r in rows])),
+                   stuck_rate=round(float(np.mean([r.get("stuck", False) for r in rows])), 3))
     return out
 
 
@@ -385,13 +463,15 @@ def evaluate(a):
             for pl in players:
                 cap = pl if fam in CAPTURE_FAMILIES else None
                 home = pl if fam in HOME_FAMILIES else None
-                jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec) for e in range(a.episodes)]
+                jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard)
+                        for e in range(a.episodes)]
                 rows = pool.map(run_episode, jobs)
                 s = summarize(fam, rows)
-                print(fam, pl, json.dumps(s), flush=True)
+                print(fam, pl, "can_guard" if a.can_guard else "", json.dumps(s), flush=True)
                 res.append({"kind": "sim_obstacle_eval", "bench": BENCH_VERSION, "family": fam, "player": pl,
                             "encoder": a.encoder, "scene_seed": a.scene_seed, "steps": a.steps,
-                            "home_steps": a.home_steps, "sim": a.spec, "summary": s, "episodes": rows})
+                            "home_steps": a.home_steps, "sim": a.spec, "can_guard": a.can_guard, "summary": s,
+                            "episodes": rows})
     if a.out:
         with Path(a.out).open("a", encoding="utf-8") as f:
             for r in res:
@@ -417,6 +497,7 @@ def main(argv=None):
     ap.add_argument("--procs", type=int, default=4)
     ap.add_argument("--spec", default="sim_s1_v5", choices=list(SIM_SPECS))
     ap.add_argument("--netresearch", default=os.environ.get("NETRESEARCH_ROOT", str(HEXAPUSH.parent / "NetResearch")))
+    ap.add_argument("--can-guard", action="store_true", help="homing players behind robot.can_guard")
     ap.add_argument("--out", default=None, help="append one JSON row per family and player (with per-episode rows)")
     a = ap.parse_args(argv)
     if a.cmd == "scenes":

@@ -1,6 +1,8 @@
 """Client for the overhead camera oracle (robot/overhead_oracle.py --serve, schema overhead_v1): measurement only.
 
-Invariant: nothing from the oracle flows into code v0 / h0, safety bits or the action choice; live_fsm.py only logs it.
+Invariant: nothing from the oracle flows into code v0 / h0, safety bits or the action choice of the capture phase.
+Exception (user 2026-12-13, the home way is a service): live_fsm --home-overhead steers the home phase from the
+oracle's pose and can positions (robot/home_overhead.py). Without that flag live_fsm only logs it.
 Every call has a short timeout and returns None / [] on any failure, so a missing oracle never stops a run.
 
 World frame "raw_goal_b_plus_x" = the simulation's frame: midpoint (0, 0), goal A at (-0.75, 0), goal B at (+0.75, 0),
