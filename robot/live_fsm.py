@@ -274,6 +274,10 @@ def main() -> None:
     ap.add_argument("--capture-pixel-gate", type=float, default=None,
                     help="mit --capture-learned: Pixel-Bit zaehlt nur, wenn der Kopf fuer die Zieldose p >= Wert sagt "
                          "(Farb-Gate, NetResearch-Vorschlag 0.2 nach s18)")
+    ap.add_argument("--capture-pixel-strong", type=int, default=0,
+                    help="Fang auch ohne Kopf-Gate, wenn das Pixel-Bit in mindestens so vielen der letzten "
+                         "--capture-window Schritte steht (nur Gate-Farben); 0 = aus. Q3 Gelb 1797230995: Pixel 55/56 "
+                         "im Schieber, Kopf p>=0.1 nur 2/56 -> nie gefangen. Nachspielen: 8 von 8 ohne neue Fehlfaenge")
     ap.add_argument("--capture-pixel-gate-colors", type=str, default="0 1 2 3",
                     help="Zielfarben, fuer die --capture-pixel-gate gilt (2026-12-13: nur '3' = gelb; Replay v16acy: "
                          "Gate kostet bei rot/gruen/blau 8 von 126 echten Faengen ohne einen Fehlfang zu verhindern)")
@@ -330,6 +334,7 @@ def main() -> None:
         (0 if args.home_only else args.release_steps + nudge_left) + args.home_steps if home is not None else 0)
     capt_run, release_left = 0, args.release_steps
     cip_hist: list[bool] = []  # Lauf 32: Schieber-Bit flackert bei gefangener Dose
+    px_hist: list[bool] = []   # ungegatetes Pixel-Bit fuer --capture-pixel-strong
     capture_failed = False
     mirror_file = args.out_dir / "last_mirror.txt"
     if args.mirror == "alternate":
@@ -544,6 +549,12 @@ def main() -> None:
                 capt_run = capt_run + 1 if (cip and prop == ACTION_STOP) else 0
                 cip_hist = (cip_hist + [cip])[-args.capture_window:]
                 votes = sum(cip_hist)
+                px_hist = (px_hist + [bool((sb >> BIT_CAN_IN_PUSHER) & 1)])[-args.capture_window:]
+                if (args.capture_pixel_strong > 0 and pixel_gate_on and votes < args.capture_votes
+                        and sum(px_hist) >= args.capture_pixel_strong):
+                    print(f"[live_fsm] Pixel-Bit {sum(px_hist)}x in den letzten {len(px_hist)} Schritten "
+                          f"(ohne Kopf-Gate) -> gefangen", flush=True)
+                    votes = args.capture_votes
                 if votes >= args.capture_votes:
                     print(f"[live_fsm] Dose {votes}x in den letzten {len(cip_hist)} Schritten im Schieber -> gefangen")
                     capt_run = args.capture_done
