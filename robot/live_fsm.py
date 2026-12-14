@@ -155,6 +155,15 @@ def timeout_fails(votes: int, last_step: bool, home_without_capture: bool, need_
     return votes == 0 if need_votes is None else votes < need_votes
 
 
+def pixel_strong_fires(px_hist: list[bool], dist_hist: list[int], need: int, max_dist: int = -1) -> bool:
+    """--capture-pixel-strong: Pixel-Bit in mindestens `need` der letzten Schritte. Mit max_dist >= 0 zusaetzlich:
+    das Entfernungsfeld des Codes (dist, Bits 4-5) liegt in jedem dieser Schritte bei hoechstens max_dist.
+    ab2 Gelb 1797270307: Pixel 8/8 bei dist=2, Gelb 0,33 m entfernt -> Fehlfang (Nutzer 2026-12-14)."""
+    if need <= 0 or sum(px_hist) < need:
+        return False
+    return max_dist < 0 or all(dd <= max_dist for dd in dist_hist)
+
+
 def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int, thr: float,
                  pixel_gate: float | None = None, head_needs_pixel: bool = False) -> tuple[bool, bool]:
     """Stimme fuer 'Dose im Schieber' in der Fang-Abstimmung: Pixel-Bit (safety_v2.x) ODER gelernter Kopf.
@@ -280,6 +289,9 @@ def main() -> None:
                     help="Fang auch ohne Kopf-Gate, wenn das Pixel-Bit in mindestens so vielen der letzten "
                          "--capture-window Schritte steht (nur Gate-Farben); 0 = aus. Q3 Gelb 1797230995: Pixel 55/56 "
                          "im Schieber, Kopf p>=0.1 nur 2/56 -> nie gefangen. Nachspielen: 8 von 8 ohne neue Fehlfaenge")
+    ap.add_argument("--capture-pixel-strong-maxdist", type=int, default=-1,
+                    help="mit --capture-pixel-strong: nur wenn das Code-Entfernungsfeld in allen Schritten des Fensters "
+                         "<= Wert ist (Dose nah); -1 = aus. Nachspielen: 1 haelt alle echten Faenge, blockt ab2-Gelb")
     ap.add_argument("--capture-head-needs-pixel", action="store_true",
                     help="Kopf-Stimme (p >= thr) zaehlt fuer Gate-Farben nur mit Pixel-Bit (h4 Gelb, h6 Gruen: Kopf allein "
                          "meldete den Fang 16-26 cm vor der Dose). Nachspielen: Fehlfaenge G 2->1, Y 3->0")
@@ -340,6 +352,7 @@ def main() -> None:
     capt_run, release_left = 0, args.release_steps
     cip_hist: list[bool] = []  # Lauf 32: Schieber-Bit flackert bei gefangener Dose
     px_hist: list[bool] = []   # ungegatetes Pixel-Bit fuer --capture-pixel-strong
+    dist_hist: list[int] = []  # Code-Entfernungsfeld fuer --capture-pixel-strong-maxdist
     capture_failed = False
     mirror_file = args.out_dir / "last_mirror.txt"
     if args.mirror == "alternate":
@@ -556,8 +569,10 @@ def main() -> None:
                 cip_hist = (cip_hist + [cip])[-args.capture_window:]
                 votes = sum(cip_hist)
                 px_hist = (px_hist + [bool((sb >> BIT_CAN_IN_PUSHER) & 1)])[-args.capture_window:]
-                if (args.capture_pixel_strong > 0 and pixel_gate_on and votes < args.capture_votes
-                        and sum(px_hist) >= args.capture_pixel_strong):
+                dist_hist = (dist_hist + [(code >> 4) & 3])[-args.capture_window:]
+                if (pixel_gate_on and votes < args.capture_votes
+                        and pixel_strong_fires(px_hist, dist_hist, args.capture_pixel_strong,
+                                               args.capture_pixel_strong_maxdist)):
                     print(f"[live_fsm] Pixel-Bit {sum(px_hist)}x in den letzten {len(px_hist)} Schritten "
                           f"(ohne Kopf-Gate) -> gefangen", flush=True)
                     votes = args.capture_votes

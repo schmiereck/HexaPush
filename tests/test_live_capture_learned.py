@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from robot.live_fsm import capture_vote, timeout_fails
+from robot.live_fsm import capture_vote, pixel_strong_fires, timeout_fails
 
 
 def test_pixel_bit_alone_still_votes():
@@ -69,3 +69,13 @@ def test_head_vote_needs_pixel_when_requested():
     assert capture_vote(False, p, 3, 0.5, 0.1) == (True, True)
     assert capture_vote(False, p, 3, 0.5, 0.1, head_needs_pixel=True) == (False, False)
     assert capture_vote(True, p, 3, 0.5, 0.1, head_needs_pixel=True) == (True, True)
+
+
+def test_pixel_strong_needs_near_distance_when_requested():
+    px = [True] * 8
+    assert pixel_strong_fires(px, [2] * 8, 8)                       # ohne Entfernungsbedingung wie bisher
+    assert not pixel_strong_fires(px, [2] * 8, 8, max_dist=1)       # ab2 Gelb: dist=2 -> kein Fang
+    assert not pixel_strong_fires(px, [0] * 7 + [2], 8, max_dist=1)  # ein ferner Schritt reicht zum Blocken
+    assert pixel_strong_fires(px, [0, 1] * 4, 8, max_dist=1)
+    assert not pixel_strong_fires([True] * 7 + [False], [0] * 8, 8, max_dist=1)
+    assert not pixel_strong_fires(px, [0] * 8, 0, max_dist=1)       # Regel aus
