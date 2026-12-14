@@ -171,6 +171,29 @@ def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int,
     return pixel or learned, learned
 
 
+TABLE_HALF_XY = (0.75, 0.40)   # Bande innen (robot/overhead_oracle.py: 1.50 x 0.80 m)
+
+
+def nudge_room_m(state: dict | None, target_can: int, ahead_m: float = 0.13) -> float | None:
+    """Freier Weg (m) vom Dosenmittelpunkt bis zur Bande in Fahrtrichtung, aus dem Deckenkamera-Zustand.
+
+    Dose: cans_xy[target_can], sonst geschaetzt ahead_m vor dem Roboter. None ohne gueltige Pose.
+    f09 Lauf 4 (task6_1797195995): Dose 9 cm vor der Bande, Nachschieben drueckte sie lange an die Bande."""
+    if not state or state.get("robot_xy_yaw") is None or not state.get("gt_valid"):
+        return None
+    x, y, yaw = (float(v) for v in state["robot_xy_yaw"])
+    cx, cy = x + ahead_m * math.cos(yaw), y + ahead_m * math.sin(yaw)
+    cans, valid = state.get("cans_xy") or [], state.get("cans_valid") or []
+    if target_can < len(cans) and target_can < len(valid) and valid[target_can] and cans[target_can] is not None:
+        cx, cy = (float(v) for v in cans[target_can])
+    dx, dy = math.cos(yaw), math.sin(yaw)
+    room = float("inf")
+    for c, d, half in ((cx, dx, TABLE_HALF_XY[0]), (cy, dy, TABLE_HALF_XY[1])):
+        if abs(d) > 1e-9:
+            room = min(room, ((half if d > 0 else -half) - c) / d)
+    return max(room, 0.0)
+
+
 def connect_policy_server(port: int, start: bool, wait_sec: float = 90.0) -> tuple[Any, subprocess.Popen | None]:
     proc = None
     if start:
@@ -232,6 +255,9 @@ def main() -> None:
                     help="FORWARD-Schritte direkt nach dem Fang, bevor losgelassen wird (nur Farben aus --nudge-colors). "
                          "Live f01 Lauf 4: Gelb meldete den Fang schon an der Schieberkante (18 cm statt <= 16 cm)")
     ap.add_argument("--nudge-colors", type=str, default="3", help="Zielfarben fuer --nudge-steps, z. B. '3' = gelb")
+    ap.add_argument("--nudge-wall-m", type=float, default=0.12,
+                    help="kein Nachschieben, wenn die Dose (Deckenkamera, --overhead) in Fahrtrichtung naeher als so "
+                         "viele m an der Bande steht (Nutzer 2026-12-14); 0 = aus")
     ap.add_argument("--capture-window", type=int, default=8, help="Fenster (Schritte) fuer --capture-votes")
     ap.add_argument("--capture-votes", type=int, default=3,
                     help="so oft 'Dose im Schieber' im Fenster = gefangen (Lauf 32: Bit flackerte 109-118 bei gefangener Dose)")
@@ -527,6 +553,11 @@ def main() -> None:
                     print(f"[live_fsm] Dose nach {args.steps} Schritten nicht gefangen -> kein Heimweg, Ende")
                     capture_failed = True
                 elif capt_run >= args.capture_done or step + 1 == args.steps:
+                    if nudge_left > 0 and capt_run >= args.capture_done and overhead is not None and args.nudge_wall_m > 0:
+                        room = nudge_room_m(overhead.state(), args.task // 2)
+                        if room is not None and room < args.nudge_wall_m:
+                            print(f"[live_fsm] Kein Nachschieben: Dose {room * 100:.0f} cm vor der Bande", flush=True)
+                            nudge_left = 0
                     if nudge_left > 0 and capt_run >= args.capture_done:
                         print(f"[live_fsm] Nachschieben: {nudge_left}x FORWARD, damit die Dose ganz im Schieber sitzt",
                               flush=True)

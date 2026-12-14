@@ -47,3 +47,18 @@ def test_timeout_capture_rule():
     # nur am letzten Schritt, und --home-without-capture hat Vorrang
     assert timeout_fails(0, False, False, 3) is False
     assert timeout_fails(0, True, True, 3) is False
+
+
+def test_nudge_room_measures_the_way_to_the_rail_in_driving_direction():
+    import math
+    from robot.live_fsm import nudge_room_m
+    st = {"gt_valid": True, "robot_xy_yaw": [-0.63, -0.15, math.pi], "cans_xy": [None, None, None, [-0.66, -0.13]],
+          "cans_valid": [False, False, False, True]}
+    assert abs(nudge_room_m(st, 3) - 0.09) < 1e-6          # f09 Lauf 4: Dose 9 cm vor der Bande
+    st["robot_xy_yaw"] = [-0.63, -0.15, 0.0]                 # von der Bande weg: viel Platz
+    assert nudge_room_m(st, 3) > 1.0
+    st["cans_valid"][3] = False                              # Dose nicht gesehen: 13 cm vor dem Roboter
+    st["robot_xy_yaw"] = [0.0, 0.20, math.pi / 2]
+    assert abs(nudge_room_m(st, 3) - 0.07) < 1e-6
+    assert nudge_room_m({"gt_valid": False, "robot_xy_yaw": [0, 0, 0]}, 3) is None
+    assert nudge_room_m(None, 3) is None
