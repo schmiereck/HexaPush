@@ -62,3 +62,10 @@ def test_nudge_room_measures_the_way_to_the_rail_in_driving_direction():
     assert abs(nudge_room_m(st, 3) - 0.07) < 1e-6
     assert nudge_room_m({"gt_valid": False, "robot_xy_yaw": [0, 0, 0]}, 3) is None
     assert nudge_room_m(None, 3) is None
+
+
+def test_head_vote_needs_pixel_when_requested():
+    p = np.array([0.0, 0.0, 0.0, 0.9])
+    assert capture_vote(False, p, 3, 0.5, 0.1) == (True, True)
+    assert capture_vote(False, p, 3, 0.5, 0.1, head_needs_pixel=True) == (False, False)
+    assert capture_vote(True, p, 3, 0.5, 0.1, head_needs_pixel=True) == (True, True)

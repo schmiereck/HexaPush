@@ -156,7 +156,7 @@ def timeout_fails(votes: int, last_step: bool, home_without_capture: bool, need_
 
 
 def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int, thr: float,
-                 pixel_gate: float | None = None) -> tuple[bool, bool]:
+                 pixel_gate: float | None = None, head_needs_pixel: bool = False) -> tuple[bool, bool]:
     """Stimme fuer 'Dose im Schieber' in der Fang-Abstimmung: Pixel-Bit (safety_v2.x) ODER gelernter Kopf.
 
     Wirkt nur auf den Phasenwechsel Fang -> Heimweg in live_fsm; die Sicherheitsbits und damit die Eingabe der
@@ -165,6 +165,8 @@ def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int,
     zaehlt nur, wenn der Kopf fuer die Zieldose p >= pixel_gate sagt. Ohne Kopf-Ausgabe wirkt das Gate nicht.
     """
     learned = bool(learned_p is not None and float(learned_p[target_can]) >= thr)
+    if head_needs_pixel:   # h4 Gelb / h6 Gruen: Kopf allein fing 16-26 cm vor der Dose
+        learned = learned and bool(pixel_cip)
     pixel = bool(pixel_cip)
     if pixel_gate is not None and learned_p is not None:
         pixel = pixel and float(learned_p[target_can]) >= pixel_gate
@@ -278,6 +280,9 @@ def main() -> None:
                     help="Fang auch ohne Kopf-Gate, wenn das Pixel-Bit in mindestens so vielen der letzten "
                          "--capture-window Schritte steht (nur Gate-Farben); 0 = aus. Q3 Gelb 1797230995: Pixel 55/56 "
                          "im Schieber, Kopf p>=0.1 nur 2/56 -> nie gefangen. Nachspielen: 8 von 8 ohne neue Fehlfaenge")
+    ap.add_argument("--capture-head-needs-pixel", action="store_true",
+                    help="Kopf-Stimme (p >= thr) zaehlt fuer Gate-Farben nur mit Pixel-Bit (h4 Gelb, h6 Gruen: Kopf allein "
+                         "meldete den Fang 16-26 cm vor der Dose). Nachspielen: Fehlfaenge G 2->1, Y 3->0")
     ap.add_argument("--capture-pixel-gate-colors", type=str, default="0 1 2 3",
                     help="Zielfarben, fuer die --capture-pixel-gate gilt (2026-12-13: nur '3' = gelb; Replay v16acy: "
                          "Gate kostet bei rot/gruen/blau 8 von 126 echten Faengen ohne einen Fehlfang zu verhindern)")
@@ -545,7 +550,8 @@ def main() -> None:
             if phase == "capture" and home is not None:
                 cip, learned_vote = capture_vote(bool((sb >> BIT_CAN_IN_PUSHER) & 1), learned_p, args.task // 2,
                                                  learned_thr if learned_thr is not None else 1.0,
-                                                 args.capture_pixel_gate if (args.capture_learned and pixel_gate_on) else None)
+                                                 args.capture_pixel_gate if (args.capture_learned and pixel_gate_on) else None,
+                                                 head_needs_pixel=args.capture_head_needs_pixel and pixel_gate_on)
                 capt_run = capt_run + 1 if (cip and prop == ACTION_STOP) else 0
                 cip_hist = (cip_hist + [cip])[-args.capture_window:]
                 votes = sum(cip_hist)
