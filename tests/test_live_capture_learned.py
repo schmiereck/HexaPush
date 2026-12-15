@@ -2,7 +2,8 @@
 
 import numpy as np
 
-from robot.live_fsm import capture_vote, pixel_strong_fires, timeout_fails
+from robot.live_fsm import capture_stop_run, capture_vote, creep_instead_of_stop, pixel_strong_fires, timeout_fails
+from sim.safety_detector import ACTION_FORWARD, ACTION_STOP
 
 
 def test_pixel_bit_alone_still_votes():
@@ -79,3 +80,20 @@ def test_pixel_strong_needs_near_distance_when_requested():
     assert pixel_strong_fires(px, [0, 1] * 4, 8, max_dist=1)
     assert not pixel_strong_fires([True] * 7 + [False], [0] * 8, 8, max_dist=1)
     assert not pixel_strong_fires(px, [0] * 8, 0, max_dist=1)       # Regel aus
+
+
+def test_creep_instead_of_stop_only_when_near_and_unconfirmed():
+    near, mid, gone = 0x009, 0x019, 0x008                           # vis=1 dist0 / vis=1 dist1 / vis=0
+    assert creep_instead_of_stop(ACTION_STOP, 0, 3, near, 4)         # vq2 Gelb: STOP bei 0,24 m
+    assert not creep_instead_of_stop(ACTION_STOP, 0, 3, near, 0)     # Budget aufgebraucht / aus
+    assert not creep_instead_of_stop(ACTION_FORWARD, 0, 3, near, 4)  # FSM faehrt ohnehin
+    assert not creep_instead_of_stop(ACTION_STOP, 3, 3, near, 4)     # Fang bestaetigt
+    assert not creep_instead_of_stop(ACTION_STOP, 0, 3, mid, 4)      # Dose noch nicht ganz nah
+    assert not creep_instead_of_stop(ACTION_STOP, 0, 3, gone, 4)     # Dose nicht sichtbar
+
+
+def test_creep_stop_does_not_count_as_capture():
+    assert capture_stop_run(0, True, ACTION_STOP, False) == 1         # alter Weg: STOP + Pixel = Fang
+    assert capture_stop_run(0, True, ACTION_STOP, True) == 0          # vq3 Gelb: STOP wird zu FORWARD, kein Fang
+    assert capture_stop_run(2, True, ACTION_FORWARD, False) == 0
+    assert capture_stop_run(0, False, ACTION_STOP, False) == 0

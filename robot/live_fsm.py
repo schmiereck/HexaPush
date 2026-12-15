@@ -164,6 +164,19 @@ def pixel_strong_fires(px_hist: list[bool], dist_hist: list[int], need: int, max
     return max_dist < 0 or all(dd <= max_dist for dd in dist_hist)
 
 
+def creep_instead_of_stop(prop: int, votes: int, need: int, code: int, left: int) -> bool:
+    """--capture-creep: FSM will im Fang STOP, aber noch kein bestaetigter Fang und Zieldose 'ganz nah'
+    (dist-Bin 0 = r < 0,235 m) -> stattdessen FORWARD. vq2 Gelb 1797353435: STOP bei 0,24 m, danach
+    Pixel-Fehlfang (Nutzer 2026-12-15)."""
+    return left > 0 and prop == ACTION_STOP and votes < need and bool(code & 1) and ((code >> 4) & 3) == 0
+
+
+def capture_stop_run(run: int, cip: bool, prop: int, creep: bool) -> int:
+    """Zaehler fuer 'FSM STOP und Dose im Schieber' (--capture-done). Ein STOP, den --capture-creep durch FORWARD
+    ersetzt, zaehlt nicht: vq3 Gelb 1797356522 STOP bei 0,23 m + Pixel-Bit galt sofort als Fang (Nutzer 2026-12-15)."""
+    return run + 1 if (cip and prop == ACTION_STOP and not creep) else 0
+
+
 def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int, thr: float,
                  pixel_gate: float | None = None, head_needs_pixel: bool = False) -> tuple[bool, bool]:
     """Stimme fuer 'Dose im Schieber' in der Fang-Abstimmung: Pixel-Bit (safety_v2.x) ODER gelernter Kopf.
@@ -292,6 +305,9 @@ def main() -> None:
     ap.add_argument("--capture-pixel-strong-maxdist", type=int, default=-1,
                     help="mit --capture-pixel-strong: nur wenn das Code-Entfernungsfeld in allen Schritten des Fensters "
                          "<= Wert ist (Dose nah); -1 = aus. Nachspielen: 1 haelt alle echten Faenge, blockt ab2-Gelb")
+    ap.add_argument("--capture-creep", type=int, default=0,
+                    help="Fang: statt STOP hoechstens so oft FORWARD, solange kein Fang bestaetigt ist und die "
+                         "Zieldose im dist-Bin 0 liegt; 0 = aus (vq2 Gelb: STOP bei 0,24 m -> Fehlfang)")
     ap.add_argument("--capture-head-needs-pixel", action="store_true",
                     help="Kopf-Stimme (p >= thr) zaehlt fuer Gate-Farben nur mit Pixel-Bit (h4 Gelb, h6 Gruen: Kopf allein "
                          "meldete den Fang 16-26 cm vor der Dose). Nachspielen: Fehlfaenge G 2->1, Y 3->0")
@@ -347,6 +363,7 @@ def main() -> None:
     nudge_colors = {int(t) for t in args.nudge_colors.replace(",", " ").split()}
     pixel_gate_on = (args.task // 2) in {int(t) for t in args.capture_pixel_gate_colors.replace(",", " ").split()}
     nudge_left = args.nudge_steps if (args.task // 2) in nudge_colors else 0
+    creep_left = args.capture_creep
     total_steps = (0 if args.home_only else args.steps) + (
         (0 if args.home_only else args.release_steps + nudge_left) + args.home_steps if home is not None else 0)
     capt_run, release_left = 0, args.release_steps
@@ -565,9 +582,10 @@ def main() -> None:
                                                  learned_thr if learned_thr is not None else 1.0,
                                                  args.capture_pixel_gate if (args.capture_learned and pixel_gate_on) else None,
                                                  head_needs_pixel=args.capture_head_needs_pixel and pixel_gate_on)
-                capt_run = capt_run + 1 if (cip and prop == ACTION_STOP) else 0
                 cip_hist = (cip_hist + [cip])[-args.capture_window:]
                 votes = sum(cip_hist)
+                creep = creep_instead_of_stop(prop, votes, args.capture_votes, code, creep_left)
+                capt_run = capture_stop_run(capt_run, cip, prop, creep)
                 px_hist = (px_hist + [bool((sb >> BIT_CAN_IN_PUSHER) & 1)])[-args.capture_window:]
                 dist_hist = (dist_hist + [(code >> 4) & 3])[-args.capture_window:]
                 if (pixel_gate_on and votes < args.capture_votes
@@ -579,6 +597,11 @@ def main() -> None:
                 if votes >= args.capture_votes:
                     print(f"[live_fsm] Dose {votes}x in den letzten {len(cip_hist)} Schritten im Schieber -> gefangen")
                     capt_run = args.capture_done
+                if creep and capt_run < args.capture_done:
+                    act = apply_safety_shield_v1(ACTION_FORWARD, sb)
+                    creep_left -= 1
+                    print(f"[live_fsm] Fang nicht bestaetigt, Dose nah -> FORWARD statt STOP (noch {creep_left})",
+                          flush=True)
                 if capt_run < args.capture_done and timeout_fails(
                         votes, step + 1 == args.steps, args.home_without_capture,
                         args.capture_votes if args.no_timeout_capture else None):
