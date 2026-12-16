@@ -2,7 +2,8 @@
 
 import numpy as np
 
-from robot.live_fsm import capture_stop_run, capture_vote, creep_instead_of_stop, pixel_strong_fires, timeout_fails
+from robot.live_fsm import (capture_stop_run, capture_vote, creep_instead_of_stop, head_votes_fire, pixel_strong_fires,
+                             timeout_fails)
 from sim.safety_detector import ACTION_FORWARD, ACTION_STOP
 
 
@@ -97,3 +98,14 @@ def test_creep_stop_does_not_count_as_capture():
     assert capture_stop_run(0, True, ACTION_STOP, True) == 0          # vq3 Gelb: STOP wird zu FORWARD, kein Fang
     assert capture_stop_run(2, True, ACTION_FORWARD, False) == 0
     assert capture_stop_run(0, False, ACTION_STOP, False) == 0
+
+
+def test_head_votes_fire_without_pixel():
+    # vc1 Gelb 1797404508: Kopf p 0,80/0,72 in zwei Schritten, Pixel-Bit aus -> mit 2 Kopf-Stimmen gefangen
+    assert head_votes_fire([False, False, True, True], 2)
+    assert not head_votes_fire([False, False, False, True], 2)
+
+
+def test_head_votes_off_by_default():
+    assert not head_votes_fire([True] * 8, 0)
+    assert not head_votes_fire([], 2)

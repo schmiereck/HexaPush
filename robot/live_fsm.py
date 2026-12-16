@@ -164,6 +164,14 @@ def pixel_strong_fires(px_hist: list[bool], dist_hist: list[int], need: int, max
     return max_dist < 0 or all(dd <= max_dist for dd in dist_hist)
 
 
+def head_votes_fire(head_hist: list[bool], need: int) -> bool:
+    """--capture-head-votes: Fang, wenn der gelernte Kopf allein (p >= thr, ohne Pixel-Bit) in mindestens `need`
+    der letzten --capture-window Schritte die Zieldose im Schieber sieht; need <= 0 = aus. vs4 Gelb 1797368656 /
+    vc1 Gelb 1797404508: Kopf p 0,96/0,84 bzw. 0,80/0,72, Pixel-Bit aus -> Fang 9 bzw. 14 Schritte zu spaet.
+    Nachspielen 171 Gate-Episoden: kein neuer Fehlfang (Nutzer 2026-12-16, Variante c)."""
+    return need > 0 and sum(head_hist) >= need
+
+
 def creep_instead_of_stop(prop: int, votes: int, need: int, code: int, left: int) -> bool:
     """--capture-creep: FSM will im Fang STOP, aber noch kein bestaetigter Fang und Zieldose 'ganz nah'
     (dist-Bin 0 = r < 0,235 m) -> stattdessen FORWARD. vq2 Gelb 1797353435: STOP bei 0,24 m, danach
@@ -308,6 +316,9 @@ def main() -> None:
     ap.add_argument("--capture-creep", type=int, default=0,
                     help="Fang: statt STOP hoechstens so oft FORWARD, solange kein Fang bestaetigt ist und die "
                          "Zieldose im dist-Bin 0 liegt; 0 = aus (vq2 Gelb: STOP bei 0,24 m -> Fehlfang)")
+    ap.add_argument("--capture-head-votes", type=int, default=0,
+                    help="Fang auch, wenn der Kopf allein (p >= thr, ohne Pixel-Bit) in so vielen der letzten "
+                         "--capture-window Schritte stimmt; 0 = aus. vs4/vc1 Gelb: Kopf sicher, Pixel aus -> Fang spaet")
     ap.add_argument("--capture-head-needs-pixel", action="store_true",
                     help="Kopf-Stimme (p >= thr) zaehlt fuer Gate-Farben nur mit Pixel-Bit (h4 Gelb, h6 Gruen: Kopf allein "
                          "meldete den Fang 16-26 cm vor der Dose). Nachspielen: Fehlfaenge G 2->1, Y 3->0")
@@ -370,6 +381,7 @@ def main() -> None:
     cip_hist: list[bool] = []  # Lauf 32: Schieber-Bit flackert bei gefangener Dose
     px_hist: list[bool] = []   # ungegatetes Pixel-Bit fuer --capture-pixel-strong
     dist_hist: list[int] = []  # Code-Entfernungsfeld fuer --capture-pixel-strong-maxdist
+    head_hist: list[bool] = []  # Kopf allein (ohne Pixel-Bit) fuer --capture-head-votes
     capture_failed = False
     mirror_file = args.out_dir / "last_mirror.txt"
     if args.mirror == "alternate":
@@ -594,6 +606,13 @@ def main() -> None:
                     print(f"[live_fsm] Pixel-Bit {sum(px_hist)}x in den letzten {len(px_hist)} Schritten "
                           f"(ohne Kopf-Gate) -> gefangen", flush=True)
                     votes = args.capture_votes
+                head_hist = (head_hist + [bool(learned_p is not None and learned_thr is not None
+                                               and float(learned_p[args.task // 2]) >= learned_thr)]
+                             )[-args.capture_window:]
+                if votes < args.capture_votes and head_votes_fire(head_hist, args.capture_head_votes):
+                    print(f"[live_fsm] Kopf {sum(head_hist)}x in den letzten {len(head_hist)} Schritten "
+                          f"(ohne Pixel-Bit) -> gefangen", flush=True)
+                    votes = args.capture_votes
                 if votes >= args.capture_votes:
                     print(f"[live_fsm] Dose {votes}x in den letzten {len(cip_hist)} Schritten im Schieber -> gefangen")
                     capt_run = args.capture_done
@@ -774,6 +793,7 @@ def main() -> None:
         capture_learned=np.asarray(bool(args.capture_learned)),
         cip_encoder=np.asarray(args.cip_encoder or ""),
         capture_pixel_gate=np.asarray(args.capture_pixel_gate if args.capture_pixel_gate is not None else np.nan, np.float32),
+        capture_head_votes=np.asarray(args.capture_head_votes, np.int16),
     )
     snaps = gt.finish() if gt is not None else []
     if overhead is not None and snaps:
