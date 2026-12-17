@@ -64,7 +64,9 @@ class _Base:
         if not st.pose_valid:
             return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="localize")
         self.cool = max(0, self.cool - 1)
-        if (self.looking == 0 and self.cool == 0 and st.sigma_pos > p.look_sigma
+        # while walking at a target in view the body-frame bearing steers, not the world pose: no look there
+        world = self.phase not in ("capture", "detour", "search", "localize") or st.can_age_steps[self.tc] > 0
+        if (world and self.looking == 0 and self.cool == 0 and st.sigma_pos > p.look_sigma
                 and st.steps_since_goal_fix >= p.look_after):
             self.looking = p.look_max
         if self.looking and st.steps_since_goal_fix == 0:
@@ -84,7 +86,9 @@ class _Base:
         pos = np.asarray(st.pose_xy_yaw[:2])
         if self.wp is not None and math.hypot(*(self.wp - pos)) < p.wp_tol_m:
             self.wp = None
-        tgt = self.wp if self.wp is not None else np.asarray(goal_xy, float)
+        if self.wp is not None:                        # keep a waypoint until reached or given up (E1 escape)
+            return self.wp, "detour"
+        tgt = np.asarray(goal_xy, float)
         best = None
         for k in locked:
             if not st.can_known[k]:
@@ -95,15 +99,42 @@ class _Base:
                 if best is None or t < best[0]:
                     best = (t, c)
         if best is None:
-            return tgt, ("detour" if self.wp is not None else "direct")
+            return tgt, "direct"
         c = best[1]
+        wp = self._waypoint(st, pos, tgt, c, locked)
+        if wp is None:
+            return tgt, "direct"
+        self.wp = wp
+        return wp, "detour"
+
+    def _blocked(self, st, a, b, locked) -> int:
+        n = 0
+        for k in locked:
+            if st.can_known[k]:
+                d, t = _seg_dist(st.cans_world_xy[k], a, b)
+                n += d < self.p.clear_m and 0.0 < t < 1.0 and math.hypot(*(st.cans_world_xy[k] - a)) > 0.08
+        return n
+
+    def _waypoint(self, st, pos, tgt, c, locked):
+        """Beside can c, both sides and two distances; a point squeezed by the table limits too close to c is dropped
+        (as HomeOverhead._waypoint); the one with the fewest cans on its two legs wins, the far side of c first."""
+        p = self.p
         line = tgt - pos
         n = np.array([-line[1], line[0]]) / max(np.hypot(*line), 1e-9)
         side = 1.0 if np.dot(c - pos, n) < 0 else -1.0
-        wp = c + side * p.detour_m * n
-        wp = np.array([np.clip(wp[0], -p.limit_x, p.limit_x), np.clip(wp[1], -p.limit_y, p.limit_y)])
-        self.wp = wp
-        return wp, "detour"
+        best = None
+        for s_ in (side, -side):
+            for dm in (p.detour_m, p.detour_m + 0.08):
+                w = c + s_ * dm * n
+                w = np.array([np.clip(w[0], -p.limit_x, p.limit_x), np.clip(w[1], -p.limit_y, p.limit_y)])
+                if math.hypot(*(w - c)) < p.clear_m:
+                    continue
+                bad = self._blocked(st, pos, w, locked) + self._blocked(st, w, tgt, locked)
+                if best is None or bad < best[0]:
+                    best = (bad, w)
+            if best is not None and best[0] == 0:
+                break
+        return None if best is None else best[1]
 
     def _home(self, st: E3aState, locked: list[int]) -> Subgoal:
         p = self.p
@@ -131,6 +162,23 @@ class _Base:
             return Subgoal(to_body(st.pose_xy_yaw, c), tol_pos_m=0.0, maul_freigabe=self.tc, phase_tag="capture")
         return Subgoal(to_body(st.pose_xy_yaw, pt), maul_freigabe=MAUL_NONE, phase_tag="detour")
 
+    def _align(self, st: E3aState, goal_xy) -> Subgoal | None:
+        """Walk round to the far side of the can (seen from goal_xy) first, so it is pushed straight at goal_xy."""
+        p = self.p
+        c, g = st.cans_world_xy[self.tc], np.asarray(goal_xy, float)
+        u = (c - g) / max(np.hypot(*(c - g)), 1e-9)
+        r = np.asarray(st.pose_xy_yaw[:2]) - c
+        ang = math.degrees(math.acos(float(np.clip(np.dot(r, u) / max(np.hypot(*r), 1e-9), -1, 1))))
+        if ang <= p.behind_ok_deg + (30.0 if self.phase == "capture" else 0.0):    # hysteresis: no capture/align flip
+            return None
+        self.phase = "align_behind"
+        behind = c + p.behind_m * u
+        behind = np.array([np.clip(behind[0], -p.limit_x, p.limit_x), np.clip(behind[1], -p.limit_y, p.limit_y)])
+        if math.hypot(*(behind - c)) < 0.12:           # no room behind the can on the table: take it as it comes
+            return None
+        pt, _ = self._route(st, behind, list(range(4)))
+        return Subgoal(to_body(st.pose_xy_yaw, pt), maul_freigabe=MAUL_NONE, phase_tag="align_behind")
+
     def _captured(self, cs: CaptureState) -> bool:
         return bool(cs.pixel_target_in_pusher)
 
@@ -155,7 +203,7 @@ class SingleCanToGoal(_Base):
                 return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
             else:
                 if self.push_to_goal:
-                    sg = self._align(st)
+                    sg = self._align(st, st.goals_world_xy[self.tg])
                     if sg is not None:
                         return sg
                 self.phase = "capture"
@@ -173,19 +221,6 @@ class SingleCanToGoal(_Base):
                 return Subgoal(np.array([-0.10, 0.0]), tol_pos_m=0.0, reverse_ok=True, phase_tag="release")
             self.phase = "home"
         return self._home(st, all_cans)
-
-    def _align(self, st: E3aState) -> Subgoal | None:
-        p = self.p
-        c, g = st.cans_world_xy[self.tc], st.goals_world_xy[self.tg]
-        u = (c - g) / max(np.hypot(*(c - g)), 1e-9)
-        r = np.asarray(st.pose_xy_yaw[:2]) - c
-        ang = math.degrees(math.acos(float(np.clip(np.dot(r, u) / max(np.hypot(*r), 1e-9), -1, 1))))
-        if ang <= p.behind_ok_deg:
-            return None
-        self.phase = "align_behind"
-        behind = c + p.behind_m * u
-        pt, _ = self._route(st, behind, list(range(4)))
-        return Subgoal(to_body(st.pose_xy_yaw, pt), maul_freigabe=MAUL_NONE, phase_tag="align_behind")
 
 
 class PushToPoint(_Base):
@@ -221,6 +256,9 @@ class PushToPoint(_Base):
         if not st.can_known[self.tc]:
             self.phase = "search"
             return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
+        sg = self._align(st, self.point)
+        if sg is not None:
+            return sg
         self.phase = "capture"
         return self._capture(st, cs)
 

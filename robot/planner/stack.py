@@ -51,6 +51,11 @@ class PlannerStack:
         return a
 
     def executed(self, a: int, cycles: float = 1.0) -> None:
+        """a: the action E0 let through (ego-motion for E3a; a blocked walk feeds E1's stall escape)."""
+        if self.last is not None:
+            self.e1.executed(self.last[2], a)
+            if self.e1.escape:
+                self.expert.wp = None                  # give up the waypoint, as HomeOverhead
         self.pf.move(a, cycles if a in LOCOMOTION else 0.0)
 
 

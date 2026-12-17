@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, MAUL_NONE, TURN_LEFT, TURN_RIGHT, CaptureState,
+from .contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, MAUL_NONE, STOP, TURN_LEFT, TURN_RIGHT, CaptureState,
                         E3aState, Subgoal)
 
 FRONT = 0.085
@@ -38,14 +38,53 @@ class VetoParams:
     sweep_front_m: float = 0.24
     pusher_x: float = 0.10
     pusher_y: float = 0.06
+    back_x: float = 0.06        # a locked can closer than FRONT + back_x ahead: step back; farther: turn away from it
+    stall_n: int = 6            # this many vetoes in a row (ping-pong) ...
+    escape_n: int = 3           # ... then this many turns away from the nearest locked can (SPEC 7.4.3 escape)
+    e0_stall: int = 3           # this many walking proposals in a row turned into STOP by E0 (wall_near) ...
 
 
 class Veto:
     def __init__(self, params: VetoParams | None = None):
         self.p = params or VetoParams()
-        self.fired = {"leg": 0, "corridor": 0, "sweep": 0}
+        self.fired = {"leg": 0, "corridor": 0, "sweep": 0, "escape": 0}
+        self.in_row = 0
+        self.e0_row = 0
+        self.escape: list[int] = []
+        self._sg = None
+
+    def executed(self, proposed: int, done: int) -> None:
+        """What E0 let through. ... then leave the spot: back off, turn away from the subgoal, walk two steps
+        (as HomeOverhead: lamp glare read as wall_near turned every FORWARD into STOP; TURN/BACKWARD always pass)."""
+        if proposed in (FORWARD, ARC_LEFT, ARC_RIGHT) and done == STOP and not self.escape:
+            self.e0_row += 1
+        else:
+            self.e0_row = 0
+        if self.e0_row >= self.p.e0_stall and self._sg is not None:
+            self.e0_row = 0
+            gx, gy = self._sg.subgoal_body_xy
+            turn = TURN_RIGHT if math.atan2(gy, gx) > 0 else TURN_LEFT
+            self.escape = [BACKWARD, turn, turn, FORWARD, FORWARD]
+            self.fired["escape"] += 1
 
     def filter(self, a: int, sg: Subgoal, st: E3aState, cs: CaptureState) -> tuple[int, str | None]:
+        self._sg = sg
+        if self.escape and not sg.hold_stop:
+            b, why = self._filter(self.escape.pop(0), sg, st, cs)
+            return b, why or "escape"
+        b, why = self._filter(a, sg, st, cs)
+        self.in_row = self.in_row + 1 if why is not None else 0
+        if self.in_row >= self.p.stall_n:              # E1 ping-pong: turn away from the nearest locked can
+            self.in_row = 0
+            rel = st.cans_body()
+            ks = [k for k in range(4) if st.can_known[k] and k != sg.maul_freigabe]
+            if ks:
+                k = min(ks, key=lambda k: math.hypot(*rel[k]))
+                self.escape = [TURN_RIGHT if rel[k][1] > 0 else TURN_LEFT] * self.p.escape_n
+                self.fired["escape"] += 1
+        return b, why
+
+    def _filter(self, a: int, sg: Subgoal, st: E3aState, cs: CaptureState) -> tuple[int, str | None]:
         p = self.p
         rel = st.cans_body()
         known = np.asarray(st.can_known, bool)
@@ -71,6 +110,8 @@ class Veto:
                 x, y = rel[k]
                 if FRONT < x < FRONT + p.corr_x and abs(y) < p.corr_y:
                     self.fired["corridor"] += 1
+                    if x > FRONT + p.back_x and not cs.pixel_any_in_pusher:
+                        return (TURN_RIGHT if y > 0 else TURN_LEFT), "corridor"
                     return BACKWARD, "corridor"
             if released == MAUL_NONE and cs.pixel_any_in_pusher:
                 self.fired["corridor"] += 1
