@@ -38,6 +38,8 @@ class VetoParams:
     sweep_front_m: float = 0.24
     pusher_x: float = 0.10
     pusher_y: float = 0.06
+    free_x: float = 0.24        # a turn with a can straight ahead (x < free_x, |y| < free_y) swings the pusher wires
+    free_y: float = 0.08        # through it: step back first (HomeOverhead 'free'; sim home_own: own can swept on turns)
     back_x: float = 0.06        # a locked can closer than FRONT + back_x ahead: step back; farther: turn away from it
     stall_n: int = 6            # this many vetoes in a row (ping-pong) ...
     escape_n: int = 3           # ... then this many turns away from the nearest locked can (SPEC 7.4.3 escape)
@@ -124,7 +126,8 @@ class Veto:
                     continue
                 x, y = rel[k]
                 r = math.hypot(x, y)
-                if r < p.sweep_m or (x > -0.02 and sgn * y > 0 and r < p.sweep_front_m):
+                if (r < p.sweep_m or (x > -0.02 and sgn * y > 0 and r < p.sweep_front_m)
+                        or (k != released and 0.0 < x < p.free_x and abs(y) < p.free_y)):
                     near.append((r, x))
             if near:
                 self.fired["sweep"] += 1

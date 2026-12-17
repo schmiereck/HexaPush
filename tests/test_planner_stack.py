@@ -5,7 +5,7 @@ import numpy as np
 from robot.planner.contracts import (ARC_LEFT, BACKWARD, FORWARD, LOOK_GOAL_B, LOOK_HOME, LOOK_LEFT, LOOK_SCAN, STOP,
                                      TURN_LEFT, TURN_RIGHT, CaptureState, E3aState, Subgoal)
 from robot.planner.e1_veto import Veto
-from robot.planner.e2_compass import Compass
+from robot.planner.e2_compass import Compass, CompassParams
 from robot.planner.e3b_experts import PushToPoint, SingleCanToGoal
 from robot.planner.stack import PlannerStack
 from robot.target_memory import GOALS_XY, PoseFilter
@@ -35,8 +35,13 @@ def test_e2_ignores_phase_tag():
     assert len(set(a)) == 1
 
 
-def test_e2_looks_with_the_head_then_returns_it():
-    e2 = Compass()
+def test_e2_looks_with_the_body_by_default():
+    st = _st(pose=(0.0, 0.0, math.radians(-30)))            # goal B at +30 deg: turn, the head stays home
+    assert Compass().step(Subgoal(np.zeros(2), look_target=LOOK_GOAL_B), st) == TURN_LEFT
+
+
+def test_e2_head_look_option_pans_then_returns_it():
+    e2 = Compass(CompassParams(look_head=True))
     st = _st(pose=(0.0, 0.0, math.radians(-30)))            # goal B (+0.75, 0) at +30 deg
     assert e2.step(Subgoal(np.zeros(2), look_target=LOOK_GOAL_B), st) == LOOK_LEFT
     st.head_pan_deg = 30.0
@@ -75,6 +80,12 @@ def test_e1_sweep_steps_away_before_turning():
     a, why = v.filter(TURN_LEFT, Subgoal(np.zeros(2)), st, CaptureState())
     assert why == "sweep" and a == BACKWARD
     assert v.filter(TURN_RIGHT, Subgoal(np.zeros(2)), _st(), CaptureState())[1] is None
+
+
+def test_e1_no_turn_with_a_can_straight_ahead():
+    st = _st(cans=[[0.21, 0.01], [-0.5, 0.3], [0.5, -0.3], [-0.5, -0.3]])
+    a, why = Veto().filter(TURN_LEFT, Subgoal(np.zeros(2)), st, CaptureState())
+    assert why == "sweep" and a == BACKWARD
 
 
 def test_e1_carried_released_can_is_no_obstacle():

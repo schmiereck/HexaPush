@@ -36,7 +36,7 @@ class ExpertParams:
     behind_ok_deg: float = 60.0
     release_steps: int = 3
     home_tol_m: float = 0.06
-    home_tol_deg: float = 12.0
+    home_tol_deg: float = 8.0       # sim 40 ep.: 12 -> 8 deg lifts home ok 0.30 -> 0.42 (scatter)
     push_tol_m: float = 0.10
     limit_x: float = 0.45          # waypoints stay clear of rails and goal posts
     limit_y: float = 0.22

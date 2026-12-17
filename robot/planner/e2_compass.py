@@ -27,7 +27,7 @@ class CompassParams:
     arc_deg: float = 10.0
     pan_max_deg: float = 45.0      # look by panning only this far; beyond, turn the body
     pan_step_deg: float = 15.0
-    look_head: bool = True         # False: look by turning the body only
+    look_head: bool = False        # True: pan the head (v17t bearings are camera-relative under pan: off by default)
 
 
 class Compass:
