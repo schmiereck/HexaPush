@@ -1,0 +1,76 @@
+"""E2: task-free waypoint and look compass (SPEC v0.3 §7.4.1). Subgoal + E3aState -> one action of actions_v1.
+
+Order per step:
+    hold_stop                    STOP
+    look_target goal A/B / scan  pan the head towards the goal's expected bearing (LOOK_LEFT/RIGHT, 15 deg each, no gait
+                                 drift) while it is within the pan range, else turn the body; scan turns on the spot
+    head not home                LOOK_HOME before walking (the encoder's percept is best straight ahead)
+    reverse_ok and target behind BACKWARD
+    at the point                 turn to target_yaw (by the camera's own bearing of goal A/B when the expert asked to face
+                                 it and it is in the image), else STOP
+    else                         bearing > turn_deg: TURN; > arc_deg: ARC; else FORWARD
+phase_tag is never read.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from .contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, LOOK_GOAL_A, LOOK_GOAL_B, LOOK_HOME, LOOK_LEFT,
+                        LOOK_NONE, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, TURN_RIGHT, E3aState, Subgoal, to_body)
+
+
+@dataclass
+class CompassParams:
+    turn_deg: float = 25.0
+    arc_deg: float = 10.0
+    pan_max_deg: float = 45.0      # look by panning only this far; beyond, turn the body
+    pan_step_deg: float = 15.0
+    look_head: bool = True         # False: look by turning the body only
+
+
+class Compass:
+    def __init__(self, params: CompassParams | None = None):
+        self.p = params or CompassParams()
+
+    def step(self, sg: Subgoal, st: E3aState) -> int:
+        p = self.p
+        if sg.hold_stop:
+            return STOP
+        pan = st.head_pan_deg
+        if sg.look_target in (LOOK_GOAL_A, LOOK_GOAL_B, LOOK_SCAN):
+            if sg.look_target == LOOK_SCAN:
+                return TURN_LEFT
+            g = st.goals_world_xy[sg.look_target - LOOK_GOAL_A]
+            gb = to_body(st.pose_xy_yaw, g)
+            b = math.degrees(math.atan2(gb[1], gb[0]))
+            if p.look_head and abs(b) <= p.pan_max_deg + p.pan_step_deg / 2:
+                if b - pan > p.pan_step_deg / 2:
+                    return LOOK_LEFT
+                if b - pan < -p.pan_step_deg / 2:
+                    return LOOK_RIGHT
+                return STOP                 # head on the goal: wait one frame for the fix
+            return TURN_LEFT if b > 0 else TURN_RIGHT
+        if abs(pan) > 1.0:
+            return LOOK_HOME
+        dx, dy = float(sg.subgoal_body_xy[0]), float(sg.subgoal_body_xy[1])
+        d = math.hypot(dx, dy)
+        b = math.degrees(math.atan2(dy, dx))
+        if sg.reverse_ok and dx < 0 and abs(dy) < max(0.05, 0.5 * abs(dx)):
+            return BACKWARD if d > sg.tol_pos_m else STOP
+        if d <= sg.tol_pos_m:
+            if math.isnan(sg.target_yaw_body_rad):
+                return STOP
+            e = math.degrees(sg.target_yaw_body_rad)
+            if abs(e) <= math.degrees(sg.tol_yaw_rad):
+                return STOP
+            return TURN_LEFT if e > 0 else TURN_RIGHT
+        if abs(b) > p.turn_deg:
+            return TURN_LEFT if b > 0 else TURN_RIGHT
+        if abs(b) > p.arc_deg:
+            return ARC_LEFT if b > 0 else ARC_RIGHT
+        return FORWARD
+
+
+__all__ = ["Compass", "CompassParams", "LOOK_NONE"]

@@ -388,8 +388,46 @@ class _E3aHome:
         self.pf.move(a, cycles)
 
 
+class _Stack:
+    """SPEC v0.3 planner stack (robot.planner): PoseFilter (E3a) -> expert (E3b) -> E2 -> E1, then the E0 shield here.
+    Players stack / stackgt (expert 1, SingleCanToGoal without pushing: today's task: capture, release, home).
+    The pose filter starts from the truth plus the capture-phase error measured offline (as _E3aHome). In the sim the
+    pusher pixel bit is the simulation's can_in_pusher (there is no learned cip head here)."""
+    cycles = 1
+
+    def __init__(self):
+        self.tg, self.spec, self.seed, self.sim, self.task = 0, "sim_s1_v6", 0, None, 0
+
+    def reset(self, phase=None):
+        from robot.planner.e3b_experts import SingleCanToGoal
+        from robot.planner.stack import PlannerStack
+        from robot.target_memory import PoseFilter, PoseParams
+        from sim.hexapush_sim import MOTION, MOTION_V5
+        motion = MOTION_V5 if self.spec in ("sim_s1_v5", "sim_s1_v6") else MOTION
+        rng = np.random.default_rng(self.seed)
+        x, y, th = self.sim.robot_pose()
+        init = [x + rng.normal(0, 0.07), y + rng.normal(0, 0.07), th + math.radians(rng.normal(0, 10.0))]
+        pf = PoseFilter(PoseParams(motion=motion), init=init, init_sd=(0.07, 10.0))
+        pf.anchored = True
+        ex = SingleCanToGoal(self.task)
+        if phase:
+            ex.phase = phase
+        self.stack = PlannerStack(ex, pf)
+
+    def act(self, pos, vis, obs):
+        from robot.planner.contracts import CaptureState
+        cip = self.sim.can_in_pusher()
+        cs = CaptureState(pixel_target_in_pusher=bool(cip[self.task // 2]), pixel_any_in_pusher=bool(cip.any()))
+        return self.stack.step(pos, vis, float(obs["head_pan_deg"]), cs, float(obs["head_tilt_deg"]))
+
+    def move(self, a, cycles):
+        self.stack.executed(a, cycles)
+
+
 def _player(player):
     from netresearch.hexa_code import FSM
+    if player in ("stack", "stackgt"):
+        return player == "stackgt", _Stack()
     if player == "oracle":
         return True, _Oracle()
     if player == "overhead":
@@ -438,15 +476,23 @@ def run_episode(job):
     touch, blocked = 0, 0
     if family in CAPTURE_FAMILIES:
         gt, ctl = _player(cap_p)
+        stk = isinstance(ctl, _Stack)
+        if stk:
+            ctl.sim, ctl.task, ctl.spec, ctl.seed = sim, sc["task"], spec, seed * 100_000 + e
         ctl.reset()
         t_hit, wrong, vis0 = None, False, None
         for t in range(steps):
-            pos, vis = percept(obs)
+            pos, vis = percept_rng(obs) if stk else percept(obs)
             if vis0 is None:
                 vis0 = bool(vis[tc] > 0.5)
-            word = code_v0(pos, vis, float(obs["head_pan_deg"]), tc, tg) | (int(obs["safety_bits"]) << 12)
-            p = ctl.step(word)
+            if stk:
+                p = ctl.act(pos, vis, obs)
+            else:
+                word = code_v0(pos, vis, float(obs["head_pan_deg"]), tc, tg) | (int(obs["safety_bits"]) << 12)
+                p = ctl.step(word)
             x = apply_safety_shield_v1(p, obs["safety_bits"])
+            if stk:
+                ctl.move(x, 1.0)
             blocked += x != p
             before, cb = sim.cans_xyz()[tc, :2].copy(), bool(sim.can_in_pusher()[tc])
             obs, done, _ = sim.step(x)
@@ -467,11 +513,15 @@ def run_episode(job):
             ctl.sim, ctl.tg = sim, tg
         if isinstance(ctl, _E3aHome):
             ctl.spec, ctl.seed = spec, seed * 100_000 + e
-        e3a = isinstance(ctl, _E3aHome)
+        if isinstance(ctl, _Stack):
+            ctl.sim, ctl.task, ctl.spec, ctl.seed = sim, sc["task"], spec, seed * 100_000 + e
+        e3a = isinstance(ctl, (_E3aHome, _Stack))
         if e3a:                       # live, E3a runs through capture and release: it sees the release
-            ctl.reset()
+            ctl.reset("release") if isinstance(ctl, _Stack) else ctl.reset()
         for _ in range(3):
-            if e3a:
+            if isinstance(ctl, _Stack):
+                ctl.act(*percept_rng(obs), obs)      # the expert's release phase: 3 x BACKWARD, as the bench
+            elif e3a:
                 ctl.pf.observe(*percept_rng(obs))
             obs, _, _ = sim.step(apply_safety_shield_v1(BACKWARD, obs["safety_bits"]))
             if e3a:
@@ -488,7 +538,7 @@ def run_episode(job):
         while used < home_steps:
             pos, vis = percept_rng(obs) if e3a else percept(obs)
             word = code_h0(pos, vis, tg) | (int(obs["safety_bits"]) << 12)
-            p = ctl.act(pos, vis) if e3a else ctl.step(word)
+            p = ctl.act(pos, vis, obs) if isinstance(ctl, _Stack) else ctl.act(pos, vis) if e3a else ctl.step(word)
             why = None
             if guard is not None:
                 pan, tilt = float(sim.pan), float(sim.tilt)
@@ -506,7 +556,7 @@ def run_episode(job):
                 yaw_prev = yaw
             if guard is not None:
                 guard.move(x, float(hold) if x in LOCOMOTION else 0.0)
-            if isinstance(ctl, _E3aHome):
+            if e3a:
                 ctl.move(x, float(hold) if x in LOCOMOTION else 0.0)
             used += hold
         rx, ry, ryaw = sim.robot_pose()
@@ -519,6 +569,12 @@ def run_episode(job):
                                                                    + guard.fired_pusher + guard.fired_detour))
                    if guard is not None else 0,
                    stuck=bool(guard is not None and guard.mode == "stuck"))
+        if isinstance(ctl, _Stack):
+            ex, ey, eyaw = ctl.stack.pf.pose
+            f = ctl.stack.e1.fired
+            row.update(e3a_pose_cm=round(100 * math.hypot(ex - rx, ey - ry), 1), e3a_looks=0,
+                       e3a_yaw_deg=round(abs(math.degrees(wrap(eyaw - ryaw))), 1),
+                       e1_fires=int(sum(f.values())))
         if isinstance(ctl, _E3aHome):
             ex, ey, eyaw = ctl.pf.pose
             row.update(e3a_pose_cm=round(100 * math.hypot(ex - rx, ey - ry), 1), e3a_looks=int(ctl.looks),
