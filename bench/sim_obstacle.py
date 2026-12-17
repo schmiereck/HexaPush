@@ -395,8 +395,10 @@ class _Stack:
     pusher pixel bit is the simulation's can_in_pusher (there is no learned cip head here)."""
     cycles = 1
 
-    def __init__(self):
+    def __init__(self, variant=""):
         self.tg, self.spec, self.seed, self.sim, self.task = 0, "sim_s1_v6", 0, None, 0
+        self.variant = variant          # ablations: _nolook (no look phases), _noe1 (E1 passes everything),
+        # _headlook (look by panning the head: v17t bearings are camera-relative under pan, 1x sim / ~0.5x live)
 
     def reset(self, phase=None):
         from robot.planner.e3b_experts import SingleCanToGoal
@@ -409,10 +411,19 @@ class _Stack:
         init = [x + rng.normal(0, 0.07), y + rng.normal(0, 0.07), th + math.radians(rng.normal(0, 10.0))]
         pf = PoseFilter(PoseParams(motion=motion), init=init, init_sd=(0.07, 10.0))
         pf.anchored = True
-        ex = SingleCanToGoal(self.task)
+        from robot.planner.e1_veto import Veto, VetoParams
+        from robot.planner.e3b_experts import ExpertParams
+        ep = ExpertParams(look_sigma=99.0) if "_nolook" in self.variant else ExpertParams()
+        if "_tol" in self.variant:                     # e.g. _tol8: home_face tolerance in degrees
+            ep.home_tol_deg = float(self.variant.split("_tol")[1].split("_")[0])
+        ex = SingleCanToGoal(self.task, ep)
         if phase:
             ex.phase = phase
-        self.stack = PlannerStack(ex, pf)
+        veto = Veto(VetoParams(leg_x=0, corr_x=0, sweep_m=0, sweep_front_m=0, stall_n=10**9)) \
+            if "_noe1" in self.variant else None
+        from robot.planner.e2_compass import Compass, CompassParams
+        compass = Compass(CompassParams(look_head="_headlook" in self.variant))
+        self.stack = PlannerStack(ex, pf, compass=compass, veto=veto)
 
     def act(self, pos, vis, obs):
         from robot.planner.contracts import CaptureState
@@ -426,8 +437,9 @@ class _Stack:
 
 def _player(player):
     from netresearch.hexa_code import FSM
-    if player in ("stack", "stackgt"):
-        return player == "stackgt", _Stack()
+    if player.startswith(("stack", "stackgt")):
+        base = "stackgt" if player.startswith("stackgt") else "stack"
+        return base == "stackgt", _Stack(player[len(base):])
     if player == "oracle":
         return True, _Oracle()
     if player == "overhead":
