@@ -310,12 +310,87 @@ class _Overhead(_Oracle):
         return self.ctl.step((float(x), float(y), float(yaw)), cans)
 
 
+class _E3aHome:
+    """Onboard homing without the overhead camera (SPEC v0.3 expert 1, home part): robot.target_memory.PoseFilter
+    (E3a baseline: steps + goal fixes, unknown start heading) feeds robot.home_overhead.HomeOverhead with its estimated
+    pose and can map instead of the truth. look=True adds the look_target 'goal' rule: when the pose sd exceeds
+    look_sigma and no goal was fixed for look_after steps, turn on the spot towards the nearer goal's expected bearing
+    (at most look_max steps) until a fix is taken."""
+    cycles = 1
+
+    def __init__(self, look=False, look_sigma=0.10, look_after=8, look_max=8, cooldown=12, can_fix=False):
+        self.look, self.look_sigma, self.look_after, self.look_max = look, look_sigma, look_after, look_max
+        self.can_fix = can_fix
+        self.carry_sd, self.seed = (0.07, 10.0), 0
+        self.cooldown = cooldown
+        self.tg, self.spec = 0, "sim_s1_v5"
+
+    def reset(self):
+        from robot.home_overhead import HomeOverhead
+        from robot.target_memory import PoseFilter, PoseParams
+        from sim.hexapush_sim import MOTION, MOTION_V5
+        motion = MOTION_V5 if self.spec in ("sim_s1_v5", "sim_s1_v6") else MOTION
+        # The home families start right after a capture; live, E3a has been running since the episode start and hands
+        # over its pose with the error measured offline (tools/e3a_eval.py, held-out vh12-vt04, capture phase:
+        # ~5-7 cm / ~10 deg median). So the filter starts at the true pose plus such an error (per-episode seed),
+        # with that error as its covariance; carry_sd=None starts it lost (12 heading hypotheses near the midpoint).
+        init, sd = None, (0.02, 3.0)
+        if self.carry_sd is not None:
+            rng = np.random.default_rng(self.seed)
+            x, y, th = self.sim.robot_pose()
+            m, dg = self.carry_sd
+            init = [x + rng.normal(0, m), y + rng.normal(0, m), th + math.radians(rng.normal(0, dg))]
+            sd = self.carry_sd
+        self.pf = PoseFilter(PoseParams(motion=motion, can_fix=self.can_fix), init=init, init_sd=sd)
+        self.pf.anchored = True if init is not None else self.pf.anchored
+        self.ctl = HomeOverhead(self.tg)
+        self.since_fix, self.looking, self.looks, self.fixes0, self.cool = 0, 0, 0, 0, 0
+
+    def act(self, pos, vis):
+        pf = self.pf
+        pf.observe(pos, vis)
+        self.since_fix = 0 if pf.fixes > self.fixes0 else self.since_fix + 1
+        self.fixes0 = pf.fixes
+        self.cool = max(0, self.cool - 1)
+        if (self.look and self.looking == 0 and self.cool == 0 and pf.pose_valid and pf.sigma > self.look_sigma
+                and self.since_fix >= self.look_after):
+            self.looking = self.look_max
+        if self.looking and self.since_fix == 0:
+            self.looking, self.cool = 0, self.cooldown
+        if self.looking:
+            if self.looking == 1:
+                self.cool = self.cooldown
+            self.looking -= 1
+            self.looks += 1
+            from robot.target_memory import GOALS_XY
+            x, y, th = pf.pose
+            b = [math.atan2(gy - y, gx - x) - th for gx, gy in GOALS_XY]
+            b = [(v + math.pi) % (2 * math.pi) - math.pi for v in b]
+            e = min(b, key=abs)
+            if abs(math.degrees(e)) > 12.0:
+                return 3 if e > 0 else 4          # TURN_LEFT / TURN_RIGHT
+            return STOP
+        if not pf.pose_valid:                      # unanchored: turn until a goal fixes the pose
+            return 3
+        known = pf.cans_known()
+        cans = [tuple(map(float, c)) if known[k] else None for k, c in enumerate(pf.cans_world())]
+        x, y, th = pf.pose
+        return self.ctl.step((float(x), float(y), float(th)), cans)
+
+    def move(self, a, cycles):
+        self.pf.move(a, cycles)
+
+
 def _player(player):
     from netresearch.hexa_code import FSM
     if player == "oracle":
         return True, _Oracle()
     if player == "overhead":
         return True, _Overhead()
+    if player.startswith("e3a"):     # e3a[gt][_look][_canfix][_lost]
+        h = _E3aHome(look="_look" in player, can_fix="_canfix" in player)
+        h.carry_sd = None if "_lost" in player else h.carry_sd
+        return player.startswith("e3agt"), h
     kind, path = player.split(":", 1)
     assert kind in ("fsm", "fsmgt"), player
     return kind == "fsmgt", FSM(path)
@@ -369,8 +444,10 @@ def run_episode(job):
                    wrong_capture=wrong, vis0=bool(vis0))
     else:
         gt, ctl = _player(home_p)
-        if isinstance(ctl, _Oracle):
+        if isinstance(ctl, (_Oracle, _E3aHome)):
             ctl.sim, ctl.tg = sim, tg
+        if isinstance(ctl, _E3aHome):
+            ctl.spec, ctl.seed = spec, seed * 100_000 + e
         for _ in range(3):
             obs, _, _ = sim.step(apply_safety_shield_v1(BACKWARD, obs["safety_bits"]))
         own0 = sim.cans_xyz()[tc, :2].copy()
@@ -384,7 +461,7 @@ def run_episode(job):
         while used < home_steps:
             pos, vis = percept(obs)
             word = code_h0(pos, vis, tg) | (int(obs["safety_bits"]) << 12)
-            p = ctl.step(word)
+            p = ctl.act(pos, vis) if isinstance(ctl, _E3aHome) else ctl.step(word)
             why = None
             if guard is not None:
                 pan, tilt = float(sim.pan), float(sim.tilt)
@@ -402,6 +479,8 @@ def run_episode(job):
                 yaw_prev = yaw
             if guard is not None:
                 guard.move(x, float(hold) if x in LOCOMOTION else 0.0)
+            if isinstance(ctl, _E3aHome):
+                ctl.move(x, float(hold) if x in LOCOMOTION else 0.0)
             used += hold
         rx, ry, ryaw = sim.robot_pose()
         perr = 100 * math.hypot(rx, ry)
@@ -413,6 +492,10 @@ def run_episode(job):
                                                                    + guard.fired_pusher + guard.fired_detour))
                    if guard is not None else 0,
                    stuck=bool(guard is not None and guard.mode == "stuck"))
+        if isinstance(ctl, _E3aHome):
+            ex, ey, eyaw = ctl.pf.pose
+            row.update(e3a_pose_cm=round(100 * math.hypot(ex - rx, ey - ry), 1), e3a_looks=int(ctl.looks),
+                       e3a_yaw_deg=round(abs(math.degrees(wrap(eyaw - ryaw))), 1))
     c1 = sim.cans_xyz()[:, :2]
     fm = [100 * float(np.hypot(*(c1[k] - c0[k]))) for k in others]
     row.update(foreign_moved_cm=round(max(fm), 1), blocked=int(blocked))
@@ -450,6 +533,10 @@ def summarize(family, rows):
                    spin_rate=round(float(np.mean(T > 2.0)), 3),
                    guard_fires_median=float(np.median([r.get("guard_fires", 0) for r in rows])),
                    stuck_rate=round(float(np.mean([r.get("stuck", False) for r in rows])), 3))
+        if "e3a_pose_cm" in rows[0]:
+            out.update(e3a_pose_cm_median=round(float(np.median([r["e3a_pose_cm"] for r in rows])), 1),
+                       e3a_yaw_deg_median=round(float(np.median([r["e3a_yaw_deg"] for r in rows])), 1),
+                       e3a_looks_mean=round(float(np.mean([r["e3a_looks"] for r in rows])), 1))
     return out
 
 

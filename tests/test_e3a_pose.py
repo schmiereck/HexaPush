@@ -90,3 +90,21 @@ def test_lost_pose_is_widened_and_relocalised():
         pf.observe(*_percept(true))
     assert pf.relocalised >= 1
     assert math.hypot(*(pf.pose[:2] - true[:2])) < 0.08
+
+
+def test_mapped_can_corrects_pose_when_enabled():
+    from robot.target_memory import PoseParams
+    true = np.array([0.0, 0.0, 0.0])
+    can = {1: (0.45, 0.10)}
+    errs = {}
+    for can_fix in (False, True):
+        pf = PoseFilter(PoseParams(can_fix=can_fix), init=true)
+        for _ in range(4):                       # map the can while the pose is right
+            pf.observe(*_percept(true, goals=(), cans=can))
+        pf.hyps[0].m = np.array([0.06, -0.05, 0.0])   # then the pose slips (e.g. blocked at a rail)
+        pf.hyps[0].P = np.diag([0.08 ** 2, 0.08 ** 2, math.radians(5) ** 2])
+        for _ in range(6):
+            pf.observe(*_percept(true, goals=(), cans=can))
+        errs[can_fix] = math.hypot(*pf.pose[:2])
+    assert errs[False] > 0.07                    # without: the slip stays
+    assert errs[True] < 0.7 * errs[False]        # with: one can (2 of 3 dof) pulls it a good part back

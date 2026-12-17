@@ -277,6 +277,9 @@ def _wrap(a: float) -> float:
 
 @dataclass
 class PoseParams:
+    # ego-motion per action and gait cycle (forward m, left m, yaw deg); None = MOTION_LIVE (the real robot). The
+    # simulation passes its own table (sim.hexapush_sim.MOTION_V5).
+    motion: dict | None = None
     # process noise per gait cycle; overhead 2026-12-16 (last 120 runs): forward sd ~1 cm, yaw sd 3 deg (5 deg turns)
     q_pos: float = 0.012
     q_pos_rel: float = 0.3      # plus this share of the commanded step length
@@ -302,6 +305,11 @@ class PoseParams:
     can_hit: float = 1.0
     can_miss: float = 0.05      # per step without a sighting (slow fade, cans rarely move unless pushed)
     can_on: float = 1.0
+    # cans as landmarks (SLAM-lite): a can mapped with conf >= can_fix_conf, outside the pusher, that is seen again near
+    # its mapped place corrects the pose like a goal, with can_fix_scale x the goal noise (it may have been pushed)
+    can_fix: bool = False
+    can_fix_conf: float = 3.0
+    can_fix_scale: float = 2.0
 
 
 class _Hyp:
@@ -375,7 +383,7 @@ class PoseFilter:
     # -- predict ----------------------------------------------------------------------------------------------------
     def move(self, action: int, cycles: float = 1.0) -> None:
         p = self.p
-        fwd, left, dyaw = MOTION_LIVE.get(int(action), (0.0, 0.0, 0.0))
+        fwd, left, dyaw = (p.motion or MOTION_LIVE).get(int(action), (0.0, 0.0, 0.0))
         fwd, left, dyaw = fwd * cycles, left * cycles, math.radians(dyaw * cycles)
         qp = (p.q_pos * cycles + p.q_pos_rel * math.hypot(fwd, left)) ** 2
         qy = (math.radians(p.q_yaw_deg) * cycles + p.q_yaw_rel * abs(dyaw)) ** 2
@@ -409,6 +417,14 @@ class PoseFilter:
             for g in range(2):
                 if vis[4 + g] > p.vis_min:
                     self._fix(GOALS_XY[g], pos[4 + g])
+            if p.can_fix and self.anchored:
+                body = self.cans_body()
+                for k in range(4):
+                    bx, by = body[k]
+                    in_pusher = 0 < bx - FRONT < PUSHER_DEPTH + 0.03 and abs(by) < PUSHER_HALF_W + 0.03
+                    if (vis[k] > p.vis_min and self.can_seen[k] and self.can_conf[k] >= p.can_fix_conf
+                            and not in_pusher and float(np.hypot(*(pos[k] - body[k]))) < p.can_gate):
+                        self._fix(self.can_xy[k], pos[k], p.can_fix_scale, count=False)
             if len(self.hyps) > 1:
                 self._prune()
         x, y, yaw = self.pose
@@ -430,13 +446,13 @@ class PoseFilter:
                 self.can_conf[k] = max(0.0, self.can_conf[k] - p.can_miss)
         self.cans_body_prev = self.cans_body()
 
-    def _fix(self, goal_xy, rel) -> None:
+    def _fix(self, goal_xy, rel, scale: float = 1.0, count: bool = True) -> None:
         p = self.p
         r_m = float(math.hypot(*rel))
         if r_m < 0.05:
             return
         z = np.array([r_m, math.atan2(rel[1], rel[0])])
-        R = np.diag([(p.r_range + p.r_range_rel * r_m) ** 2, math.radians(p.r_bear_deg) ** 2])
+        R = np.diag([(p.r_range + p.r_range_rel * r_m) ** 2, math.radians(p.r_bear_deg) ** 2]) * scale ** 2
         used = False
         for h in self.hyps:
             x, y, th = h.m
@@ -459,6 +475,8 @@ class PoseFilter:
             h.P = (np.eye(3) - K @ H) @ h.P
             h.logw += -0.5 * d2 - 0.5 * math.log(np.linalg.det(2 * math.pi * S))
             used = True
+        if not count:
+            return
         if used:
             self.fixes += 1
             self.rejects_in_row = 0
