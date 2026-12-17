@@ -1,6 +1,6 @@
-# HexaPush — Gemeinsame Spezifikation (`SPEC v0.3.1`)
+# HexaPush — Gemeinsame Spezifikation (`SPEC v0.3.2`)
 
-Version: `0.3.1` (`Subgoal.reverse_ok` in §7.3 ergänzt für gerades Rückwärts-Lösen ohne 180°-Wende; aufbauend auf `0.3.0`: hierarchischer Planer-Vertrag `E3a / E3b → E2 / E1` oberhalb von `safety_v2.8`, checkpoint-unabhängiger `E3aInput` inkl. `vis_logit`, `NDB=20`-`dist_probs` und optionalem `128-d`-Latent, `E3aState` mit anisotroper `3×3`-Pose- und `2×2`-Dosen-Kovarianz sowie Nahfeld-/Farbrauschmodell, `CaptureState` + austauschbarer `Subgoal`-Vertrag mit `maul_freigabe` & `wand_schieben_ok` sowie lecksicheres `overhead_v1`-Offline-Prüfprotokoll; `0.2.6` / `safety_v2.8`, reale `sim_s1_v5`- & `MOTION_LIVE`-Gangkinematik, eingefrorene 12-Bit-Portcodes `code_v0`/`h0`, 64-Zustands-FSM-Exporte `.npz`, Deckenkamera-Orakel `overhead_v1` und Hindernis-Benchmark `sim_obstacle`).  
+Version: `0.3.2` (Kopf-Pan-Befund in §7.2 festgeschrieben: `head_pan_deg` ist der kommandierte Winkel — real live `~0,6 ×` Befehl laut `overhead_v1`-Kopfmarker über `531` Episoden; `v17*`-Peilungen sind unter Pan kamerarelativ, Übergangsregel `|head_pan_deg| < 7,5°` für `E3a`-Fixes, Zielbild analytische Kamera→Körper-Rotation nach N2; aufbauend auf `0.3.1` mit `Subgoal.reverse_ok` und `0.3.0`: hierarchischer Planer-Vertrag `E3a / E3b → E2 / E1` oberhalb von `safety_v2.8`, `0.2.6` / `safety_v2.8`, `sim_s1_v5`/`MOTION_LIVE`, eingefrorene 12-Bit-Portcodes `code_v0`/`h0`, `overhead_v1` und `sim_obstacle`).  
 Änderungen an Schnittstellen oder Codes erhöhen die Versionsnummer und werden über ACC abgestimmt. Bestehende Port-Codes (`code_v0`, `h0`) werden niemals nachträglich umgedeutet; Erweiterungen erhalten eigene Versionsnamen (`code_v1`, `h1`, `e3a_v1`, `subgoal_v1`).
 
 ---
@@ -198,7 +198,7 @@ Für den Ausbau über den Einzel-Reflex (`code_v0` / `h0`) hinaus gilt über `He
 | `dist_probs` | `float32[6, 20]` | Volle Wahrscheinlichkeitsverteilung über die `NDB = 20` log-skalierten Distanz-Bins (`ln(0.08 m) .. ln(2.00 m)`, `hexa_percept.DB_C`) |
 | `any_p`, `any_d` | `float32[12]` | Farbunabhängige Dosen-Belegungswahrscheinlichkeit und Distanz in `NAB = 12` Kamerasektoren (`-36°..+36°`, `6°`-Raster; Körperpeilung = Bin-Mitte `+ head_pan_deg`) |
 | `latent` *(optional)* | `float32[128]` | Eingefrorener `128-d` `Tanh`-Encoder-Latent `h` (nur für gelernte `E3a`-/ `E1`-Varianten; geometrische Baseline nutzt ihn nicht) |
-| `head_pan_deg`, `head_tilt_deg` | `float32` | Aktueller Kopfwinkel (`Up_Down_Min = 180 PWM` $\approx -9.93^\circ$ fest) |
+| `head_pan_deg`, `head_tilt_deg` | `float32` | **Kommandierter** Kopfwinkel (`Up_Down_Min = 180 PWM` $\approx -9.93^\circ$ fest). **Hardware-Hinweis:** Am echten RaspClaws dreht der Kopf live nur ca. **`0,6 × head_pan_deg`** (Median über `531` `overhead_v1`-Episoden: `-30° → -17°`, `-15° → -8°`, `+15° → +8,7°`, `+30° → +19,8°`) |
 | `prev_action_id` | `int` (`0..13`) | Nach Frame `t - 1` tatsächlich ausgeführte Aktion (`13` = Episodenstart vor erstem Schritt) |
 | `prev_amount_cycles` | `float32` | Gehaltene Gangzyklen von `prev_action_id` (Standard `1.0` für Bewegung, `0.0` für Kopf/`STOP`) |
 
@@ -206,6 +206,7 @@ Für den Ausbau über den Einzel-Reflex (`code_v0` / `h0`) hinaus gilt über `He
 - **Verbindliche Modellierungsregeln für `E3a`:**
   1. **Farb- und abstandsabhängiges anisotropes Messrauschen:** Polare Unsicherheit `(\sigma_r, \sigma_\theta)` wird in kartesische `2×2`-Kovarianzen rotiert. Im Mittel-/Fernfeld (`r >= 0.22 m`) trägt die unterschiedliche Peilungsschärfe der Farben Rechnung (R/G/B typisch `6–8°`, Gelb `8–10°`); **im Nahfeld (`r < 0.22 m`) muss `\sigma_\theta` stark aufgeweitet werden (`>= 25–35°`)**, da Einzelbild-Peilungen dicht vor dem Schieber einbrechen (z. B. `vh10`: Mitte gemeldet bei real `-42°`) und dort die Odometrie-Fortschreibung führen muss.
   2. **Ortsinvarianz (keine hart codierten Ecken-Masken):** `E3a` darf **keine** weltortsabhängigen Sonderregeln für bestimmte Hintergrundstellen (wie z. B. eine spezielle Tischecke) enthalten, damit echte Dosen an jedem Tischort gleichberechtigt erkannt werden. Zulässig und erwünscht sind ausschließlich **physikalische Arena-Invarianten**: bekannte Tor-Landmarken `(-0.75, 0.0)` / `(+0.75, 0.0)`, die Tischgrenze `|x_world| <= 0.75 m`, `|y_world| <= 0.40 m` (unter Berücksichtigung der `2×2`-Kovarianz, wodurch Hintergrundflecken *außerhalb* der Bande bei Parallaxe/Annäherung natürlich herausfallen) sowie gegenseitiger Mindestabstand zweier Dosen (`>= 0.075 m`, `clash`-Auflösung).
+  3. **Kopf-Pan-Gate (Übergangsregel für `v17*`):** Da `v17*`-Encoder fast ausschließlich auf `pan = 0°` trainiert wurden (`59.656 / 61.891` Live-Frames) und Peilungen unter Kopf-Pan kamerarelativ ausgeben (`Fehler ≈ -0,9 × real_pan`), akzeptiert `E3a` (`E3aB1` und `PlannerStack`) Tor- und Dosen-Fixes standardmäßig nur bei **`|head_pan_deg| < 7.5°`** (Odometrie-Predict läuft weiter). Saubere Zielarchitektur nach N2: Encoder-Vorhersage im **Kamerarahmen** + exakte analytische Rotation um den kalibrierten Ist-Kopfwinkel (`gt_head_pan_tilt_deg` im Training).
 
 #### Ausgang pro Regelschritt `t` (`E3aState`)
 
