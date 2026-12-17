@@ -1,6 +1,6 @@
-# HexaPush — Gemeinsame Spezifikation (`SPEC v0.3.0`)
+# HexaPush — Gemeinsame Spezifikation (`SPEC v0.3.1`)
 
-Version: `0.3.0` (Hierarchischer Planer-Vertrag `E3a / E3b → E2 / E1` oberhalb von `safety_v2.8`: checkpoint-unabhängiger `E3aInput` inkl. `vis_logit`, `NDB=20`-`dist_probs` und optionalem `128-d`-Latent, `E3aState` mit anisotroper `3×3`-Pose- und `2×2`-Dosen-Kovarianz sowie Nahfeld-/Farbrauschmodell, `CaptureState` + austauschbarer `Subgoal`-Vertrag mit `maul_freigabe` & `wand_schieben_ok` sowie lecksicheres `overhead_v1`-Offline-Prüfprotokoll; aufbauend auf `0.2.6` / `safety_v2.8`, realer `sim_s1_v5`- & `MOTION_LIVE`-Gangkinematik, eingefrorenen 12-Bit-Portcodes `code_v0`/`h0`, 64-Zustands-FSM-Exporten `.npz`, Deckenkamera-Orakel `overhead_v1` und Hindernis-Benchmark `sim_obstacle`).  
+Version: `0.3.1` (`Subgoal.reverse_ok` in §7.3 ergänzt für gerades Rückwärts-Lösen ohne 180°-Wende; aufbauend auf `0.3.0`: hierarchischer Planer-Vertrag `E3a / E3b → E2 / E1` oberhalb von `safety_v2.8`, checkpoint-unabhängiger `E3aInput` inkl. `vis_logit`, `NDB=20`-`dist_probs` und optionalem `128-d`-Latent, `E3aState` mit anisotroper `3×3`-Pose- und `2×2`-Dosen-Kovarianz sowie Nahfeld-/Farbrauschmodell, `CaptureState` + austauschbarer `Subgoal`-Vertrag mit `maul_freigabe` & `wand_schieben_ok` sowie lecksicheres `overhead_v1`-Offline-Prüfprotokoll; `0.2.6` / `safety_v2.8`, reale `sim_s1_v5`- & `MOTION_LIVE`-Gangkinematik, eingefrorene 12-Bit-Portcodes `code_v0`/`h0`, 64-Zustands-FSM-Exporte `.npz`, Deckenkamera-Orakel `overhead_v1` und Hindernis-Benchmark `sim_obstacle`).  
 Änderungen an Schnittstellen oder Codes erhöhen die Versionsnummer und werden über ACC abgestimmt. Bestehende Port-Codes (`code_v0`, `h0`) werden niemals nachträglich umgedeutet; Erweiterungen erhalten eigene Versionsnamen (`code_v1`, `h1`, `e3a_v1`, `subgoal_v1`).
 
 ---
@@ -245,6 +245,7 @@ Der Auftrags-Experte **`E3b`** gibt pro Schritt (bzw. bei Teilzielwechsel) genau
 | `look_target` | `int` | `-1`: kein Pflichtblick; `0..3`: schaue zu Dose `k`; `4..5`: schaue zu Tor `A`/`B`; `6`: Such-Scan (`LOOK_LEFT/RIGHT` / Drehung), wenn `cov_pose` oder Ziel-`cov_cans` über Schwelle liegt |
 | `maul_freigabe` | `int` | `-1` (`NONE`): **alle 4 Dosen sind Sperrzone** (Umfahren, Ausholen auf `Tor → Dose`, Rückzug, Heimweg); `0..3`: genau Dose `k` darf mittig in den `10 cm`-Schieber-Trichter einlaufen |
 | `wand_schieben_ok` | `bool` | `True` nur beim gezielten Andrücken einer gefangenen Dose an Zieltor / Zielecke; sonst `False` |
+| `reverse_ok` | `bool` | Standard `False`; `True` erlaubt `E2` gerades Rückwärtsfahren (`BACKWARD`) zu einem hinter dem Roboter liegenden Zielpunkt (`dx < 0`, z. B. kontrolliertes Rücksetzen beim Release ohne 180°-Wende) |
 | `hold_stop` | `bool` | `True`, wenn Auftrag / Heimkehr abgeschlossen ist (`E2` gibt `STOP` aus) |
 | `phase_tag` | `str` | Reines Diagnose-Label für Logs/NPZ (z. B. `"localize"`, `"detour"`, `"align_behind"`, `"capture"`, `"push_goal"`, `"release"`, `"home"`), wird von `E2/E1` **niemals** verzweigt |
 
