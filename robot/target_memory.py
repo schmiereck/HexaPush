@@ -316,12 +316,15 @@ class PoseFilter:
     of the four cans built from the encoder's sightings through that pose. One EKF per yaw hypothesis; with a known
     start pose there is only one. `pose` is the best hypothesis' mean, `sigma` its position sd in m."""
 
-    def __init__(self, params: PoseParams | None = None, init=None, correct: bool = True):
+    def __init__(self, params: PoseParams | None = None, init=None, correct: bool = True,
+                 init_sd: tuple[float, float] = (0.02, 3.0)):
+        """init: start pose (x, y, yaw rad) with sd init_sd (m, deg), e.g. the home prior (0, 0, yaw_home) with
+        (0.15, 30); None: near the midpoint with unknown heading (n_yaw hypotheses)."""
         self.p = params or PoseParams()
         self.correct = correct
         p = self.p
         if init is not None:
-            self.hyps = [_Hyp(init, np.diag([0.02 ** 2, 0.02 ** 2, math.radians(3) ** 2]))]
+            self.hyps = [_Hyp(init, np.diag([init_sd[0] ** 2, init_sd[0] ** 2, math.radians(init_sd[1]) ** 2]))]
         else:
             P0 = np.diag([p.home_sd ** 2, p.home_sd ** 2, math.radians(360 / p.n_yaw / 2) ** 2])
             self.hyps = [_Hyp([0.0, 0.0, _wrap(2 * math.pi * i / p.n_yaw)], P0.copy(), -math.log(p.n_yaw))
@@ -329,6 +332,8 @@ class PoseFilter:
         self.can_xy = np.zeros((4, 2))
         self.can_conf = np.zeros(4)
         self.can_seen = np.zeros(4, bool)
+        self.can_age = np.full(4, 10 ** 6)    # steps since the last sighting
+        self.anchored = init is not None and init_sd[0] <= 0.05   # pose_valid: known start or a goal fix taken
         self.fixes = 0
         self.rejects = 0
         self.rejects_in_row = 0
@@ -341,6 +346,14 @@ class PoseFilter:
     @property
     def pose(self) -> np.ndarray:
         return self.best().m.copy()
+
+    @property
+    def pose_valid(self) -> bool:
+        return self.anchored
+
+    @property
+    def cov(self) -> np.ndarray:
+        return self.best().P.copy()
 
     @property
     def sigma(self) -> float:
@@ -400,8 +413,10 @@ class PoseFilter:
                 self._prune()
         x, y, yaw = self.pose
         c, s = math.cos(yaw), math.sin(yaw)
+        self.can_age += 1
         for k in range(4):
             if vis[k] > p.vis_min:
+                self.can_age[k] = 0
                 rx, ry = pos[k]
                 w = np.array([x + c * rx - s * ry, y + s * rx + c * ry])
                 if self.can_seen[k] and float(np.hypot(*(w - self.can_xy[k]))) <= p.can_gate:
@@ -447,6 +462,7 @@ class PoseFilter:
         if used:
             self.fixes += 1
             self.rejects_in_row = 0
+            self.anchored = True
         else:
             self.rejects += 1
             self.rejects_in_row += 1
