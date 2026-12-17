@@ -607,7 +607,7 @@ def main() -> None:
                 home_done = home_done + 1 if home_ovh.why == "done" else 0
             stk_p0, stk_why = -1, ""
             if phase_in == "home" and stack is not None:
-                if stack.expert.phase not in ("home", "home_face", "look", "localize"):
+                if stack.expert.phase not in ("home", "home_face"):
                     stack.expert.phase = "home"          # live_fsm did capture and release; the expert takes over here
                 tag0 = stack.last[0].phase_tag if stack.last is not None else ""
                 prop = stack.decide(pan_deg, CaptureState(pixel_any_in_pusher=bool((sb >> BIT_CAN_IN_PUSHER) & 1)))

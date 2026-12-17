@@ -53,7 +53,7 @@ def replay(z, pc, fix_pan: float | None) -> dict:
         pos = with_range(pc["pos"][t], pc["dist_cls"][t]) if "dist_cls" in pc else pc["pos"][t]
         stk.observe(pos, pc["vis"][t], float(pan[t]), float(tilt[t]))
         if ph[t] == "home":
-            if stk.expert.phase not in ("home", "home_face", "look", "localize"):
+            if stk.expert.phase not in ("home", "home_face"):
                 stk.expert.phase = "home"
             a = stk.decide(float(pan[t]), CaptureState(pixel_any_in_pusher=bool((int(sb[t]) >> 2) & 1)))
             out["home_steps"] += 1
