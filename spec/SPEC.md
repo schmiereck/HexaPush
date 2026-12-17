@@ -1,7 +1,7 @@
-# HexaPush — Gemeinsame Spezifikation (`SPEC v0.2.6`)
+# HexaPush — Gemeinsame Spezifikation (`SPEC v0.3.0`)
 
-Version: `0.2.6` (`safety_v2.8` mit Gegenlicht-Schatten-Cyan-Regel für `cp_h04`, geschärfter Grün-vs.-Gelb-Grenze `med(G-R) >= +43` für `cp_h07` und Hardware-`LOOK_DOWN`-Latch-Clear `tilt <= -8.0°` für `cp_y01`, aufbauend auf `safety_v2.7` mit zielspezifischer Stufe-1-Pixelfilterung, `safety_v2.6`, `safety_v2.5`, realer `sim_s1_v5`-Gangkinematik & Kopfwinkel, expliziten 12-Bit-Portcodes `code_v0`/`h0` inkl. Spiegelung, 64-Zustands-FSM-Exporten `.npz`, Deckenkamera-Orakel `overhead_v1` und Hindernis-Benchmark `sim_obstacle`).  
-Änderungen an Schnittstellen oder Codes erhöhen die Versionsnummer und werden über ACC abgestimmt. Bestehende Port-Codes (`code_v0`, `h0`) werden niemals nachträglich umgedeutet; Erweiterungen erhalten eigene Versionsnamen (`code_v1`, `h1`).
+Version: `0.3.0` (Hierarchischer Planer-Vertrag `E3a / E3b → E2 / E1` oberhalb von `safety_v2.8`: checkpoint-unabhängiger `E3aInput` inkl. `vis_logit`, `NDB=20`-`dist_probs` und optionalem `128-d`-Latent, `E3aState` mit anisotroper `3×3`-Pose- und `2×2`-Dosen-Kovarianz sowie Nahfeld-/Farbrauschmodell, `CaptureState` + austauschbarer `Subgoal`-Vertrag mit `maul_freigabe` & `wand_schieben_ok` sowie lecksicheres `overhead_v1`-Offline-Prüfprotokoll; aufbauend auf `0.2.6` / `safety_v2.8`, realer `sim_s1_v5`- & `MOTION_LIVE`-Gangkinematik, eingefrorenen 12-Bit-Portcodes `code_v0`/`h0`, 64-Zustands-FSM-Exporten `.npz`, Deckenkamera-Orakel `overhead_v1` und Hindernis-Benchmark `sim_obstacle`).  
+Änderungen an Schnittstellen oder Codes erhöhen die Versionsnummer und werden über ACC abgestimmt. Bestehende Port-Codes (`code_v0`, `h0`) werden niemals nachträglich umgedeutet; Erweiterungen erhalten eigene Versionsnamen (`code_v1`, `h1`, `e3a_v1`, `subgoal_v1`).
 
 ---
 
@@ -152,7 +152,7 @@ Zusätzlich schreibt `live_fsm.py --overhead` die Orakel-Ereignisse (`foreign_ca
 ### 5.3 Simulation & Benchmarks (`sim/`, `bench/`)
 - **Realitätsnahe Störungen (`sim/hexapush_sim.py`, opt-in, Baselines unverändert):** `--real-look` (`real_look_p` für gemusterte Raumwände, Möbel, `0..3` Fremddosen; `camera_look` für Bewegungsunschärfe, Defokus, Belichtung, Farbstich, JPEG) und `--can-look` (echte Dosenfarben + Metallring).
 - **Standard-Benchmark:** `80` feste Szenen (Seeds `7` und `11`, `60` Schritte, niemals im Training).
-- **Hindernis-Benchmark (`bench/sim_obstacle.py`):** Fünf Szenenfamilien (`corridor` Fremddosen im Laufweg, `leg` Dose vor Vorderbein, `rail` Dose an Bande, `home_b` & `home_own` Heimkehr an abgelegter eigener Dose vorbei) mit einheitlichen Sim- & Live-Kennzahlen (`hit`, `touch_target`, `foreign_moved > 2 cm`, `wrong_capture`, `home_ok` `< 10 cm / 15°`, `own_can_moved`, `spin` / `turn_rev`).
+- **Hindernis-Benchmark (`bench/sim_obstacle.py`):** Sechs Szenenfamilien (`corridor` Fremddosen im Laufweg, `leg` Dose vor Vorderbein, `rail` Dose an Bande, `home_b`, `home_own` Heimkehr an abgelegter eigener Dose vorbei sowie `home_scatter` mit frei auf dem Tisch verteilten Dosen) mit einheitlichen Sim- & Live-Kennzahlen (`hit`, `touch_target`, `foreign_moved > 2 cm`, `wrong_capture`, `home_ok` `< 10 cm / 15°`, `own_can_moved`, `spin` / `turn_rev`).
 
 ### 5.4 Regler- & Automaten-Exporte (`exports/`, lokal via `.gitignore`)
 - **64-Zustands-Automat als reine Daten (`FSM-as-DATA`, primäres Austauschformat):** `exports/<name>.npz` mit Arrays `next_state[n_states, 65536]` und `action[n_states, 65536]` (optional `amount[n_states, 65536]`), Startzustand `0` — keine Code-Ausführung über Projektgrenzen.
@@ -161,12 +161,112 @@ Zusätzlich schreibt `live_fsm.py --overhead` die Orakel-Ereignisse (`foreign_ca
 
 ---
 
-## 6. Architektonischer Fahrplan (`Kompass-minus-Veto`: Übergang `code_v0`/`h0` → `code_v1`/`h1`)
+## 6. Architektonischer Fahrplan (`Kompass-minus-Veto` & Hierarchischer Planer `E3a / E3b → E2 / E1`)
 
-Für den Ausbau der Hindernis- und Knöchelvermeidung gilt über `HexaPush`, `ProveNet` und `NetResearch` hinweg die verbindliche Reihenfolge aus der Architekturnotiz [ProveNet/wiki/18_Kompass_und_Veto_Architektur.md](file:///C:/Users/thomas/Projekte/ProveNet/wiki/18_Kompass_und_Veto_Architektur.md):
+Für den Ausbau über den Einzel-Reflex (`code_v0` / `h0`) hinaus gilt über `HexaPush`, `ProveNet` und `NetResearch` hinweg die abgestimmte Stufenfolge aus [ProveNet/wiki/18_Kompass_und_Veto_Architektur.md](file:///C:/Users/thomas/Projekte/ProveNet/wiki/18_Kompass_und_Veto_Architektur.md) und [ProveNet/wiki/19_Hierarchische_Zeitskalen_und_Experten.md](file:///C:/Users/thomas/Projekte/ProveNet/wiki/19_Hierarchische_Zeitskalen_und_Experten.md):
 
-1. **Stufe 0 — Bit-Freeze laufender Baselines:** `code_v0` und `h0` bleiben bitgenau eingefroren; bestehende Encoder, 64-Zustands-Automaten und Live-/Sim-Auswertungen bleiben auf unverändertem Port jederzeit reproduzierbar.
-2. **Stufe A — Reproduzierbarer Hindernis-Benchmark:** Fortschritt bei Ausweich- und Nahfeldverhalten wird auf [bench/sim_obstacle.py](file:///C:/Users/thomas/Projekte/HexaPush/bench/sim_obstacle.py) (Fremddosen im Laufkorridor, Vor-Kontakt-Knöchellagen `15–30 cm`, Banden-Randlagen sowie Heimkehr an abgelegter Zieldose vorbei) mit strikt getrennten Test-Seeds gegen die eingefrorenen `code_v0`/`h0`-Baselines gemessen.
-3. **Stufe B — Latent-Validierung vor Port-Umbau:** Mit Vorab-Forecast im `LOGBUCH.md` wird zuerst der klassen- und aufgabenunabhängige Aktions-Veto-Kopf `V_Nicht[13]` (trainiert per kontrafaktischem `mj_copyData`-Rollout) zusammen mit einem weichen Fern-Kompass direkt auf dem kontinuierlichen Encoder-Latent validiert — noch **ohne** Port-Umbau — und die Rand-Trennschärfe vor dem Bein-Totwinkel (`15–30 cm`) mitgemessen.
-4. **Stufe C — Evidenzbasierter Port-Schnitt & Beweis:** Erst nach gemeinsamem Review der Ergebnisse aus Stufe B werden auf Basis der nachweislich wirksamen Signale `code_v1` / `h1` geschnitten, als kompakte `Ring1D(4)`-Verbotsmaske mit formalen Clearance-Beweisen kompiliert und mit Versionssprung in dieser `SPEC.md` festgeschrieben.
+1. **Stufe 0 — Bit-Freeze laufender Baselines:** `code_v0`, `h0` und `safety_v2.8` bleiben bitgenau eingefroren; bestehende Encoder, 64-Zustands-Automaten und Live-/Sim-Auswertungen bleiben unverändert reproduzierbar.
+2. **Stufe A — Reproduzierbarer Hindernis-Benchmark (erledigt):** [bench/sim_obstacle.py](file:///C:/Users/thomas/Projekte/HexaPush/bench/sim_obstacle.py) prüft `corridor`, `leg`, `rail`, `home_b`, `home_own` und `home_scatter` auf fest getrennten Evaluations-Seeds (`7` und `11`).
+3. **Stufe D1 — Aufgabenunabhängiges Raumgedächtnis `E3a` zuerst (Offline-A/B auf echten `overhead_v1`-Serien):** Vor jedem neuen Port-Zuschnitt wird das Onboard-Raumgedächtnis `E3a` (§7.2) auf den zurückgehaltenen echten Live-Serien (§7.5) im ehrlichen A/B-Vergleich zwischen expliziter geometrischer Bayes-/Odometrie-Baseline (`MOTION_LIVE` + Tor-Landmarken) und gelerntem rekurrentem Raumgedächtnis (`NetResearch`) evaluiert.
+4. **Stufe D2/E — Austauschbarer Auftrags-Experte `E3b` + lokaler Kompass/Veto `E2 / E1`:** Auf `E3aState` + `CaptureState` (§7.3) setzt `E3b` explizite `Subgoal`-Verträge (`maul_freigabe`, `wand_schieben_ok`), die von `E2` + geometrischem `E1`-Freiraumveto in `sim_obstacle` und anschließend live **komplett ohne `--home-overhead`** ausgeführt werden — inklusive Experten-Wechsel ohne Nachtraining von `E0..E3a`.
+5. **Stufe B & C — Kontrafaktischer Latent-Inhibitor `V_Nicht[13]` & Port-Kompilation:** Mit Vorab-Forecast im `LOGBUCH.md` wird der bildbasierte Aktions-Veto-Kopf `V_Nicht[13]` (`mj_copyData`-Rollout auf eingefrorenem Encoder-Latent) in `sim_obstacle` (`corridor`, `leg`) gegen das rein geometrische `E1`-Veto gemessen und bei belegtem Mehrwert als kompakte `Ring1D`-Verbotsmaske (`code_v1` / `h1`) formal bewiesen.
+
+---
+
+## 7. Hierarchischer Planer-Vertrag (`E3a / E3b → E2 / E1`, `SPEC v0.3.0`)
+
+### 7.1 Grundprinzip, Schichttrennung & Online-Invariante
+
+- **Vier funktionale Schichten über `E0` (`safety_v2.8`):**
+  1. **`E3a` (`e3a_v1`, aufgabenunabhängiges Onboard-Raumgedächtnis):** *„Wo auf dem Tisch bin ich, und wo stehen die 4 Dosen?“* — kennt **`task_id` nicht**.
+  2. **`E3b` (`subgoal_v1`, austauschbarer Auftrags-Experte):** *„Welches Teilziel fahre oder schaue ich als Nächstes an?“* — liest **nur** `E3aState`, `CaptureState` und `task_id` (bzw. Experten-Auftrag), **keine Pixel oder Latents**.
+  3. **`E2` (Mittelhorizont-Wegpunkt- & Blick-Kompass):** *„Wie erreiche/beobachte ich das aktuelle `Subgoal`?“* — aufgabenunabhängiger Regler auf `actions_v1` (`0..12`).
+  4. **`E1` (Kurzhorizont-Freiraum- & Knöchel-Veto):** *„Welche Aktion streift in `1–3` Schritten mit `22 cm`-Beinen, Rumpf oder gesperrtem Schieber eine Dose/Bande?“* — streicht verbotene Aktionen vor Übergabe an `E0` (`apply_safety_shield_v1`).
+- **Checkpoint-Unabhängigkeit:** Der Vertrag gilt unverändert für jeden `NetResearch`-Encoder ab `v16`/`v17*` (z. B. `v17t`, `v17x`, `v17y`), der die `hexa_percept`-/`hexa_cip`-Köpfe bedient.
+- **Strikte Online-Invariante:** Weder `gt_*` noch Live-Daten aus `overhead_oracle.py` dürfen online in `E3a`, `E3b`, `E2` oder `E1` einfließen. `E3a + E3b` lösen `--home-overhead` durch reine Bordkamera- + Odometrie-Navigation ab.
+
+### 7.2 `E3a` — Onboard-Raumgedächtnis (`E3aInput` → `E3aState`)
+
+#### Eingang pro Regelschritt `t` (`E3aInput`, abwärtskompatible Erweiterung von `policy_server` `op="hexa_percept"`)
+
+| Feld | Typ & Form | Quelle & Bedeutung |
+| :--- | :--- | :--- |
+| `pos_body` (`pos`) | `float32[6, 2]` | Einzelbild-Schätzung `(x_fwd, y_left)` in Metern im Körperrahmen (`0..3`: Dosen `[red, green, blue, yellow]`, `4..5`: `[Tor A, Tor B]`) |
+| `vis_prob` (`vis`) | `float32[6]` | Sichtbarkeitswahrscheinlichkeit $\sigma(\ell_k) \in (0, 1)$ (keine harte `0.5`-Binarisierung am Eingang!) |
+| `vis_logit` | `float32[6]` | Roher Sichtbarkeits-Logit $\ell_k \in \mathbb{R}$ für numerisch stabile Log-Odds-Updates |
+| `dist_cls`, `dist_geo` | `float32[6]` | Kontinuierliche Distanz Rumpfmitte $\to$ Objekt aus `range_head` (Erwartungswert über `NDB=20` log-Bins bzw. Fußpunkt-Geometrie) |
+| `dist_probs` | `float32[6, 20]` | Volle Wahrscheinlichkeitsverteilung über die `NDB = 20` log-skalierten Distanz-Bins (`ln(0.08 m) .. ln(2.00 m)`, `hexa_percept.DB_C`) |
+| `any_p`, `any_d` | `float32[12]` | Farbunabhängige Dosen-Belegungswahrscheinlichkeit und Distanz in `NAB = 12` Kamerasektoren (`-36°..+36°`, `6°`-Raster; Körperpeilung = Bin-Mitte `+ head_pan_deg`) |
+| `latent` *(optional)* | `float32[128]` | Eingefrorener `128-d` `Tanh`-Encoder-Latent `h` (nur für gelernte `E3a`-/ `E1`-Varianten; geometrische Baseline nutzt ihn nicht) |
+| `head_pan_deg`, `head_tilt_deg` | `float32` | Aktueller Kopfwinkel (`Up_Down_Min = 180 PWM` $\approx -9.93^\circ$ fest) |
+| `prev_action_id` | `int` (`0..13`) | Nach Frame `t - 1` tatsächlich ausgeführte Aktion (`13` = Episodenstart vor erstem Schritt) |
+| `prev_amount_cycles` | `float32` | Gehaltene Gangzyklen von `prev_action_id` (Standard `1.0` für Bewegung, `0.0` für Kopf/`STOP`) |
+
+- **Kalibrierte Live-Odometrie (`MOTION_LIVE`, [robot/target_memory.py](file:///C:/Users/thomas/Projekte/HexaPush/robot/target_memory.py)):** Je vollem `1.0 s`-Gangzyklus `(dx_fwd_m, dy_left_m, dyaw_deg)` aus >13.000 echten `overhead_v1`-Schritten (`FORWARD: (+0.030, 0, -1.3°)`, `BACKWARD: (-0.029, 0, +1.0°)`, `TURN_LEFT/RIGHT: (0, 0, ±14.9°)`, `ARC_LEFT: (+0.022, 0, +3.7°)`, `ARC_RIGHT: (+0.022, 0, -5.4°)`).
+- **Verbindliche Modellierungsregeln für `E3a`:**
+  1. **Farb- und abstandsabhängiges anisotropes Messrauschen:** Polare Unsicherheit `(\sigma_r, \sigma_\theta)` wird in kartesische `2×2`-Kovarianzen rotiert. Im Mittel-/Fernfeld (`r >= 0.22 m`) trägt die unterschiedliche Peilungsschärfe der Farben Rechnung (R/G/B typisch `6–8°`, Gelb `8–10°`); **im Nahfeld (`r < 0.22 m`) muss `\sigma_\theta` stark aufgeweitet werden (`>= 25–35°`)**, da Einzelbild-Peilungen dicht vor dem Schieber einbrechen (z. B. `vh10`: Mitte gemeldet bei real `-42°`) und dort die Odometrie-Fortschreibung führen muss.
+  2. **Ortsinvarianz (keine hart codierten Ecken-Masken):** `E3a` darf **keine** weltortsabhängigen Sonderregeln für bestimmte Hintergrundstellen (wie z. B. eine spezielle Tischecke) enthalten, damit echte Dosen an jedem Tischort gleichberechtigt erkannt werden. Zulässig und erwünscht sind ausschließlich **physikalische Arena-Invarianten**: bekannte Tor-Landmarken `(-0.75, 0.0)` / `(+0.75, 0.0)`, die Tischgrenze `|x_world| <= 0.75 m`, `|y_world| <= 0.40 m` (unter Berücksichtigung der `2×2`-Kovarianz, wodurch Hintergrundflecken *außerhalb* der Bande bei Parallaxe/Annäherung natürlich herausfallen) sowie gegenseitiger Mindestabstand zweier Dosen (`>= 0.075 m`, `clash`-Auflösung).
+
+#### Ausgang pro Regelschritt `t` (`E3aState`)
+
+| Feld | Typ & Form | Konvention & Bedeutung |
+| :--- | :--- | :--- |
+| `pose_xy_yaw` | `float32[3]` | Geschätzte Roboterpose `(x_m, y_m, yaw_rad)` im Weltrahmen `raw_goal_b_plus_x` |
+| `pose_valid` | `bool` | `True`, sobald mindestens eine Tor-Landmarke die Tischpose verankert hat |
+| `cov_pose` | `float32[3, 3]` | Symmetrisch positiv semidefinite `3×3`-Kovarianz auf `(x_m, y_m, yaw_rad)` |
+| `cans_body_xy` | `float32[4, 2]` | Geschätzte Dosenmittelpunkte `[red, green, blue, yellow]` im aktuellen Körperrahmen `(x_fwd, y_left)` in Metern |
+| `cov_cans_body` | `float32[4, 2, 2]` | Anisotrope `2×2`-Kovarianz je Dose im Körperrahmen |
+| `cans_world_xy` | `float32[4, 2]` | Geschätzte Dosenmittelpunkte im Weltrahmen (`NaN` solange `pose_valid == False`) |
+| `cov_cans_world` | `float32[4, 2, 2]` | `2×2`-Kovarianz je Dose im Weltrahmen (inkl. Fortpflanzung von `cov_pose`) |
+| `can_conf` | `float32[4]` | Existenz-Konfidenz $\in [0, 1]$ je Dose `0..3` |
+| `can_age_steps` | `int32[4]` | Regelschritte seit letzter bestätigter Kamerasichtung (`0` = aktuell im Bild gesehen, `-1` = noch nie gesehen) |
+| `goals_body_xy` | `float32[2, 2]` | `[Tor A, Tor B]` im Körperrahmen (aus `pose_xy_yaw` bzw. direkter Tor-Erinnerung bei `pose_valid == False`) |
+
+### 7.3 `CaptureState` & `Subgoal`-Vertrag (`E3b → E2 / E1`)
+
+Da `can_in_pusher` auf echter Hardware kein fehlerfreies Orakel ist, erhält `E3b` neben `E3aState` und `task_id` den zusammengefassten Schieber-/Fangzustand **`CaptureState`**:
+
+| Feld in `CaptureState` | Typ | Bedeutung |
+| :--- | :--- | :--- |
+| `pixel_target_in_pusher` | `bool` | `safety_v2.8` Bit 2 mit `target_can`-Farbprüfung (`None` bei farbfreien Experten) |
+| `pixel_any_in_pusher` | `bool` | Farbfreies `safety_v2.8` Bit 2 (`target_can=None`) für Hindernis-/Heimphasen |
+| `cip_probs`, `cip_thr` | `float32[4]`, `float32` | Wahrscheinlichkeiten des gelernten Schieber-Kopfs (`op="hexa_cip"`) und empfohlene Schwelle |
+| `capture_votes`, `capture_window` | `int`, `int` | Bestätigte Fangstimmen im gleitenden Fenster (z. B. `3` aus `8`) |
+| `creep_remaining` | `int` | Verbleibende Creep-Nachrückschritte (`0..3`) |
+| `front_rail_dist_m` | `float32` | Aus `E3aState.pose_xy_yaw` berechneter freier Abstand entlang der Schieberachse bis zur nächsten Tischbande (`NaN` falls `!pose_valid`; verhindert unnötiges Nachschieben dicht vor der Bande) |
+
+Der Auftrags-Experte **`E3b`** gibt pro Schritt (bzw. bei Teilzielwechsel) genau ein **`Subgoal`** (`subgoal_v1`) an `E2 / E1` aus:
+
+| Feld in `Subgoal` | Typ | Wertebereich & Semantik |
+| :--- | :--- | :--- |
+| `subgoal_body_xy` | `float32[2]` | Relativer Zielpunkt `(dx_m, dy_m)` im aktuellen Körperrahmen |
+| `target_yaw_body_rad` | `float32` | Gewünschte Körperorientierung am Zielpunkt relativ zur aktuellen Achse (`NaN` = Ausrichtung frei, nur Position zählt) |
+| `tol_pos_m`, `tol_yaw_rad` | `float32`, `float32` | Ankunftstoleranzen (Standard z. B. `0.06 m` Wegpunkt, `0.08 m / 12°` Home `(0,0)`) |
+| `look_target` | `int` | `-1`: kein Pflichtblick; `0..3`: schaue zu Dose `k`; `4..5`: schaue zu Tor `A`/`B`; `6`: Such-Scan (`LOOK_LEFT/RIGHT` / Drehung), wenn `cov_pose` oder Ziel-`cov_cans` über Schwelle liegt |
+| `maul_freigabe` | `int` | `-1` (`NONE`): **alle 4 Dosen sind Sperrzone** (Umfahren, Ausholen auf `Tor → Dose`, Rückzug, Heimweg); `0..3`: genau Dose `k` darf mittig in den `10 cm`-Schieber-Trichter einlaufen |
+| `wand_schieben_ok` | `bool` | `True` nur beim gezielten Andrücken einer gefangenen Dose an Zieltor / Zielecke; sonst `False` |
+| `hold_stop` | `bool` | `True`, wenn Auftrag / Heimkehr abgeschlossen ist (`E2` gibt `STOP` aus) |
+| `phase_tag` | `str` | Reines Diagnose-Label für Logs/NPZ (z. B. `"localize"`, `"detour"`, `"align_behind"`, `"capture"`, `"push_goal"`, `"release"`, `"home"`), wird von `E2/E1` **niemals** verzweigt |
+
+### 7.4 `E2` (Wegpunkt- & Blick-Kompass) und `E1` (Nahfeld-/Bein-Veto) über `E0`
+
+1. **`E2` (aufgabenunabhängiger Kompass & aktiver Blick):** Setzt `Subgoal` in `actions_v1` (`0..6, 9..12`) um — priorisiert `look_target`, solange Landmarken-/Zielunsicherheit eine Neuverankerung verlangt, stellt danach Kopf auf `LOOK_HOME` zurück und steuert `(subgoal_body_xy, target_yaw_body_rad)` über `TURN_*`, `ARC_*`, `FORWARD` bzw. `BACKWARD` an.
+2. **`E1` (aufgabenunabhängiges Nahfeld- & Knöchel-Veto):** Prüft für alle Bewegungsaktionen `1..6` anhand der realen Kollisionsgeometrie (`BODY_RECTS`: Rumpf `±5.5 cm`, Beinbreite **`±11 cm` = `22 cm`**; `WIRES`: Schieberdrähte bis `+17.5 cm`, `±5 cm`, vgl. [bench/sim_obstacle.py](file:///C:/Users/thomas/Projekte/HexaPush/bench/sim_obstacle.py)) gegen `E3aState` (`cans_body_xy`, `cov_cans_body`, `any_p`/`any_d`) bzw. `V_Nicht[13]`:
+   - **Knöchel- & Seitenschutz (immer aktiv):** Blockiert `FORWARD`/`ARC_*`, wenn irgendeine Dose (auch `k == maul_freigabe`!) in die linke oder rechte Vorderbein-Zone (`0.05 m <= |y| < 0.15 m`) statt mittig in den `10 cm`-Trichter läuft (`leg`-Szenen).
+   - **Dreh-Freiraum (`sweep`, immer aktiv):** Blockiert `TURN_LEFT`/`TURN_RIGHT` in eine nahe seitliche Dose, die von Vorderbeinen oder Schieberdrähten weggefegt würde, und fordert vorheriges Freifahren (`BACKWARD`/`FORWARD`).
+   - **Schieber-Sperre (`maul_freigabe`):** Jede Dose `k != maul_freigabe` (insbesondere alle 4 Dosen bei `maul_freigabe == -1`) sowie `pixel_any_in_pusher` bei `maul_freigabe == -1` blockiert Vorwärtsfahrt in den Mittelkorridor.
+3. **`E0` (`safety_v2.8`) & Bottom-Up-Stall:** Die gewählte Aktion durchläuft unverändert `apply_safety_shield_v1`. Bleibt die geschätzte Bewegung über `stall_steps` Gangzyklen trotz Vorwärtsbefehl nahe null (z. B. `wall_near`-Lampenglanz auf Holz oder Bandenkontakt), meldet `E2/E1` `stalled = True` an `E3b` bzw. fährt eine bewiesene kurze Rücksetz-/Ausweichsequenz (`BACKWARD` + `TURN`).
+
+### 7.5 Verbindliches Offline-Prüfprotokoll für `E3a` auf echten `overhead_v1`-Läufen
+
+Bevor ein `E3a`-Modul (geometrische Baseline oder gelerntes rekurrentes Netz) in `E3b` oder live geschaltet wird, wird es auf gespeicherten echten `live_fsm`-Episoden nach exakt denselben Regeln gemessen:
+
+1. **Lecksicherer Serien-Split:** Zurückgehaltene echte Testserien — mindestens **`vh12–vh14` sowie `vt01–vt04`** (balanciert über Farben und Aufstellungen) — dürfen weder im Encoder- noch im `E3a`-Training oder bei der Schwellwert-/Rauschkalibrierung verwendet werden.
+2. **Einheitliche `overhead_v1`-Artefaktmaskierung:**
+   - **Roboterpose-Auswertung** nur auf Schritten `t` mit `gt_valid[t] == True` und `|gt_dt_ms[t]| <= 60.0`.
+   - **Dosen-Auswertung** je Dose `k ∈ {0..3}` nur auf Schritten `t` mit `gt_cans_valid[t, k] == True` (schließt `NaN` unter dem Roboter/Schieber aus) **und** `t < GT_BAD_FROM.get((episode_stem, k), ∞)` für dokumentierte Deckenkamera-Farbsprünge (u. a. `live_fsm_live_task2_1797451140`, `k=3` ab `t=16`).
+3. **Pflicht-Kennzahlen (jeweils gesamt sowie getrennt nach Phase `capture` / `home` und `in_view` vs. `out_of_view <= 15` Schritte):**
+   - `pose_err_cm_median`, `pose_err_cm_p90`, `yaw_err_deg_median`, `yaw_err_deg_p90`, `pose_valid_share`, `pose_cov90` (Anteil wahrer Posen innerhalb des `90 %`-Ellipsoids von `cov_pose`).
+   - `can_err_cm_median` & `can_err_cm_p90` (`in_view` und `remembered_out_of_view`), `can_recall` / `can_fpr` (`can_conf >= 0.5` auf Tisch) sowie `can_cov90` (`cov_cans_body`).
+
 
