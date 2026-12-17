@@ -152,3 +152,18 @@ def test_stack_runs_a_step_and_tracks_executed_motion():
     stk.executed(a)
     assert pf.pose[0] > 0.0
     assert set(GOALS_XY.ravel()) == {-0.75, 0.0, 0.75}
+
+
+def test_stack_pan_gate_drops_fixes_but_keeps_ego_motion():
+    """live_fsm --home-stack: frames with |pan| >= 7.5 give E3a no fixes (v17t bearings are camera-relative under pan)."""
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[4], vis[4] = (-0.75, 0.0), 0.95                     # goal A straight ahead... as the head would see it
+    gated = PlannerStack(SingleCanToGoal(task=0), PoseFilter(init=[0.0, 0.0, math.pi]), fix_pan_max_deg=7.5)
+    f0 = gated.pf.fixes
+    assert gated.observe(pos, vis, pan=30.0) is False and gated.pf.fixes == f0 and gated.since_fix == 1
+    assert gated.observe(pos, vis, pan=0.0) is True
+    x0 = gated.pf.pose[0]
+    gated.executed(FORWARD)
+    assert gated.pf.pose[0] < x0                            # facing -x: walking moves the estimate on
+    a = gated.decide(0.0, CaptureState())
+    assert a in range(13) and gated.last is not None

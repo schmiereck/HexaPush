@@ -52,6 +52,7 @@ from robot.home_check import HomeCheck
 from robot.goal_guard import GoalGuard
 from robot.can_guard import CanGuard
 from robot.home_overhead import HomeOverhead
+from robot.planner.contracts import CaptureState
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
@@ -356,7 +357,19 @@ def main() -> None:
                     help="Heimweg per Deckenkamera (Nutzer 2026-12-13: der Heimweg ist ein Service): Pose und Dosen aus "
                          "dem Orakel, direkt zur Mitte, Dosen umgehen (robot/home_overhead.py); ersetzt Heim-FSM, "
                          "Kontrollblick und Dosen-Waechter; endet, sobald er steht. Fangphase unveraendert")
+    ap.add_argument("--home-stack", action="store_true",
+                    help="Heimweg per Onboard-Planer (robot/planner, SPEC v0.3.1): E3a-Posefilter laeuft ab Start passiv "
+                         "mit (Fang und Freigabe unveraendert), im Heimweg entscheiden E3b SingleCanToGoal -> E2 -> E1, "
+                         "danach wie immer E0. Deckenkamera nur Messung. Braucht --range-head; ersetzt Heim-FSM, "
+                         "Kontrollblick und Dosen-Waechter")
+    ap.add_argument("--stack-fix-pan", type=float, default=7.5,
+                    help="--home-stack: Bilder mit |Kopf-Pan| ab diesem Wert geben E3a keine Fixes (v17t peilt unter Pan "
+                         "kamerarelativ); Eigenbewegung laeuft weiter")
     args = ap.parse_args()
+    if args.home_stack and args.home_overhead:
+        ap.error("--home-stack und --home-overhead schliessen sich aus")
+    if args.home_stack and args.range_head == "off":
+        ap.error("--home-stack braucht --range-head (E3a ist auf Entfernungen aus dem Range-Kopf kalibriert)")
     if args.home_overhead and not args.overhead:
         ap.error("--home-overhead braucht --overhead")
     if args.home_only and args.home_npz is None:
@@ -417,11 +430,26 @@ def main() -> None:
     codes: list[int] = []
     raw_codes: list[int] = []
     memory = ObjectMemory() if args.target_memory else None
-    check = HomeCheck() if args.home_check and not args.home_overhead else None
+    check = HomeCheck() if args.home_check and not (args.home_overhead or args.home_stack) else None
     guard = GoalGuard() if args.goal_guard else None
     guard_blocked: list[bool] = []
-    can_guard = CanGuard() if args.can_guard and not args.home_overhead else None
+    can_guard = CanGuard() if args.can_guard and not (args.home_overhead or args.home_stack) else None
     home_ovh = HomeOverhead(args.task % 2) if args.home_overhead else None
+    stack = None
+    if args.home_stack:
+        from robot.planner.e3b_experts import SingleCanToGoal
+        from robot.planner.stack import PlannerStack
+        from robot.target_memory import MOTION_TRAIN, PoseFilter, PoseParams
+        # unanchored start (12 heading hypotheses near the midpoint), motion table calibrated on the train split
+        stack = PlannerStack(SingleCanToGoal(args.task), PoseFilter(PoseParams(motion=MOTION_TRAIN)),
+                             fix_pan_max_deg=args.stack_fix_pan)
+    stk_phase: list[str] = []
+    stk_pose: list[np.ndarray] = []
+    stk_valid: list[bool] = []
+    stk_seen: list[bool] = []
+    stk_sg: list[np.ndarray] = []
+    stk_prop: list[int] = []
+    stk_veto: list[str] = []
     home_done = 0
     can_guard_why: list[str] = []
     pre_guard_action: list[int] = []       # FSM / home-check proposal before the can guard (fsm_proposed_action is after)
@@ -472,8 +500,9 @@ def main() -> None:
             raw_code = -1
             pc_pos = pc_vis = None
             pc_dist = np.full(6, np.nan, np.float32)
-            if phase not in ("release", "nudge") and (range_key is not None or (phase == "capture" and memory is not None)
-                                       or (phase == "home" and (guard is not None or can_guard is not None))):
+            if (phase not in ("release", "nudge") or stack is not None) and (
+                    range_key is not None or (phase == "capture" and memory is not None)
+                    or (phase == "home" and (guard is not None or can_guard is not None))):
                 a_pc = _call(conn, {"op": "hexa_percept"}, arrs)[1]
                 pc_pos, pc_vis = np.asarray(a_pc["pos"][0], float), np.asarray(a_pc["vis"][0], float)
                 if range_key is not None:
@@ -482,6 +511,7 @@ def main() -> None:
                     pc_dist = np.asarray(a_pc[range_key][0], np.float32)
                     pc_pos = with_range(pc_pos, pc_dist)
             pc_dists.append(pc_dist)
+            seen = stack.observe(pc_pos, pc_vis, pan_deg, tilt_deg) if (stack is not None and pc_pos is not None) else False
             g_blocked = False
             if phase == "home" and guard is not None:
                 n_blocks = guard.blocks
@@ -575,6 +605,21 @@ def main() -> None:
                           + (f" (Pose {pose[0]:+.2f},{pose[1]:+.2f},{math.degrees(pose[2]):+.0f})" if pose else ""),
                           flush=True)
                 home_done = home_done + 1 if home_ovh.why == "done" else 0
+            stk_p0, stk_why = -1, ""
+            if phase_in == "home" and stack is not None:
+                if stack.expert.phase not in ("home", "home_face", "look", "localize"):
+                    stack.expert.phase = "home"          # live_fsm did capture and release; the expert takes over here
+                tag0 = stack.last[0].phase_tag if stack.last is not None else ""
+                prop = stack.decide(pan_deg, CaptureState(pixel_any_in_pusher=bool((sb >> BIT_CAN_IN_PUSHER) & 1)))
+                cycles = 1.0
+                sg, stk_p0, _, why = stack.last
+                stk_why = why or ""
+                if sg.phase_tag != tag0 or why:
+                    x, y, th = stack.pf.pose
+                    print(f"[live_fsm] Heimweg Planer: {sg.phase_tag}" + (f" (E1 {why})" if why else "")
+                          + f" Pose {x:+.2f},{y:+.2f},{math.degrees(th):+.0f}"
+                          + ("" if stack.pf.pose_valid else " (nicht verankert)"), flush=True)
+                home_done = home_done + 1 if sg.hold_stop else 0
             cg_why = ""
             pre_guard_action.append(int(prop))
             if can_guard is not None and pc_pos is not None:
@@ -706,6 +751,16 @@ def main() -> None:
                 time.sleep(args.settle)
                 step_t0 += args.settle  # Haltezeit der Beine nicht verkuerzen
             bridge.apply_action(act)
+            if stack is not None:
+                stack.executed(act, cycles if act in LOCOMOTION else 0.0)
+                stk_phase.append(stack.last[0].phase_tag if (phase_in == "home" and stack.last is not None) else phase_in)
+                stk_pose.append(np.asarray(stack.pf.pose, np.float32))
+                stk_valid.append(bool(stack.pf.pose_valid))
+                stk_seen.append(bool(seen))
+                stk_sg.append(np.asarray(stack.last[0].subgoal_body_xy, np.float32) if (phase_in == "home" and stack.last)
+                              else np.full(2, np.nan, np.float32))
+                stk_prop.append(int(stk_p0))
+                stk_veto.append(stk_why)
             if memory is not None and phase_in == "capture":
                 memory.move(act, args.hold * cycles if act in LOCOMOTION else 0.0)
             if guard is not None and phase_in == "home":
@@ -795,6 +850,20 @@ def main() -> None:
         capture_pixel_gate=np.asarray(args.capture_pixel_gate if args.capture_pixel_gate is not None else np.nan, np.float32),
         capture_head_votes=np.asarray(args.capture_head_votes, np.int16),
     )
+    if stack is not None:
+        n_st = len(stk_phase)
+        payload.update(
+            home_stack=np.asarray(True),
+            stack_phase=np.asarray(stk_phase),
+            stack_pose_xy_yaw=np.asarray(stk_pose, np.float32).reshape(n_st, 3),
+            stack_pose_valid=np.asarray(stk_valid, bool),
+            stack_fix_frame=np.asarray(stk_seen, bool),
+            stack_subgoal_body_xy=np.asarray(stk_sg, np.float32).reshape(n_st, 2),
+            stack_e2_action=np.asarray(stk_prop, np.int16),
+            stack_veto_reason=np.asarray(stk_veto),
+            stack_fix_pan_deg=np.asarray(float(args.stack_fix_pan), np.float32),
+            stack_e1_fired=np.asarray(json.dumps(stack.e1.fired)),
+        )
     snaps = gt.finish() if gt is not None else []
     if overhead is not None and snaps:
         n = len(phases)
