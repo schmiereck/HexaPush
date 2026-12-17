@@ -416,6 +416,8 @@ class _Stack:
         ep = ExpertParams(look_sigma=99.0, look_sigma_home=99.0) if "_nolook" in self.variant else ExpertParams()
         if "_lsh" in self.variant:                     # e.g. _lsh12: home look threshold in cm
             ep.look_sigma_home = float(self.variant.split("_lsh")[1].split("_")[0]) / 100.0
+        if "_nohf" in self.variant:                    # no look while facing the goal at home
+            ep.look_home_face = False
         if "_tol" in self.variant:                     # e.g. _tol8: home_face tolerance in degrees
             ep.home_tol_deg = float(self.variant.split("_tol")[1].split("_")[0])
         ex = SingleCanToGoal(self.task, ep)
