@@ -2,7 +2,7 @@ import math
 
 import numpy as np
 
-from robot.planner.contracts import (ARC_LEFT, BACKWARD, FORWARD, LOOK_GOAL_B, LOOK_HOME, LOOK_LEFT, LOOK_SCAN, STOP,
+from robot.planner.contracts import (ARC_LEFT, BACKWARD, FORWARD, LOOK_GOAL_B, LOOK_HOME, LOOK_LEFT, LOOK_NONE, LOOK_SCAN, STOP,
                                      TURN_LEFT, TURN_RIGHT, CaptureState, E3aState, Subgoal)
 from robot.planner.e1_veto import Veto
 from robot.planner.e2_compass import Compass, CompassParams
@@ -167,3 +167,56 @@ def test_stack_pan_gate_drops_fixes_but_keeps_ego_motion():
     assert gated.pf.pose[0] < x0                            # facing -x: walking moves the estimate on
     a = gated.decide(0.0, CaptureState())
     assert a in range(13) and gated.last is not None
+
+
+def _st_sd(sd, **kw):
+    st = _st(**kw)
+    st.cov_pose = np.diag([sd ** 2, sd ** 2, 0.01])
+    return st
+
+
+def test_expert1_no_look_while_facing_the_goal_at_home():
+    """live vs2: the look turned the body ~80 deg away from the goal at home; look_home_face=False stops that."""
+    from robot.planner.e3b_experts import ExpertParams
+    ex = SingleCanToGoal(task=0, params=ExpertParams(look_home_face=False))
+    ex.phase = "home_face"
+    sg = ex.step(_st_sd(0.30, pose=(0.0, 0.0, 0.0), gb=(None, 30.0), since=50), CaptureState())
+    assert sg.phase_tag == "home_face" and sg.look_target == LOOK_NONE
+
+
+def test_expert1_home_looks_only_when_the_pose_is_quite_uncertain():
+    ex = SingleCanToGoal(task=0)
+    ex.phase = "home"
+    sg = ex.step(_st_sd(0.15, pose=(0.4, 0.0, math.pi), since=50), CaptureState())
+    assert sg.phase_tag != "look"                    # 15 cm: above look_sigma, below look_sigma_home
+    sg = ex.step(_st_sd(0.25, pose=(0.4, 0.0, math.pi), since=50), CaptureState())
+    assert sg.phase_tag == "look"
+
+
+def test_expert1_home_face_accepts_ten_degrees():
+    """a live turn step is ~16 deg: 8 deg tolerance pendled in vs2, 10 deg stops."""
+    ex = SingleCanToGoal(task=0)
+    ex.phase = "home"
+    assert ex.step(_st(pose=(0.0, 0.0, 0.0), gb=(None, 9.5)), CaptureState()).hold_stop
+    ex = SingleCanToGoal(task=0)
+    ex.phase = "home"
+    assert not ex.step(_st(pose=(0.0, 0.0, 0.0), gb=(None, 11.0)), CaptureState()).hold_stop
+
+
+def test_remote_pose_feeds_the_stack():
+    """--home-e3a h1: the policy server's E3aState answer drives the stack; a goal in view counts as a fix."""
+    from robot.planner.e3a_remote import RemotePose
+    rp = RemotePose()
+    stk = PlannerStack(SingleCanToGoal(task=0), rp, fix_pan_max_deg=7.5)
+    cans = np.array([[0.3, 0.2], [np.nan, np.nan], [-0.3, -0.2], [0.5, 0.1]])
+    rp.update({"pose_valid": True}, {"pose_xy_yaw": np.array([0.2, -0.1, 0.5]), "cov_pose": np.eye(3) * 1e-3,
+                                     "cans_world_xy": cans, "can_age_steps": np.array([0, -1, 3, 0])})
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[5], vis[5] = (0.6, 0.0), 0.9
+    assert stk.observe(pos, vis, pan=0.0) and stk.since_fix == 0
+    st = stk.state(0.0, vis, pos)
+    assert st.pose_valid and np.allclose(st.pose_xy_yaw, [0.2, -0.1, 0.5])
+    assert list(st.can_known) == [True, False, True, True] and np.isfinite(st.cans_world_xy).all()
+    a = stk.decide(0.0, CaptureState())
+    stk.executed(a, 1.0)
+    assert np.allclose(rp.pose, [0.2, -0.1, 0.5])          # no local ego-motion: the server gets it with the next frame

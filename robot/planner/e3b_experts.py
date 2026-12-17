@@ -36,7 +36,12 @@ class ExpertParams:
     behind_ok_deg: float = 60.0
     release_steps: int = 3
     home_tol_m: float = 0.06
-    home_tol_deg: float = 8.0       # sim 40 ep.: 12 -> 8 deg lifts home ok 0.30 -> 0.42 (scatter)
+    home_tol_deg: float = 10.0      # sim 40 ep.: 12 -> 8 deg lifts home ok 0.30 -> 0.42 (scatter); live vs2: a turn step
+                                    # is ~16 deg, 8 deg pendles -> 10 (above half a live step, architect 2026-12-17)
+    look_sigma_home: float = 0.20   # home phase: look only when the pose is this uncertain (live vs2: 80 deg away)
+    look_home_face: bool = True     # allow the look while facing the goal at home: live vs2 it turned the body ~80 deg
+                                    # away, but sim_s1_v6 home_b ok 0.25 -> 0.125 without it; kept until the
+                                    # realistic sim decides
     push_tol_m: float = 0.10
     limit_x: float = 0.45          # waypoints stay clear of rails and goal posts
     limit_y: float = 0.22
@@ -65,8 +70,12 @@ class _Base:
             return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="localize")
         self.cool = max(0, self.cool - 1)
         # while walking at a target in view the body-frame bearing steers, not the world pose: no look there
-        world = self.phase not in ("capture", "detour", "search", "localize") or st.can_age_steps[self.tc] > 0
-        if (world and self.looking == 0 and self.cool == 0 and st.sigma_pos > p.look_sigma
+        # never while facing the goal at home (home_face): the look turns the body ~80 deg away (live vs2)
+        no_look = ("capture", "detour", "search", "localize") + (() if p.look_home_face else ("home_face",))
+        world = (self.phase not in no_look
+                 or ((p.look_home_face or self.phase != "home_face") and st.can_age_steps[self.tc] > 0))
+        sigma_min = p.look_sigma_home if self.phase.startswith("home") else p.look_sigma
+        if (world and self.looking == 0 and self.cool == 0 and st.sigma_pos > sigma_min
                 and st.steps_since_goal_fix >= p.look_after):
             self.looking = p.look_max
         if self.looking and st.steps_since_goal_fix == 0:

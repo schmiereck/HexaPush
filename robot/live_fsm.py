@@ -365,7 +365,13 @@ def main() -> None:
     ap.add_argument("--stack-fix-pan", type=float, default=7.5,
                     help="--home-stack: Bilder mit |Kopf-Pan| ab diesem Wert geben E3a keine Fixes (v17t peilt unter Pan "
                          "kamerarelativ); Eigenbewegung laeuft weiter")
+    ap.add_argument("--home-e3a", choices=["pf", "h1", "b1"], default="pf",
+                    help="--home-stack: Posequelle. pf = HexaPush-PoseFilter (unverankert, Standard); h1 / b1 = "
+                         "NetResearch E3aH1 / E3aB1 im policy_server (Heimstart: Roboter steht in der Mitte mit "
+                         "Blick +x bei geraden, -x bei ungeraden Aufgaben; h1 nur fuer --encoder v17t trainiert)")
     args = ap.parse_args()
+    if args.home_e3a != "pf" and not args.home_stack:
+        ap.error("--home-e3a braucht --home-stack")
     if args.home_stack and args.home_overhead:
         ap.error("--home-stack und --home-overhead schliessen sich aus")
     if args.home_stack and args.range_head == "off":
@@ -415,7 +421,9 @@ def main() -> None:
 
     conn, srv = connect_policy_server(args.port, args.start_server)
     _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None,
-                 "cip_encoder": args.cip_encoder})
+                 "cip_encoder": args.cip_encoder, **({"e3a": args.home_e3a} if args.home_e3a != "pf" else {})})
+    if args.home_e3a != "pf":   # home start: facing +x (goal B) for target goal A tasks, -x else (NetResearch yaw0)
+        _call(conn, {"op": "hexa_e3a_reset", "yaw0": 0.0 if args.task % 2 == 0 else math.pi})
     if args.gru:
         _call(conn, {"op": "hexa_reset"})
     range_key = {"cls": "dist_cls", "geo": "dist_geo"}.get(args.range_head)
@@ -441,8 +449,13 @@ def main() -> None:
         from robot.planner.stack import PlannerStack
         from robot.target_memory import MOTION_TRAIN, PoseFilter, PoseParams
         # unanchored start (12 heading hypotheses near the midpoint), motion table calibrated on the train split
-        stack = PlannerStack(SingleCanToGoal(args.task), PoseFilter(PoseParams(motion=MOTION_TRAIN)),
-                             fix_pan_max_deg=args.stack_fix_pan)
+        if args.home_e3a == "pf":
+            pose_src = PoseFilter(PoseParams(motion=MOTION_TRAIN))
+        else:
+            from robot.planner.e3a_remote import RemotePose
+            pose_src = RemotePose()
+        stack = PlannerStack(SingleCanToGoal(args.task), pose_src, fix_pan_max_deg=args.stack_fix_pan)
+    prev_cyc = 1.0
     stk_phase: list[str] = []
     stk_pose: list[np.ndarray] = []
     stk_valid: list[bool] = []
@@ -511,6 +524,12 @@ def main() -> None:
                     pc_dist = np.asarray(a_pc[range_key][0], np.float32)
                     pc_pos = with_range(pc_pos, pc_dist)
             pc_dists.append(pc_dist)
+            if stack is not None and args.home_e3a != "pf":
+                h_e3a, a_e3a = _call(conn, {"op": "hexa_e3a_step"},
+                                     {"fov": arrs["fov"], "per": arrs["per"], "head": arrs["head"],
+                                      "prev": np.array([prev_exec if step > 0 else 13], np.int64),
+                                      "cycles": np.array([prev_cyc], np.float32)})
+                stack.pf.update(h_e3a, a_e3a)
             seen = stack.observe(pc_pos, pc_vis, pan_deg, tilt_deg) if (stack is not None and pc_pos is not None) else False
             g_blocked = False
             if phase == "home" and guard is not None:
@@ -769,6 +788,7 @@ def main() -> None:
                 can_guard.move(act, args.hold * cycles if act in LOCOMOTION else 0.0)
             prev_exec = act
             prev_exec_gru = act
+            prev_cyc = cycles
             if quit_req:
                 break
             if act in LOCOMOTION:
@@ -862,6 +882,7 @@ def main() -> None:
             stack_e2_action=np.asarray(stk_prop, np.int16),
             stack_veto_reason=np.asarray(stk_veto),
             stack_fix_pan_deg=np.asarray(float(args.stack_fix_pan), np.float32),
+            stack_e3a=np.asarray(args.home_e3a),
             stack_e1_fired=np.asarray(json.dumps(stack.e1.fired)),
         )
     snaps = gt.finish() if gt is not None else []
