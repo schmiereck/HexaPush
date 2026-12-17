@@ -1,0 +1,92 @@
+import math
+
+import numpy as np
+
+from robot.target_memory import FRONT, GOALS_XY, MOTION_LIVE, PoseFilter
+
+
+def _rel(pose, xy):
+    x, y, th = pose
+    d = np.asarray(xy, float) - [x, y]
+    c, s = math.cos(th), math.sin(th)
+    return np.array([c * d[0] + s * d[1], -s * d[0] + c * d[1]])
+
+
+def _percept(pose, goals=(0, 1), cans=None):
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    for g in goals:
+        pos[4 + g], vis[4 + g] = _rel(pose, GOALS_XY[g]), 0.95
+    for k, xy in (cans or {}).items():
+        pos[k], vis[k] = _rel(pose, xy), 0.95
+    return pos, vis
+
+
+def _step(pose, a):
+    fwd, left, dyaw = MOTION_LIVE[a]
+    x, y, th = pose
+    c, s = math.cos(th), math.sin(th)
+    return np.array([x + c * fwd - s * left, y + s * fwd + c * left, th + math.radians(dyaw)])
+
+
+def test_dead_reckoning_follows_motion_table():
+    true = np.array([0.1, -0.1, 0.3])
+    pf = PoseFilter(init=true, correct=False)
+    for a in [1, 1, 3, 5, 6, 2, 4, 1]:
+        pf.move(a)
+        true = _step(true, a)
+    assert np.allclose(pf.pose[:2], true[:2], atol=1e-9)
+    assert abs((pf.pose[2] - true[2] + math.pi) % (2 * math.pi) - math.pi) < 1e-9
+
+
+def test_goal_fix_pulls_wrong_start_back():
+    true = np.array([0.2, 0.1, math.radians(170)])
+    pf = PoseFilter(init=[0.3, 0.0, math.radians(160)])
+    for _ in range(30):     # 10 cm / 10 deg off its tight start: the process noise of each step lets the fixes pull it in
+        pf.observe(*_percept(true))
+        pf.move(0)
+    assert math.hypot(*(pf.pose[:2] - true[:2])) < 0.04
+    assert abs(pf.pose[2] - true[2]) < math.radians(3)
+
+
+def test_unknown_heading_resolved_from_goals():
+    true = np.array([0.05, -0.05, math.radians(-100)])
+    pf = PoseFilter()
+    for a in [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]:   # turn on the spot until a goal was seen
+        pos, vis = _percept(true, goals=[g for g in (0, 1) if abs(math.atan2(*_rel(true, GOALS_XY[g])[::-1])) < 0.36])
+        pf.observe(pos, vis)
+        pf.move(a)
+        true = _step(true, a)
+    err = abs((pf.pose[2] - true[2] + math.pi) % (2 * math.pi) - math.pi)
+    assert math.degrees(err) < 15
+    assert math.hypot(*(pf.pose[:2] - true[:2])) < 0.12
+
+
+def test_outlier_goal_sighting_is_rejected():
+    true = np.array([0.0, 0.0, 0.0])
+    pf = PoseFilter(init=true)
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[5], vis[5] = (-0.6, 0.4), 0.95      # 'goal B' reported behind-left: impossible at this pose
+    pf.observe(pos, vis)
+    assert pf.rejects == 1 and pf.relocalised == 0 and np.allclose(pf.pose, true)
+
+
+def test_can_map_world_frame_and_carry():
+    true = np.array([0.0, 0.0, 0.0])
+    pf = PoseFilter(init=true)
+    can = np.array([FRONT + 0.04, 0.0])        # in the pusher
+    for _ in range(2):
+        pf.observe(*_percept(true, goals=(), cans={2: can}))
+    assert pf.cans_known()[2] and np.allclose(pf.cans_world()[2], can, atol=1e-6)
+    pf.move(1)
+    true = _step(true, 1)
+    assert np.allclose(pf.cans_body()[2], can, atol=1e-6)        # rides along in front of the robot
+    assert pf.cans_world()[2][0] > can[0]
+
+
+def test_lost_pose_is_widened_and_relocalised():
+    true = np.array([-0.3, 0.1, math.radians(20)])
+    pf = PoseFilter(init=[0.2, -0.1, math.radians(-30)])     # half a metre and 50 deg off: every fix is rejected
+    for _ in range(40):
+        pf.observe(*_percept(true))
+    assert pf.relocalised >= 1
+    assert math.hypot(*(pf.pose[:2] - true[:2])) < 0.08

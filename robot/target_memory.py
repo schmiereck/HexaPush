@@ -261,3 +261,204 @@ class ObjectMemory:
 
     def code(self, pan: float, target_can: int, target_goal: int) -> int:
         return code_v0(self.pos, self.shown.astype(float), pan, target_can, target_goal)
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# E3a world pose (wiki/19, SPEC v0.3 draft): where on the table am I? Geometric baseline, own camera and steps only.
+# ------------------------------------------------------------------------------------------------------------------
+
+# The two goals are the only fixed landmarks the encoder reports (objects 4, 5); table frame of the overhead camera.
+GOALS_XY = np.array([[-0.75, 0.0], [0.75, 0.0]])
+
+
+def _wrap(a: float) -> float:
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+@dataclass
+class PoseParams:
+    # process noise per gait cycle; overhead 2026-12-16 (last 120 runs): forward sd ~1 cm, yaw sd 3 deg (5 deg turns)
+    q_pos: float = 0.012
+    q_pos_rel: float = 0.3      # plus this share of the commanded step length
+    q_yaw_deg: float = 3.0
+    q_yaw_rel: float = 0.3      # plus this share of the commanded turn
+    # goal fix: bearing sd and range sd (range head cls is coarse far away)
+    r_bear_deg: float = 6.0
+    r_range: float = 0.10
+    r_range_rel: float = 0.25
+    gate: float = 3.0           # Mahalanobis gate (per fix, 2 dof) — a fix further off is dropped as an outlier
+    vis_min: float = 0.5
+    # this many goal fixes in a row rejected by every hypothesis: the pose is lost (stalled at a rail, pushed, wrong
+    # start) -> widen the covariance so the next fixes can pull it back
+    lost_after: int = 4
+    lost_pos: float = 0.10
+    lost_yaw_deg: float = 20.0
+    # no known start: robot near the table midpoint, heading unknown -> yaw hypotheses
+    home_sd: float = 0.15
+    n_yaw: int = 12
+    # world can map
+    can_blend: float = 0.5
+    can_gate: float = 0.25
+    can_hit: float = 1.0
+    can_miss: float = 0.05      # per step without a sighting (slow fade, cans rarely move unless pushed)
+    can_on: float = 1.0
+
+
+class _Hyp:
+    __slots__ = ("m", "P", "logw")
+
+    def __init__(self, m, P, logw=0.0):
+        self.m, self.P, self.logw = np.asarray(m, float), np.asarray(P, float), logw
+
+
+class PoseFilter:
+    """Robot pose in the table frame (x, y, yaw) from executed steps (MOTION_LIVE) and goal sightings; plus a world map
+    of the four cans built from the encoder's sightings through that pose. One EKF per yaw hypothesis; with a known
+    start pose there is only one. `pose` is the best hypothesis' mean, `sigma` its position sd in m."""
+
+    def __init__(self, params: PoseParams | None = None, init=None, correct: bool = True):
+        self.p = params or PoseParams()
+        self.correct = correct
+        p = self.p
+        if init is not None:
+            self.hyps = [_Hyp(init, np.diag([0.02 ** 2, 0.02 ** 2, math.radians(3) ** 2]))]
+        else:
+            P0 = np.diag([p.home_sd ** 2, p.home_sd ** 2, math.radians(360 / p.n_yaw / 2) ** 2])
+            self.hyps = [_Hyp([0.0, 0.0, _wrap(2 * math.pi * i / p.n_yaw)], P0.copy(), -math.log(p.n_yaw))
+                         for i in range(p.n_yaw)]
+        self.can_xy = np.zeros((4, 2))
+        self.can_conf = np.zeros(4)
+        self.can_seen = np.zeros(4, bool)
+        self.fixes = 0
+        self.rejects = 0
+        self.rejects_in_row = 0
+        self.relocalised = 0
+
+    # -- state read-out -------------------------------------------------------------------------------------------
+    def best(self) -> _Hyp:
+        return max(self.hyps, key=lambda h: h.logw)
+
+    @property
+    def pose(self) -> np.ndarray:
+        return self.best().m.copy()
+
+    @property
+    def sigma(self) -> float:
+        P = self.best().P
+        return float(math.sqrt(max(P[0, 0], P[1, 1])))
+
+    def cans_world(self) -> np.ndarray:
+        return self.can_xy.copy()
+
+    def cans_known(self) -> np.ndarray:
+        return self.can_seen & (self.can_conf >= self.p.can_on)
+
+    def cans_body(self) -> np.ndarray:
+        x, y, yaw = self.pose
+        d = self.can_xy - np.array([x, y])
+        c, s = math.cos(yaw), math.sin(yaw)
+        return np.stack([c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]], -1)
+
+    # -- predict ----------------------------------------------------------------------------------------------------
+    def move(self, action: int, cycles: float = 1.0) -> None:
+        p = self.p
+        fwd, left, dyaw = MOTION_LIVE.get(int(action), (0.0, 0.0, 0.0))
+        fwd, left, dyaw = fwd * cycles, left * cycles, math.radians(dyaw * cycles)
+        qp = (p.q_pos * cycles + p.q_pos_rel * math.hypot(fwd, left)) ** 2
+        qy = (math.radians(p.q_yaw_deg) * cycles + p.q_yaw_rel * abs(dyaw)) ** 2
+        for h in self.hyps:
+            x, y, th = h.m
+            c, s = math.cos(th), math.sin(th)
+            h.m = np.array([x + c * fwd - s * left, y + s * fwd + c * left, _wrap(th + dyaw)])
+            F = np.array([[1, 0, -s * fwd - c * left], [0, 1, c * fwd - s * left], [0, 0, 1]])
+            h.P = F @ h.P @ F.T + np.diag([qp, qp, qy])
+        self._carry(action, cycles)
+
+    def _carry(self, action: int, cycles: float) -> None:
+        """A can in the pusher funnel moves with the robot: re-place it in front of the robot's new pose."""
+        rel = self.cans_body_prev if hasattr(self, "cans_body_prev") else None
+        if rel is None:
+            return
+        x, y, yaw = self.pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        for k in range(4):
+            rx, ry = rel[k]
+            if self.can_seen[k] and 0 < rx - FRONT < PUSHER_DEPTH and abs(ry) < PUSHER_HALF_W:
+                self.can_xy[k] = [x + c * rx - s * ry, y + s * rx + c * ry]
+
+    # -- correct ----------------------------------------------------------------------------------------------------
+    def observe(self, pos, vis, pan: float = 0.0, tilt: float = 0.0) -> None:
+        """Fold one frame's percept in: goal sightings correct the pose, can sightings update the world can map."""
+        p = self.p
+        pos = np.asarray(pos, float)
+        vis = np.asarray(vis, float)
+        if self.correct:
+            for g in range(2):
+                if vis[4 + g] > p.vis_min:
+                    self._fix(GOALS_XY[g], pos[4 + g])
+            if len(self.hyps) > 1:
+                self._prune()
+        x, y, yaw = self.pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        for k in range(4):
+            if vis[k] > p.vis_min:
+                rx, ry = pos[k]
+                w = np.array([x + c * rx - s * ry, y + s * rx + c * ry])
+                if self.can_seen[k] and float(np.hypot(*(w - self.can_xy[k]))) <= p.can_gate:
+                    self.can_xy[k] += p.can_blend * (w - self.can_xy[k])
+                    self.can_conf[k] = min(4.0, self.can_conf[k] + p.can_hit)
+                elif not self.can_seen[k] or self.can_conf[k] < p.can_on:
+                    self.can_xy[k], self.can_conf[k], self.can_seen[k] = w, p.can_hit, True
+                else:
+                    self.can_conf[k] = max(0.0, self.can_conf[k] - p.can_hit)
+            elif self.can_seen[k]:
+                self.can_conf[k] = max(0.0, self.can_conf[k] - p.can_miss)
+        self.cans_body_prev = self.cans_body()
+
+    def _fix(self, goal_xy, rel) -> None:
+        p = self.p
+        r_m = float(math.hypot(*rel))
+        if r_m < 0.05:
+            return
+        z = np.array([r_m, math.atan2(rel[1], rel[0])])
+        R = np.diag([(p.r_range + p.r_range_rel * r_m) ** 2, math.radians(p.r_bear_deg) ** 2])
+        used = False
+        for h in self.hyps:
+            x, y, th = h.m
+            dx, dy = goal_xy[0] - x, goal_xy[1] - y
+            q = dx * dx + dy * dy
+            r = math.sqrt(q)
+            zh = np.array([r, _wrap(math.atan2(dy, dx) - th)])
+            H = np.array([[-dx / r, -dy / r, 0.0], [dy / q, -dx / q, -1.0]])
+            S = H @ h.P @ H.T + R
+            nu = z - zh
+            nu[1] = _wrap(nu[1])
+            Si = np.linalg.inv(S)
+            d2 = float(nu @ Si @ nu)
+            if d2 > p.gate ** 2:
+                h.logw += -0.5 * p.gate ** 2   # outlier for this hypothesis: capped penalty
+                continue
+            K = h.P @ H.T @ Si
+            h.m = h.m + K @ nu
+            h.m[2] = _wrap(h.m[2])
+            h.P = (np.eye(3) - K @ H) @ h.P
+            h.logw += -0.5 * d2 - 0.5 * math.log(np.linalg.det(2 * math.pi * S))
+            used = True
+        if used:
+            self.fixes += 1
+            self.rejects_in_row = 0
+        else:
+            self.rejects += 1
+            self.rejects_in_row += 1
+            if self.rejects_in_row >= p.lost_after:
+                widen = np.diag([p.lost_pos ** 2, p.lost_pos ** 2, math.radians(p.lost_yaw_deg) ** 2])
+                for h in self.hyps:
+                    h.P = h.P + widen
+                self.rejects_in_row = 0
+                self.relocalised += 1
+
+    def _prune(self) -> None:
+        mx = max(h.logw for h in self.hyps)
+        for h in self.hyps:
+            h.logw -= mx
+        self.hyps = [h for h in self.hyps if h.logw > -20.0]
