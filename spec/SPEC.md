@@ -1,6 +1,6 @@
-# HexaPush — Gemeinsame Spezifikation (`SPEC v0.3.2`)
+# HexaPush — Gemeinsame Spezifikation (`SPEC v0.3.3`)
 
-Version: `0.3.2` (Kopf-Pan-Befund in §7.2 festgeschrieben: `head_pan_deg` ist der kommandierte Winkel — real live `~0,6 ×` Befehl laut `overhead_v1`-Kopfmarker über `531` Episoden; `v17*`-Peilungen sind unter Pan kamerarelativ, Übergangsregel `|head_pan_deg| < 7,5°` für `E3a`-Fixes, Zielbild analytische Kamera→Körper-Rotation nach N2; aufbauend auf `0.3.1` mit `Subgoal.reverse_ok` und `0.3.0`: hierarchischer Planer-Vertrag `E3a / E3b → E2 / E1` oberhalb von `safety_v2.8`, `0.2.6` / `safety_v2.8`, `sim_s1_v5`/`MOTION_LIVE`, eingefrorene 12-Bit-Portcodes `code_v0`/`h0`, `overhead_v1` und `sim_obstacle`).  
+Version: `0.3.3` (Neue realistische Opt-in-Simulations-Spec **`sim_s1_v7`** in `sim/hexapush_sim.py` + `tools/measure_real_kinematics.py`: aus `181` echten `overhead_v1`-Trainings-Episoden streng `< 1797438600` kalibrierte asymmetrische Gangschritte `MOTION_V7`, 3-Achsen-Schritt-/Episodenrauschen, alternierendes Tripod-Pendeln `lag1 ≈ -0,25` inkl. Mid-Step-Sway, reale `~0,64×`-Kopf-Pan-Kennlinie und leichtes Kamera-Settle-Wackeln; `sim_s1_v4..v6` bitgenau unverändert; aufbauend auf `0.3.2` Kopf-Pan-Gate, `0.3.1` `Subgoal.reverse_ok`, `0.3.0` `E3a/E3b → E2/E1`, `0.2.6` `safety_v2.8`, `code_v0`/`h0`, `overhead_v1` und `sim_obstacle`).  
 Änderungen an Schnittstellen oder Codes erhöhen die Versionsnummer und werden über ACC abgestimmt. Bestehende Port-Codes (`code_v0`, `h0`) werden niemals nachträglich umgedeutet; Erweiterungen erhalten eigene Versionsnamen (`code_v1`, `h1`, `e3a_v1`, `subgoal_v1`).
 
 ---
@@ -57,6 +57,11 @@ Beide Seiten (`sim/` und `robot/`) rufen **exakt dieselbe Referenz-Implementieru
   - **Fortbewegung (`1..6`):** Ein Regelschritt hält das Gangkommando für **einen vollen Gangzyklus `DT_LOCO_V5 = 1.00 s`**. Nach einem Kopf-Kommando (`9..12`) wartet der reale Roboter vor Beinbewegung standardmäßig **`--settle 1.0 s`**, um Unterspannungs-Reboots des Raspberry Pi zu vermeiden.
   - **Kopf & Stillstand (`0, 9..12`):** Schrittzeit **`0.20 s`**.
   - **Optionales Schrittmengen-Feld (`amount`):** Automaten können zusätzlich ein `4-Bit`-Mengenfeld (`0..15`, Einheit **`0.25` Gangzyklen**, Standard `4 = 1.0` Zyklus) ausgeben (`robot/live_fsm.py --amount`).
+
+- **Realistische Hardware-Annäherung `sim_s1_v7` (Opt-in, `SPEC v0.3.3`, kalibriert per [tools/measure_real_kinematics.py](file:///C:/Users/thomas/Projekte/HexaPush/tools/measure_real_kinematics.py) ausschließlich auf `181` echten Trainings-Episoden `< 1797438600`):** Baut auf `sim_s1_v6` (`GEOMETRY_V6`, `LOOK_V6`) auf, behält für gleiche Seeds dieselben Start-Szenen (eigener Zufallsstrom `v7_rng`), und modelliert das reale Gang- und Pendelverhalten des RaspClaws:
+  - Asymmetrische mittlere 1-s-Schritte (`MOTION_V7`): `FORWARD (+3.54 cm, 0.00 cm, -1.90°)`, `BACKWARD (-3.47 cm, -0.21 cm, +1.90°)`, `TURN_LEFT (-0.35 cm, -0.19 cm, +16.70°)`, `TURN_RIGHT (+0.29 cm, -0.07 cm, -16.20°)`, `ARC_LEFT (+2.38 cm, +0.06 cm, +3.50°)`, `ARC_RIGHT (+2.35 cm, -0.01 cm, -6.50°)`.
+  - Unabhängiges 3-Achsen-Schritt- und Episodenrauschen (`MOTION_V7_STEP_SD`, `MOTION_V7_EP_SD`) plus **alternierendes Tripod-Pendeln** (Endpendeln mit `lag1 ≈ -0,25` in Quer- und Gierbewegung sowie sinusförmiges Mid-Step-Sway `±5 mm` / `±2,2°` während der `1.0 s`-MuJoCo-Physikrampe und leichtes Kamera-Pitch-/Roll-Settle-Wackeln `±0,8°`).
+  - Reale Kopf-Pan-Kennlinie: `obs["head_pan_deg"]` bleibt der kommandierte Winkel, während Kamera-Render und `gt_head_pan_tilt_deg[:, 0]` den tatsächlichen Winkel `~0,60..0,68 × Befehl - 2,6° ± 1,0°` verwenden.
 
 | `action_id` | Name | RaspClaws TCP | Reale Wirkung je Schritt (`sim_s1_v5`) | Status / Bedeutung |
 | :---: | :--- | :--- | :--- | :--- |

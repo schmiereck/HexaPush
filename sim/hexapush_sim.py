@@ -32,7 +32,7 @@ from .safety_detector import (
 )
 
 SIM_SPEC_VERSION = "sim_s1_v5"          # Standard; SimConfig(spec="sim_s1_v4") gibt das alte Verhalten
-SIM_SPECS = ("sim_s1_v4", "sim_s1_v5", "sim_s1_v6")   # v6 = v5 + gemessene Kamera (GEOMETRY_V6), opt-in
+SIM_SPECS = ("sim_s1_v4", "sim_s1_v5", "sim_s1_v6", "sim_s1_v7")   # v6 = v5 + Kamera/Farben; v7 = v6 + reale Gangkinematik/Pendeln/Pan
 DT_STEP = 0.20                          # v4: jede Aktion 0,2 s; v5: Kopf und STOP 0,2 s
 DT_LOCO_V5 = 1.00                       # v5: eine Fortbewegungsaktion = ein Gangzyklus von ~1 s (ProveNet 1ffd0e4)
 TABLE_X, TABLE_Y = 0.75, 0.40          # halbe Innenmasse
@@ -57,6 +57,51 @@ MOTION_V5 = {
     0: (0.0, 0.0, 0.0), 1: (0.032, 0.0, 0.0), 2: (-0.030, 0.0, 0.0), 3: (0.0, 0.0, 13.0), 4: (0.0, 0.0, -13.0),
     5: (0.020, 0.0, 10.0), 6: (0.020, 0.0, -10.0), 7: (0.0, 0.0, 13.0), 8: (0.0, 0.0, -13.0),
 }
+# sim_s1_v7 (2026-12-17, tools/measure_real_kinematics.py auf train_recent: 181 echte overhead_v1-Episoden
+# streng < TEST_FROM_STAMP=1797438600): reale asymmetrische Schrittweiten, unabhaengiges 3-Achsen-Rauschen,
+# Episoden-Drift und alternierendes Tripod-Pendeln (gemessene lag1-Korrelation ~ -0,25 in Quer- & Gierbewegung)
+# sowie reale Kopf-Pan-Kennlinie (~0,64x Befehl - 2,6 Grad).
+MOTION_V7 = {
+    0: (0.0, 0.0, 0.0),
+    1: (0.0354, 0.0000, -1.90),
+    2: (-0.0347, -0.0021, 1.90),
+    3: (-0.0035, -0.0019, 16.70),
+    4: (+0.0029, -0.0007, -16.20),
+    5: (0.0238, 0.0006, 3.50),
+    6: (0.0235, -0.0001, -6.50),
+    7: (-0.0035, -0.0019, 16.70),        # STRAFE_LEFT = TURN_LEFT auf RaspClaws
+    8: (+0.0029, -0.0007, -16.20),        # STRAFE_RIGHT = TURN_RIGHT auf RaspClaws
+}
+MOTION_V7_STEP_SD = {
+    0: (0.0, 0.0, 0.0),
+    1: (0.0085, 0.0046, 1.56),
+    2: (0.0103, 0.0044, 1.26),
+    3: (0.0040, 0.0040, 3.37),
+    4: (0.0039, 0.0042, 3.41),
+    5: (0.0057, 0.0036, 2.15),
+    6: (0.0059, 0.0040, 3.56),
+    7: (0.0040, 0.0040, 3.37),
+    8: (0.0039, 0.0042, 3.41),
+}
+MOTION_V7_EP_SD = {
+    0: (0.0, 0.0, 0.0),
+    1: (0.0032, 0.0018, 0.70),
+    2: (0.0041, 0.0015, 0.59),
+    3: (0.0013, 0.0013, 1.48),
+    4: (0.0013, 0.0013, 1.32),
+    5: (0.0020, 0.0016, 0.74),
+    6: (0.0021, 0.0014, 1.41),
+    7: (0.0013, 0.0013, 1.48),
+    8: (0.0013, 0.0013, 1.32),
+}
+V7_PENDULUM_SHARE = 0.60                 # Anteil von step_sd als alternierendes Tripod-Endpendeln (lag1 ~ -0,25)
+V7_MIDSTEP_SWAY_M = 0.005                # seitliches Tripod-Pendeln waehrend des 1-s-Gangzyklus (+-5 mm)
+V7_MIDSTEP_SWAY_DEG = 2.2                # Gier-Pendeln waehrend des 1-s-Gangzyklus (+-2,2 Grad)
+V7_PAN_GAIN_RANGE = (0.60, 0.68)         # reale Kopf-Drehung / Befehl (train_all 0,62, train_recent 0,67, ps1 0,60)
+V7_PAN_OFFSET_MEAN_DEG = -2.6            # reale Pan-0-Mittenablage (train_recent -2,8, test -2,6, ps1 -3,0)
+V7_PAN_OFFSET_SD_DEG = 0.8
+V7_PAN_STEP_SD_DEG = 1.0                 # Kopfmarker-Streuung von Schritt zu Schritt
+V7_CAM_SETTLE_SD_DEG = 0.8               # leichtes Pitch-/Roll-Wackeln des 6-Bein-Rumpfs am Schrittende
 PAN_LIM, TILT_MIN, TILT_MAX = 60.0, -45.0, 30.0
 HOME_PAN, HOME_TILT = 0.0, 0.0            # SPEC v0.1.2: Home waagerecht
 # sim_s1_v4: echter RaspClaws (ProveNet 2a5ec31, Move.py): ein LOOK_LEFT/RIGHT = 2 x 15 PWM = 15 Grad; LOOK_DOWN klemmt
@@ -360,9 +405,12 @@ _Q_CAM0 = np.empty(4)
 mujoco.mju_mat2Quat(_Q_CAM0, np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]], float).ravel())  # Kamera blickt nach +x
 
 
-def head_quat(pan_deg: float, tilt_deg: float) -> np.ndarray:
-    """Pan um +z (positiv = links), Tilt um -y (negativ = nach unten), dann Kamera-Grundlage."""
-    return _quat_mul(_quat_mul(_axis_quat((0, 0, 1), pan_deg), _axis_quat((0, -1, 0), tilt_deg)), _Q_CAM0)
+def head_quat(pan_deg: float, tilt_deg: float, roll_deg: float = 0.0) -> np.ndarray:
+    """Pan um +z (positiv = links), Tilt um -y (negativ = nach unten), optional Roll um +x, dann Kamera-Grundlage."""
+    q = _quat_mul(_axis_quat((0, 0, 1), pan_deg), _axis_quat((0, -1, 0), tilt_deg))
+    if roll_deg:
+        q = _quat_mul(q, _axis_quat((1, 0, 0), roll_deg))
+    return _quat_mul(q, _Q_CAM0)
 
 
 BAND_RGB = ((0.95, 0.85, 0.15), (0.95, 0.95, 0.92), (0.78, 0.66, 0.30), (0.08, 0.08, 0.08), (0.75, 0.75, 0.78))
@@ -571,15 +619,16 @@ class HexaPushSim:
     def __init__(self, cfg: SimConfig | None = None, seed: int = 0):
         self.cfg = cfg or SimConfig()
         assert self.cfg.spec in SIM_SPECS, self.cfg.spec
-        if self.cfg.spec == "sim_s1_v6" and self.cfg.geometry == Geometry():   # v6: gemessene Kamera, sonst wie v5
+        if self.cfg.spec in ("sim_s1_v6", "sim_s1_v7") and self.cfg.geometry == Geometry():   # v6/v7: gemessene Kamera
             self.cfg = replace(self.cfg, geometry=GEOMETRY_V6)
-        if self.cfg.spec == "sim_s1_v6":             # v6: gemessene Farben, wo die Szene noch die v5-Standards hat
+        if self.cfg.spec in ("sim_s1_v6", "sim_s1_v7"):     # v6/v7: gemessene Farben, wo noch v5-Standards stehen
             d0, R = Randomization(), self.cfg.rand
             upd = {k: v for k, v in LOOK_V6.items() if getattr(R, k) == getattr(d0, k)}
             if upd:
                 self.cfg = replace(self.cfg, rand=replace(R, **upd))
         self.rng = np.random.default_rng(seed)
         self.cam_rng = np.random.default_rng([seed, 7919])     # eigener Strom fuer camera_look (Dynamik bleibt gleich)
+        self.v7_rng = np.random.default_rng([seed, 104729])    # eigener Strom fuer v7-Kinematik (gleiche Start-Szenen wie v6)
         self._last_a = 0
         self.renderer = None
         self.model = None
@@ -611,6 +660,25 @@ class HexaPushSim:
         j = self.cfg.rand.cam_pitch_jit
         self.pitch = self.cfg.geometry.cam_pitch_deg + self.rng.uniform(-j, j)
         self.pan, self.tilt = HOME_PAN, HOME_TILT
+        self.pan_actual = HOME_PAN
+        self._cam_pitch_step = 0.0
+        self._cam_roll_step = 0.0
+        self._wobble_phase = 1.0
+        self._ep_bias: dict[int, tuple[float, float, float]] = {}
+        self._pan_gain = 1.0
+        self._pan_offset = 0.0
+        if self.cfg.spec == "sim_s1_v7":
+            v = self.v7_rng
+            self._wobble_phase = 1.0 if v.random() < 0.5 else -1.0
+            for a, esd in MOTION_V7_EP_SD.items():
+                self._ep_bias[a] = (
+                    float(v.normal(0.0, esd[0])) if esd[0] > 0 else 0.0,
+                    float(v.normal(0.0, esd[1])) if esd[1] > 0 else 0.0,
+                    float(v.normal(0.0, esd[2])) if esd[2] > 0 else 0.0,
+                )
+            self._pan_gain = float(v.uniform(*V7_PAN_GAIN_RANGE))
+            self._pan_offset = float(v.normal(V7_PAN_OFFSET_MEAN_DEG, V7_PAN_OFFSET_SD_DEG))
+            self.pan_actual = self._sample_pan_actual(jitter=False)
         self.t = 0
         self.time_sec = 0.0
         self.n_distractors = start["n_distractors"]
@@ -664,20 +732,31 @@ class HexaPushSim:
             out[:, k] = (sx * c[:, 0] > TABLE_X - CAN_R - self.cfg.goal_depth) & (np.abs(c[:, 1]) < GOAL_W / 2) & (c[:, 2] > 0.03)
         return out
 
+    def _sample_pan_actual(self, jitter: bool = True) -> float:
+        """sim_s1_v7: tatsaechlicher Kopfwinkel aus kommandiertem self.pan (~0,64x Befehl + Offset + Streuung)."""
+        if self.cfg.spec != "sim_s1_v7":
+            return float(self.pan)
+        jit = float(self.v7_rng.normal(0.0, V7_PAN_STEP_SD_DEG)) if jitter else 0.0
+        return float(np.clip(self._pan_gain * self.pan + self._pan_offset + jit, -PAN_LIM, PAN_LIM))
+
     def gt(self) -> dict:
         x, y, yaw = self.robot_pose()
+        pan_gt = self.pan_actual if self.cfg.spec == "sim_s1_v7" else self.pan
         return {"gt_robot_xy_yaw": np.array([x, y, yaw], np.float32),
                 "gt_cans_xy": self.cans_xyz()[:, :2].astype(np.float32),
                 "gt_goals_xy": GOALS_XY,
-                "gt_head_pan_tilt_deg": np.array([self.pan, self.tilt], np.float32),
+                "gt_head_pan_tilt_deg": np.array([pan_gt, self.tilt], np.float32),
                 "gt_can_in_pusher": self.can_in_pusher()}
 
     # ---------------------------------------------------------------- Bild
     def render_rgb(self) -> np.ndarray:
-        self.model.cam_quat[self.cam] = head_quat(self.pan, self.tilt + self.pitch)
+        pan_eff = self.pan_actual if self.cfg.spec == "sim_s1_v7" else self.pan
+        self.model.cam_quat[self.cam] = head_quat(
+            pan_eff, self.tilt + self.pitch + self._cam_pitch_step, self._cam_roll_step
+        )
         g = self.cfg.geometry
-        if g.cam_pivot_x is not None:                # v6: Linse kreist beim Schwenken um die Achse
-            r, a = g.cam_pos[0] - g.cam_pivot_x, math.radians(self.pan)
+        if g.cam_pivot_x is not None:                # v6/v7: Linse kreist beim Schwenken um die Achse
+            r, a = g.cam_pos[0] - g.cam_pivot_x, math.radians(pan_eff)
             self.model.cam_pos[self.cam][:2] = g.cam_pivot_x + r * math.cos(a), r * math.sin(a)
         mujoco.mj_forward(self.model, self.data)
         self.renderer.update_scene(self.data, camera=self.cam)
@@ -741,10 +820,21 @@ class HexaPushSim:
         a = int(action)
         if not 0 <= a < NUM_ACTIONS:
             raise ValueError(f"action {a} not in 0..12")
-        v5 = self.cfg.spec in ("sim_s1_v5", "sim_s1_v6")
+        v7 = self.cfg.spec == "sim_s1_v7"
+        v5 = self.cfg.spec in ("sim_s1_v5", "sim_s1_v6", "sim_s1_v7")
         if a in MOTION:
             dt = DT_LOCO_V5 if (v5 and a != 0) else DT_STEP
-            self._move(*(MOTION_V5 if v5 else MOTION)[a], dt=dt)
+            if v7:
+                self._move_v7(a, dt=dt)
+                self.pan_actual = self._sample_pan_actual(jitter=(a != 0))
+                if a != 0:
+                    self._cam_pitch_step = float(self.v7_rng.normal(0.0, V7_CAM_SETTLE_SD_DEG))
+                    self._cam_roll_step = float(self.v7_rng.normal(0.0, V7_CAM_SETTLE_SD_DEG))
+                else:
+                    self._cam_pitch_step *= 0.5
+                    self._cam_roll_step *= 0.5
+            else:
+                self._move(*(MOTION_V5 if v5 else MOTION)[a], dt=dt)
         else:
             dt = DT_STEP
             if a == ACTION_LOOK_LEFT:
@@ -755,7 +845,11 @@ class HexaPushSim:
                 self.tilt = TILT_DOWN
             elif a == ACTION_LOOK_HOME:
                 self.pan, self.tilt = HOME_PAN, HOME_TILT
-            self._move(0.0, 0.0, 0.0)
+            if v7:
+                self.pan_actual = self._sample_pan_actual(jitter=True)
+                self._move_v7(0, dt=dt)
+            else:
+                self._move(0.0, 0.0, 0.0)
         self.t += 1
         self.time_sec += dt
         obs = self._observe(a)
@@ -773,6 +867,50 @@ class HexaPushSim:
         ramp = int(n * 0.75)
         for i in range(n):
             d.ctrl[:3] = start + (goal - start) * min(1.0, (i + 1) / ramp)
+            mujoco.mj_step(m, d)
+
+    def _move_v7(self, a: int, dt: float = DT_STEP):
+        """sim_s1_v7: reale asymmetrische Schrittweiten + 3-Achsen-Rauschen + alternierendes Tripod-Pendeln."""
+        m, d = self.model, self.data
+        x, y, yaw = self.robot_pose()
+        start = np.array([x, y, yaw])
+        n = int(round(dt / m.opt.timestep))
+        if a == 0:
+            for _ in range(n):
+                d.ctrl[:3] = start
+                mujoco.mj_step(m, d)
+            return
+        v = self.v7_rng
+        mu = MOTION_V7[a]
+        sd = MOTION_V7_STEP_SD[a]
+        esd = MOTION_V7_EP_SD[a]
+        bias = self._ep_bias.get(a, (0.0, 0.0, 0.0))
+        self._wobble_phase = -self._wobble_phase
+        ph = self._wobble_phase
+        # Zerlegung der Schrittvarianz in Episoden-Drift, alternierendes Endpendeln (dy/dyaw) und weisses Rauschen
+        sd_fwd_in = math.sqrt(max(sd[0] ** 2 - esd[0] ** 2, 0.0))
+        pend_y = V7_PENDULUM_SHARE * sd[1]
+        sd_y_in = math.sqrt(max(sd[1] ** 2 - esd[1] ** 2 - pend_y ** 2, 0.0))
+        pend_yaw = V7_PENDULUM_SHARE * sd[2]
+        sd_yaw_in = math.sqrt(max(sd[2] ** 2 - esd[2] ** 2 - pend_yaw ** 2, 0.0))
+        fwd = mu[0] + bias[0] + float(v.normal(0.0, sd_fwd_in))
+        left = mu[1] + bias[1] + ph * pend_y + float(v.normal(0.0, sd_y_in))
+        yaw_deg = mu[2] + bias[2] + ph * pend_yaw + float(v.normal(0.0, sd_yaw_in))
+        c, s = math.cos(yaw), math.sin(yaw)
+        goal = np.array([x + c * fwd - s * left, y + s * fwd + c * left, yaw + math.radians(yaw_deg)])
+        ramp = int(n * 0.75)
+        sway_yaw = math.radians(V7_MIDSTEP_SWAY_DEG)
+        for i in range(n):
+            u = min(1.0, (i + 1) / ramp)
+            sway = ph * math.sin(2.0 * math.pi * u) if u < 1.0 else 0.0
+            base = start + (goal - start) * u
+            # Seitliches und Gier-Pendeln waehrend des 1-s-Tripod-Gangzyklus im Koerperrahmen
+            th_u = base[2]
+            cu, su = math.cos(th_u), math.sin(th_u)
+            lat = sway * V7_MIDSTEP_SWAY_M
+            d.ctrl[0] = base[0] - su * lat
+            d.ctrl[1] = base[1] + cu * lat
+            d.ctrl[2] = base[2] + sway * sway_yaw
             mujoco.mj_step(m, d)
 
     def _termination(self):

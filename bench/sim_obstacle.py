@@ -328,8 +328,8 @@ class _E3aHome:
     def reset(self):
         from robot.home_overhead import HomeOverhead
         from robot.target_memory import PoseFilter, PoseParams
-        from sim.hexapush_sim import MOTION, MOTION_V5
-        motion = MOTION_V5 if self.spec in ("sim_s1_v5", "sim_s1_v6") else MOTION
+        from sim.hexapush_sim import MOTION, MOTION_V5, MOTION_V7
+        motion = MOTION_V7 if self.spec == "sim_s1_v7" else MOTION_V5 if self.spec in ("sim_s1_v5", "sim_s1_v6") else MOTION
         # The home families start right after a capture; live, E3a has been running since the episode start and hands
         # over its pose with the error measured offline (tools/e3a_eval.py, held-out vh12-vt04, capture phase:
         # ~5-7 cm / ~10 deg median). So the filter starts at the true pose plus such an error (per-episode seed),
@@ -404,8 +404,8 @@ class _Stack:
         from robot.planner.e3b_experts import SingleCanToGoal
         from robot.planner.stack import PlannerStack
         from robot.target_memory import PoseFilter, PoseParams
-        from sim.hexapush_sim import MOTION, MOTION_V5
-        motion = MOTION_V5 if self.spec in ("sim_s1_v5", "sim_s1_v6") else MOTION
+        from sim.hexapush_sim import MOTION, MOTION_V5, MOTION_V7
+        motion = MOTION_V7 if self.spec == "sim_s1_v7" else MOTION_V5 if self.spec in ("sim_s1_v5", "sim_s1_v6") else MOTION
         rng = np.random.default_rng(self.seed)
         x, y, th = self.sim.robot_pose()
         init = [x + rng.normal(0, 0.07), y + rng.normal(0, 0.07), th + math.radians(rng.normal(0, 10.0))]
@@ -413,7 +413,9 @@ class _Stack:
         pf.anchored = True
         from robot.planner.e1_veto import Veto, VetoParams
         from robot.planner.e3b_experts import ExpertParams
-        ep = ExpertParams(look_sigma=99.0) if "_nolook" in self.variant else ExpertParams()
+        ep = ExpertParams(look_sigma=99.0, look_sigma_home=99.0) if "_nolook" in self.variant else ExpertParams()
+        if "_lsh" in self.variant:                     # e.g. _lsh12: home look threshold in cm
+            ep.look_sigma_home = float(self.variant.split("_lsh")[1].split("_")[0]) / 100.0
         if "_tol" in self.variant:                     # e.g. _tol8: home_face tolerance in degrees
             ep.home_tol_deg = float(self.variant.split("_tol")[1].split("_")[0])
         ex = SingleCanToGoal(self.task, ep)

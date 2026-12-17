@@ -121,3 +121,63 @@ def test_v5_measured_gait_cycles():
     obs, _, _ = sim.step(9)                              # Kopf 0,2 s
     assert abs(float(obs["timestamp_sec"]) - t0 - 2.2) < 1e-6
     sim.close()
+
+
+def test_v7_preserves_v6_start_scene_and_matches_real_kinematics():
+    """sim_s1_v7: gleiche Startszene wie v6, aber reale ~16-17°-Drehungen, Asymmetrie, Pendeln (lag1 < 0) und ~0,64x Pan."""
+    s6 = HexaPushSim(SimConfig(spec="sim_s1_v6"), seed=11)
+    s7 = HexaPushSim(SimConfig(spec="sim_s1_v7"), seed=11)
+    s6.reset(task_id=2)
+    o7 = s7.reset(task_id=2)
+    assert np.allclose(s6.robot_pose(), s7.robot_pose(), atol=1e-9)
+    assert np.allclose(s6.cans_xyz(), s7.cans_xyz(), atol=1e-9)
+    s6.close()
+
+    # Freie Bahn fuer Schrittmessung
+    s7.set_robot_pose(-0.45, 0.0, 0.0)
+    for i in range(4):
+        a = s7.can_adr[i]
+        s7.data.qpos[a:a + 3] = [0.6 * (i % 2 * 2 - 1), 0.3 * (i // 2 * 2 - 1), CAN_R + 0.02]
+
+    # 1) Konsekutive FORWARD-Schritte: Rechtszug + negatives lag-1-Pendeln in dy / dyaw
+    dys, dyaws, fwds = [], [], []
+    for _ in range(24):
+        p0 = s7.robot_pose()
+        s7.step(1)
+        p1 = s7.robot_pose()
+        c, s = math.cos(p0[2]), math.sin(p0[2])
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        fwds.append(c * dx + s * dy)
+        dys.append(-s * dx + c * dy)
+        dyaws.append(math.degrees((p1[2] - p0[2] + math.pi) % (2 * math.pi) - math.pi))
+        if abs(p1[0]) > 0.45 or abs(p1[1]) > 0.22:
+            s7.set_robot_pose(-0.45, 0.0, 0.0)
+    assert 0.025 < float(np.median(fwds)) < 0.048
+    assert -4.5 < float(np.median(dyaws)) < 0.2            # leichter Rechtszug (~ -1,9 Grad)
+    assert float(np.corrcoef(dys[:-1], dys[1:])[0, 1]) < -0.05 or float(np.corrcoef(dyaws[:-1], dyaws[1:])[0, 1]) < -0.05
+
+    # 2) TURN_LEFT / TURN_RIGHT drehen real ~16-17 Grad (groesser als v5/v6 13 Grad)
+    tl, tr = [], []
+    s7.set_robot_pose(0.0, 0.0, 0.0)
+    for _ in range(8):
+        p0 = s7.robot_pose()
+        s7.step(3)
+        p1 = s7.robot_pose()
+        tl.append(math.degrees((p1[2] - p0[2] + math.pi) % (2 * math.pi) - math.pi))
+    for _ in range(8):
+        p0 = s7.robot_pose()
+        s7.step(4)
+        p1 = s7.robot_pose()
+        tr.append(math.degrees((p1[2] - p0[2] + math.pi) % (2 * math.pi) - math.pi))
+    assert 12.0 < float(np.median(tl)) < 22.0
+    assert -22.0 < float(np.median(tr)) < -12.0
+
+    # 3) Kopf-Pan: Befehl +30 Grad fuehrt real zu ~14-21 Grad in gt_head_pan_tilt_deg
+    s7.step(12)  # LOOK_HOME
+    s7.step(9)   # +15
+    o = s7.step(9)[0]  # +30
+    assert float(o["head_pan_deg"]) == 30.0
+    pan_gt = float(s7.gt()["gt_head_pan_tilt_deg"][0])
+    assert 11.0 < pan_gt < 24.0
+    assert float(o7["head_pan_deg"]) == 0.0
+    s7.close()
