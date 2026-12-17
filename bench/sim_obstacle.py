@@ -344,7 +344,7 @@ class _E3aHome:
         self.pf = PoseFilter(PoseParams(motion=motion, can_fix=self.can_fix), init=init, init_sd=sd)
         self.pf.anchored = True if init is not None else self.pf.anchored
         self.ctl = HomeOverhead(self.tg)
-        self.since_fix, self.looking, self.looks, self.fixes0, self.cool = 0, 0, 0, 0, 0
+        self.since_fix, self.looking, self.looks, self.fixes0, self.cool, self.locked = 0, 0, 0, 0, 0, 0
 
     def act(self, pos, vis):
         pf = self.pf
@@ -375,7 +375,14 @@ class _E3aHome:
         known = pf.cans_known()
         cans = [tuple(map(float, c)) if known[k] else None for k, c in enumerate(pf.cans_world())]
         x, y, th = pf.pose
-        return self.ctl.step((float(x), float(y), float(th)), cans)
+        act = self.ctl.step((float(x), float(y), float(th)), cans)
+        # arrived: face goal B by the camera's own bearing to it once it is in the image (no accumulated yaw error)
+        gb = 4 + (1 - self.tg)
+        if self.ctl.arrived and vis[gb] > 0.5 and math.hypot(*pos[gb]) > 0.3:
+            e = math.degrees(math.atan2(pos[gb][1], pos[gb][0]))
+            act = STOP if abs(e) <= self.ctl.p.tol_deg else (3 if e > 0 else 4)
+            self.locked += 1
+        return act
 
     def move(self, a, cycles):
         self.pf.move(a, cycles)
@@ -415,6 +422,18 @@ def run_episode(job):
     def percept(o):
         return gt_percept(sim) if gt else reader.percept(o)
 
+    def percept_rng(o):
+        """As live_fsm --range-head cls: bearing from the position head, distance from the range head (if any)."""
+        if gt or getattr(reader, "Rg", None) is None:
+            return percept(o)
+        import torch
+        from netresearch import hexa_percept as hp
+        from robot.target_memory import with_range
+        head = np.array([[o["head_pan_deg"], o["head_tilt_deg"]]], np.float32)
+        with torch.no_grad():
+            P, V, R = hp.rng_predict(reader.E, reader.Rg, o["fovea_rgb"][None], o["periph_rgb"][None], head)
+        return with_range(P[0], R["dist_cls"][0]), V[0]
+
     row = {"family": family, "e": e, "task": sc["task"], "side": sc.get("side", "")}
     touch, blocked = 0, 0
     if family in CAPTURE_FAMILIES:
@@ -448,20 +467,28 @@ def run_episode(job):
             ctl.sim, ctl.tg = sim, tg
         if isinstance(ctl, _E3aHome):
             ctl.spec, ctl.seed = spec, seed * 100_000 + e
+        e3a = isinstance(ctl, _E3aHome)
+        if e3a:                       # live, E3a runs through capture and release: it sees the release
+            ctl.reset()
         for _ in range(3):
+            if e3a:
+                ctl.pf.observe(*percept_rng(obs))
             obs, _, _ = sim.step(apply_safety_shield_v1(BACKWARD, obs["safety_bits"]))
+            if e3a:
+                ctl.move(BACKWARD, 1.0)
         own0 = sim.cans_xyz()[tc, :2].copy()
         yaw_prev, turned = sim.robot_pose()[2], 0.0
-        ctl.reset()
+        if not e3a:
+            ctl.reset()
         used = 0
         guard = None
         if use_guard:
             from robot.can_guard import CanGuard, CanGuardParams
             guard = CanGuard(CanGuardParams(detour=os.environ.get("CAN_GUARD_DETOUR", "1") != "0"))
         while used < home_steps:
-            pos, vis = percept(obs)
+            pos, vis = percept_rng(obs) if e3a else percept(obs)
             word = code_h0(pos, vis, tg) | (int(obs["safety_bits"]) << 12)
-            p = ctl.act(pos, vis) if isinstance(ctl, _E3aHome) else ctl.step(word)
+            p = ctl.act(pos, vis) if e3a else ctl.step(word)
             why = None
             if guard is not None:
                 pan, tilt = float(sim.pan), float(sim.tilt)

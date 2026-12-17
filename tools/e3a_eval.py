@@ -39,7 +39,9 @@ import numpy as np
 HEXAPUSH_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HEXAPUSH_ROOT))
 sys.path.insert(0, str(HEXAPUSH_ROOT / "tools"))
-from robot.target_memory import PoseFilter, with_range  # noqa: E402
+from robot.target_memory import MOTION_LIVE, MOTION_TRAIN, PoseFilter, PoseParams, with_range  # noqa: E402
+
+PARAMS = PoseParams()
 
 # (episode name fragment, can index, first bad frame): overhead truth artefacts (NetResearch GT_BAD_FROM, SPEC §7.5)
 GT_BAD_FROM = [("task2_1797451140", 3, 16)]
@@ -76,12 +78,12 @@ def wrap(a):
 def make_filter(var: str, z, ok_r) -> tuple[PoseFilter, int]:
     """The variant's filter and the first step it runs from."""
     if var == "ekf_unanchored":
-        return PoseFilter(), 0
+        return PoseFilter(PARAMS), 0
     if var == "ekf_prior":
         yaw_home = 0.0 if int(z["task_id"][0]) % 2 == 0 else math.pi
-        return PoseFilter(init=[0.0, 0.0, yaw_home], init_sd=(0.15, 30.0)), 0
+        return PoseFilter(PARAMS, init=[0.0, 0.0, yaw_home], init_sd=(0.15, 30.0)), 0
     t0 = int(np.argmax(ok_r))
-    return PoseFilter(init=z["gt_robot_xy_yaw"][t0].astype(float), correct=var != "dr_gtinit"), t0
+    return PoseFilter(PARAMS, init=z["gt_robot_xy_yaw"][t0].astype(float), correct=var != "dr_gtinit"), t0
 
 
 def run_variant(var: str, z, pc: dict, ok_r) -> dict:
@@ -152,7 +154,15 @@ def main() -> None:
     ap.add_argument("--variants", default="ekf_unanchored,ekf_prior,ekf_gtinit,dr_gtinit")
     ap.add_argument("--netresearch", type=Path, default=HEXAPUSH_ROOT.parent / "NetResearch")
     ap.add_argument("--cache", type=Path, default=HEXAPUSH_ROOT / "data" / "range_compare_cache")
+    ap.add_argument("--motion", choices=("live", "train"), default="train")
+    ap.add_argument("--r-range", default="0.03,0.08", help="range sd: abs m, rel share of the range")
+    ap.add_argument("--r-bear", type=float, default=6.0)
+    ap.add_argument("--near-bear", type=float, default=30.0)
     a = ap.parse_args()
+    global PARAMS
+    r0, r1 = map(float, a.r_range.split(","))
+    PARAMS = PoseParams(motion=MOTION_TRAIN if a.motion == "train" else MOTION_LIVE, r_range=r0, r_range_rel=r1,
+                        r_bear_deg=a.r_bear, near_bear_deg=a.near_bear)
     sys.path.insert(0, str(a.netresearch))
     from range_compare import percepts
 

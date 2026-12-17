@@ -38,6 +38,13 @@ MOTION_LIVE = {
     5: (0.022, 0.0, 3.7), 6: (0.022, 0.0, -5.4), 7: (0.0, 0.0, 14.9), 8: (0.0, 0.0, -14.9),
 }
 MOTION_V5 = MOTION_LIVE  # name kept for callers
+# Same, re-measured 2026-12-17 on the E3a train split only (live_fsm episodes before vh12, overhead GT with
+# |gt_dt_ms| <= 60, ~19000 steps): turns are 16 deg, the arcs +3.9 / -6.3 deg. Not used by the live FSM path (the
+# robot-frame memory keeps MOTION_LIVE); offered to the E3a pose filter as PoseParams(motion=MOTION_TRAIN).
+MOTION_TRAIN = {
+    0: (0.0, 0.0, 0.0), 1: (0.035, 0.0, -1.7), 2: (-0.033, 0.0, 1.7), 3: (0.0, 0.0, 16.15), 4: (0.0, 0.0, -16.1),
+    5: (0.024, 0.0, 3.9), 6: (0.024, 0.0, -6.3), 7: (0.0, 0.0, 16.15), 8: (0.0, 0.0, -16.1),
+}
 
 # NetResearch hexa_percept camera model (SPEC v0.1.3, sim_s1_v2 fit)
 CAM_X, CAM_Z = 0.035, 0.13
@@ -287,8 +294,11 @@ class PoseParams:
     q_yaw_rel: float = 0.3      # plus this share of the commanded turn
     # goal fix: bearing sd and range sd (range head cls is coarse far away)
     r_bear_deg: float = 6.0
-    r_range: float = 0.10
-    r_range_rel: float = 0.25
+    r_range: float = 0.03       # train-split grid 2026-12-17 (0.10 + 0.25 r was from before the range head)
+    r_range_rel: float = 0.08
+    # near field (SPEC v0.3 §7.2): the encoder's bearing of a close object is poor -> widen to near_bear_deg below near_m
+    near_m: float = 0.22
+    near_bear_deg: float = 30.0
     gate: float = 3.0           # Mahalanobis gate (per fix, 2 dof) — a fix further off is dropped as an outlier
     vis_min: float = 0.5
     # this many goal fixes in a row rejected by every hypothesis: the pose is lost (stalled at a rail, pushed, wrong
@@ -452,7 +462,8 @@ class PoseFilter:
         if r_m < 0.05:
             return
         z = np.array([r_m, math.atan2(rel[1], rel[0])])
-        R = np.diag([(p.r_range + p.r_range_rel * r_m) ** 2, math.radians(p.r_bear_deg) ** 2]) * scale ** 2
+        bear = p.near_bear_deg if r_m < p.near_m else p.r_bear_deg
+        R = np.diag([(p.r_range + p.r_range_rel * r_m) ** 2, math.radians(bear) ** 2]) * scale ** 2
         used = False
         for h in self.hyps:
             x, y, th = h.m
