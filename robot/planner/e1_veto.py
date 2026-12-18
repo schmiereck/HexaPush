@@ -108,8 +108,12 @@ class Veto:
         released = sg.maul_freigabe
 
         def carried(k):
+            if k != released:
+                return False
+            if cs.pixel_target_in_pusher:
+                return True
             x, y = rel[k]
-            return k == released and FRONT - 0.02 < x < FRONT + p.pusher_x and abs(y) < p.pusher_y
+            return FRONT - 0.02 < x < FRONT + p.pusher_x and abs(y) < p.pusher_y
 
         if a in (FORWARD, ARC_LEFT, ARC_RIGHT):
             for k in range(4):

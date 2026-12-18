@@ -79,4 +79,5 @@ class Subgoal:
     wand_schieben_ok: bool = False
     hold_stop: bool = False
     reverse_ok: bool = False           # E2 may back straight off (release); not in §7.3 yet, proposed extension
+    carrying: bool = False             # E2 steers with gentle ARC instead of on-the-spot TURN so can stays in pusher
     phase_tag: str = ""                # diagnostics only; E2/E1 never branch on it

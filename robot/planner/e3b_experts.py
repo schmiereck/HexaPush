@@ -33,8 +33,9 @@ class ExpertParams:
     clear_m: float = 0.18          # can centre to the walking line (above E1 leg_y1=0.15 + margin so E1/E3b agree)
     detour_m: float = 0.23
     wp_tol_m: float = 0.08         # transit waypoint switch radius (no tight maneuvering around an air point)
-    behind_m: float = 0.25
-    behind_ok_deg: float = 60.0
+    behind_m: float = 0.30         # stand outside E1 sweep_front_m (0.22) + clear_m (0.18) while aligning behind can
+    behind_ok_deg: float = 70.0
+    align_max_steps: int = 55      # bounded align budget per can (enough to cross table, breaks stuck corner loops)
     release_steps: int = 3
     home_tol_m: float = 0.06
     home_face_tol_mult: float = 1.5  # hysteresis during home_face turns (9 cm instead of 12 cm; live vh2 Runs 2/3)
@@ -49,6 +50,8 @@ class ExpertParams:
                                     # away, but sim_s1_v6 home_b ok 0.25 -> 0.125 without it; kept until the
                                     # realistic sim decides
     push_tol_m: float = 0.10
+    pusher_offset_m: float = 0.135  # carried can centre ahead of robot body origin (FRONT 0.085 + PUSHER_DEPTH/2)
+    push_lost_max: int = 3          # consecutive unconfirmed frames while pushing before re-acquiring (live flicker)
     limit_x: float = 0.50          # stay inside E0 wall_near interior (table +-0.75 x +-0.40)
     limit_y: float = 0.22
     max_can_age: int = 60          # locked obstacle cans unseen for >60 steps are too stale to block routing (live vo1)
@@ -74,6 +77,8 @@ class _Base:
         self._face_blind = 0
         self._face_extra = 0
         self._home_recenter = 0
+        self._push_lost = 0
+        self._align_steps = 0
 
     # -- shared pieces ------------------------------------------------------------------------------------------------
     def _look(self, st: E3aState) -> Subgoal | None:
@@ -331,22 +336,36 @@ class _Base:
     def _align(self, st: E3aState, goal_xy) -> Subgoal | None:
         """Walk round to the far side of the can (seen from goal_xy) first, so it is pushed straight at goal_xy."""
         p = self.p
+        if self._align_steps >= p.align_max_steps:
+            return None
         c, g = st.cans_world_xy[self.tc], np.asarray(goal_xy, float)
         u = (c - g) / max(np.hypot(*(c - g)), 1e-9)
         r = np.asarray(st.pose_xy_yaw[:2]) - c
         ang = math.degrees(math.acos(float(np.clip(np.dot(r, u) / max(np.hypot(*r), 1e-9), -1, 1))))
         if ang <= p.behind_ok_deg + (30.0 if self.phase == "capture" else 0.0):    # hysteresis: no capture/align flip
             return None
-        self.phase = "align_behind"
         behind = c + p.behind_m * u
         behind = np.array([np.clip(behind[0], -p.limit_x, p.limit_x), np.clip(behind[1], -p.limit_y, p.limit_y)])
-        if math.hypot(*(behind - c)) < 0.12:           # no room behind the can on the table: take it as it comes
+        # If clipping or another can puts `behind` inside E1's sweep/clear zone, there is no clean room behind the can:
+        # skip align_behind instead of fighting E1 forever in a corner.
+        if math.hypot(*(behind - c)) < p.clear_m + 0.02:
             return None
+        for k in range(4):
+            if k != self.tc and self._obs_known(st, k) and math.hypot(*(behind - st.cans_world_xy[k])) < p.clear_m:
+                return None
+        self.phase = "align_behind"
+        self._align_steps += 1
         pt, _ = self._route(st, behind, list(range(4)))
         return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=MAUL_NONE, phase_tag="align_behind")
 
     def _captured(self, cs: CaptureState) -> bool:
         return bool(cs.pixel_target_in_pusher)
+
+    def _carried_xy(self, st: E3aState) -> np.ndarray:
+        """World-frame position of a can currently carried in the pusher (works for both PoseFilter and E3aH2)."""
+        x, y, th = st.pose_xy_yaw
+        d = self.p.pusher_offset_m
+        return np.array([x + d * math.cos(th), y + d * math.sin(th)], float)
 
 
 class SingleCanToGoal(_Base):
@@ -363,6 +382,7 @@ class SingleCanToGoal(_Base):
             if self._captured(cs):
                 self.phase = "push_goal" if self.push_to_goal else "release"
                 self.release_left = self.p.release_steps
+                self._push_lost = 0
                 self.wp = None
             elif not st.can_known[self.tc]:
                 self.phase = "search"
@@ -376,11 +396,23 @@ class SingleCanToGoal(_Base):
                 return self._capture(st, cs)
         if self.phase == "push_goal":
             g = st.goals_world_xy[self.tg]
-            if math.hypot(*(st.cans_world_xy[self.tc] - g)) < self.p.push_tol_m + 0.05 or not self._captured(cs):
-                self.phase, self.release_left = "release", self.p.release_steps
+            if self._captured(cs):
+                self._push_lost = 0
             else:
-                return Subgoal(to_body(st.pose_xy_yaw, g), tol_pos_m=0.0, maul_freigabe=self.tc,
-                               wand_schieben_ok=True, phase_tag="push_goal")
+                self._push_lost += 1
+            if self._captured(cs) and math.hypot(*(self._carried_xy(st) - g)) < self.p.push_tol_m + 0.05:
+                self.phase, self.release_left, self._push_lost = "release", self.p.release_steps, 0
+            elif self._push_lost >= self.p.push_lost_max:
+                self.phase, self._push_lost, self.wp = "capture", 0, None
+                if not st.can_known[self.tc]:
+                    self.phase = "search"
+                    return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
+                return self._capture(st, cs)
+            else:
+                others = [k for k in range(4) if k != self.tc]
+                pt, _ = self._route(st, g, others)
+                return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=self.tc,
+                               wand_schieben_ok=True, carrying=True, phase_tag="push_goal")
         if self.phase == "release":
             if self.release_left > 0:
                 self.release_left -= 1
@@ -412,13 +444,18 @@ class PushToPoint(_Base):
                 return Subgoal(np.array([-0.10, 0.0]), tol_pos_m=0.0, reverse_ok=True, phase_tag="release")
             self.done = True
             return Subgoal(np.zeros(2), hold_stop=True, phase_tag="done")
-        if self._captured(cs):
+        pushing = self._captured(cs) or (self.phase == "push_point" and self._push_lost + 1 < self.p.push_lost_max)
+        if pushing:
+            self._push_lost = 0 if self._captured(cs) else self._push_lost + 1
             self.phase = "push_point"
-            if math.hypot(*(st.cans_world_xy[self.tc] - self.point)) <= self.tol:
-                self.phase, self.release_left = "release", self.p.release_steps
+            if self._captured(cs) and math.hypot(*(self._carried_xy(st) - self.point)) <= self.tol:
+                self.phase, self.release_left, self._push_lost = "release", self.p.release_steps, 0
                 return self.step(st, cs)
-            return Subgoal(to_body(st.pose_xy_yaw, self.point), tol_pos_m=0.0, maul_freigabe=self.tc,
-                           phase_tag="push_point")
+            others = [k for k in range(4) if k != self.tc]
+            pt, _ = self._route(st, self.point, others)
+            return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=self.tc,
+                           carrying=True, phase_tag="push_point")
+        self._push_lost = 0
         if not st.can_known[self.tc]:
             self.phase = "search"
             return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
@@ -450,7 +487,7 @@ class MultiCanToTargets(_Base):
         # Mark any known non-carried can already sitting at its destination as finished (a carried can must release first)
         for k, dst in self.targets.items():
             if k not in self.finished and st.can_known[k]:
-                if k == self.active_can and self._captured(cs):
+                if k == self.active_can and (self._captured(cs) or self.phase == "push_point"):
                     continue
                 if math.hypot(*(st.cans_world_xy[k] - dst)) <= self.tol:
                     self.finished.add(k)
@@ -458,7 +495,7 @@ class MultiCanToTargets(_Base):
         if not remaining:
             self.done = True
             return None
-        if self.active_can in remaining and st.can_known[self.active_can]:
+        if self.active_can in remaining and (st.can_known[self.active_can] or self.phase == "push_point"):
             return self.active_can
         known = [k for k in remaining if st.can_known[k]]
         if not known:
@@ -483,7 +520,7 @@ class MultiCanToTargets(_Base):
             if self.active_can is not None:
                 self.finished.add(self.active_can)
                 self.active_can = None
-            self.wp, self._path = None, []
+            self.wp, self._path, self._push_lost, self._align_steps = None, [], 0, 0
             self.phase = "select"
         k = self._pick_can(st, cs)
         if self.done:
@@ -492,16 +529,19 @@ class MultiCanToTargets(_Base):
             self.phase = "search"
             return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
         dst = self.targets[k]
-        if self._captured(cs):
+        pushing = self._captured(cs) or (self.phase == "push_point" and self._push_lost + 1 < self.p.push_lost_max)
+        if pushing:
+            self._push_lost = 0 if self._captured(cs) else self._push_lost + 1
             self.phase = "push_point"
-            if math.hypot(*(st.cans_world_xy[k] - dst)) <= self.tol:
-                self.phase, self.release_left = "release", self.p.release_steps
+            if self._captured(cs) and math.hypot(*(self._carried_xy(st) - dst)) <= self.tol:
+                self.phase, self.release_left, self._push_lost = "release", self.p.release_steps, 0
                 self.wp, self._path = None, []
                 return self.step(st, cs)
             others = [j for j in range(4) if j != k]
             pt, _ = self._route(st, dst, others)
             return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=k,
-                           wand_schieben_ok=self.wand_schieben_ok, phase_tag="push_point")
+                           wand_schieben_ok=self.wand_schieben_ok, carrying=True, phase_tag="push_point")
+        self._push_lost = 0
         sg = self._align(st, dst)
         if sg is not None:
             return sg
@@ -529,5 +569,24 @@ class PushAllToCorners(MultiCanToTargets):
         super().__init__(targets, params=params, tol_m=tol_m, wand_schieben_ok=True)
 
 
+EXPERT_NAMES = ("capture_home", "push_goal", "push_center", "collect_center", "push_corners")
+
+
+def make_expert(name: str, task: int = 0, cans: tuple[int, ...] = (0, 1, 2, 3),
+                params: ExpertParams | None = None):
+    """Factory for exchangeable E3b experts sharing the exact same E3a/E2/E1/E0 stack."""
+    if name == "capture_home":
+        return SingleCanToGoal(task, params=params, push_to_goal=False)
+    if name == "push_goal":
+        return SingleCanToGoal(task, params=params, push_to_goal=True)
+    if name == "push_center":
+        return PushToPoint(task, params=params, point=(0.0, 0.0))
+    if name == "collect_center":
+        return CollectAllToCenter(cans=cans, params=params)
+    if name == "push_corners":
+        return PushAllToCorners(cans=cans, params=params)
+    raise ValueError(f"unknown expert {name!r}; expected one of {EXPERT_NAMES}")
+
+
 __all__ = ["ExpertParams", "SingleCanToGoal", "PushToPoint", "MultiCanToTargets", "CollectAllToCenter",
-           "PushAllToCorners", "LOOK_NONE"]
+           "PushAllToCorners", "EXPERT_NAMES", "make_expert", "LOOK_NONE"]

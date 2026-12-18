@@ -53,6 +53,7 @@ from robot.goal_guard import GoalGuard
 from robot.can_guard import CanGuard
 from robot.home_overhead import HomeOverhead
 from robot.planner.contracts import CaptureState
+from robot.planner.e3b_experts import EXPERT_NAMES, make_expert
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
@@ -362,44 +363,67 @@ def main() -> None:
                          "mit (Fang und Freigabe unveraendert), im Heimweg entscheiden E3b SingleCanToGoal -> E2 -> E1, "
                          "danach wie immer E0. Deckenkamera nur Messung. Braucht --range-head; ersetzt Heim-FSM, "
                          "Kontrollblick und Dosen-Waechter")
+    ap.add_argument("--full-stack", action="store_true",
+                    help="Kompletter Lauf (Fang, ggf. Schieben, Freigabe, Heimweg) per Onboard-Planer "
+                         "(E3a -> austauschbarer E3b-Experte -> E2 -> E1 -> E0). Ersetzt fsm_v8 und Heim-FSM; "
+                         "nutzt die bestehende Fang-Erkennung (Pixel + --capture-learned) und E0-Safety. "
+                         "Braucht --range-head; waehlbarer Experte ueber --expert")
+    ap.add_argument("--expert", choices=list(EXPERT_NAMES), default="capture_home",
+                    help="--full-stack: austauschbarer E3b-Experte: capture_home (Fang+Freigabe+Heimweg), "
+                         "push_goal (Dose fangen & zu Zieltor A/B schieben + Heimweg), push_center (Dose in Mitte), "
+                         "collect_center (alle Dosen in Mitte), push_corners (alle Dosen in Ecken)")
+    ap.add_argument("--expert-cans", type=str, default="0,1,2,3",
+                    help="--full-stack Multi-Can-Experten (collect_center, push_corners): Dosen-IDs, z. B. '0,1,2,3'")
     ap.add_argument("--stack-fix-pan", type=float, default=7.5,
-                    help="--home-stack: Bilder mit |Kopf-Pan| ab diesem Wert geben E3a keine Fixes (v17t peilt unter Pan "
-                         "kamerarelativ); Eigenbewegung laeuft weiter")
+                    help="--home-stack/--full-stack: Bilder mit |Kopf-Pan| ab diesem Wert geben E3a keine Fixes "
+                         "(v17t peilt unter Pan kamerarelativ); Eigenbewegung laeuft weiter")
     ap.add_argument("--home-e3a", choices=["pf", "h1", "b1"], default="pf",
-                    help="--home-stack: Posequelle. pf = HexaPush-PoseFilter (unverankert, Standard); h1 / b1 = "
-                         "NetResearch E3aH1 / E3aB1 im policy_server (Heimstart: Roboter steht in der Mitte mit "
-                         "Blick +x bei geraden, -x bei ungeraden Aufgaben; h1 nur fuer --encoder v17t trainiert)")
+                    help="--home-stack/--full-stack: Posequelle. pf = HexaPush-PoseFilter (unverankert, Standard); "
+                         "h1 / b1 = NetResearch E3aH1/H2 / E3aB1 im policy_server (Heimstart: Roboter steht in der "
+                         "Mitte mit Blick +x bei geraden, -x bei ungeraden Aufgaben; h1 fuer --encoder v17t)")
     ap.add_argument("--home-e3a-weights", default=None,
                     help="--home-e3a h1: optionaler Pfad auf E3aH1/H2-Gewichte (.pt) fuer hexa_load e3a_weights")
     ap.add_argument("--home-e3a-yaw-var-scale", type=float, default=None,
                     help="--home-e3a h1: optionaler Gier-Varianzfaktor fuer hexa_load e3a_yaw_var_scale (None = Server-Standard)")
     args = ap.parse_args()
-    if args.home_e3a != "pf" and not args.home_stack:
-        ap.error("--home-e3a braucht --home-stack")
-    if args.home_stack and args.home_overhead:
-        ap.error("--home-stack und --home-overhead schliessen sich aus")
-    if args.home_stack and args.range_head == "off":
-        ap.error("--home-stack braucht --range-head (E3a ist auf Entfernungen aus dem Range-Kopf kalibriert)")
+    use_stack = bool(args.home_stack or args.full_stack)
+    if args.home_e3a != "pf" and not use_stack:
+        ap.error("--home-e3a braucht --home-stack oder --full-stack")
+    if use_stack and args.home_overhead:
+        ap.error("--home-stack/--full-stack und --home-overhead schliessen sich aus")
+    if use_stack and args.range_head == "off":
+        ap.error("--home-stack/--full-stack braucht --range-head (E3a ist auf Entfernungen aus dem Range-Kopf kalibriert)")
+    if args.full_stack and args.home_only:
+        ap.error("--full-stack und --home-only schliessen sich aus")
     if args.home_overhead and not args.overhead:
         ap.error("--home-overhead braucht --overhead")
     if args.home_only and args.home_npz is None:
         ap.error("--home-only braucht --home-npz")
 
-    fsm = np.load(args.fsm_npz)
-    nxt_tab, act_tab = fsm["next_state"], fsm["action"]
-    state = int(fsm["initial_state"])
-    home = np.load(args.home_npz) if args.home_npz is not None else None
-    if home is not None and str(home["code_version"]) != "h0":
-        raise SystemExit(f"{args.home_npz}: code_version {home['code_version']} != h0")
-    phase = "home" if args.home_only else "capture"
-    if phase == "home":
-        nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
+    if args.full_stack:
+        nxt_tab = act_tab = amt_tab = home = None
+        state, amt_unit = 0, 1.0
+        phase = "capture"
+    else:
+        fsm = np.load(args.fsm_npz)
+        nxt_tab, act_tab = fsm["next_state"], fsm["action"]
+        state = int(fsm["initial_state"])
+        home = np.load(args.home_npz) if args.home_npz is not None else None
+        if home is not None and str(home["code_version"]) != "h0":
+            raise SystemExit(f"{args.home_npz}: code_version {home['code_version']} != h0")
+        phase = "home" if args.home_only else "capture"
+        if phase == "home":
+            nxt_tab, act_tab, state = home["next_state"], home["action"], int(home["initial_state"])
     nudge_colors = {int(t) for t in args.nudge_colors.replace(",", " ").split()}
-    pixel_gate_on = (args.task // 2) in {int(t) for t in args.capture_pixel_gate_colors.replace(",", " ").split()}
+    pixel_gate_colors = {int(t) for t in args.capture_pixel_gate_colors.replace(",", " ").split()}
+    pixel_gate_on = (args.task // 2) in pixel_gate_colors
     nudge_left = args.nudge_steps if (args.task // 2) in nudge_colors else 0
     creep_left = args.capture_creep
-    total_steps = (0 if args.home_only else args.steps) + (
-        (0 if args.home_only else args.release_steps + nudge_left) + args.home_steps if home is not None else 0)
+    if args.full_stack:
+        total_steps = args.steps + args.home_steps
+    else:
+        total_steps = (0 if args.home_only else args.steps) + (
+            (0 if args.home_only else args.release_steps + nudge_left) + args.home_steps if home is not None else 0)
     capt_run, release_left = 0, args.release_steps
     cip_hist: list[bool] = []  # Lauf 32: Schieber-Bit flackert bei gefangener Dose
     px_hist: list[bool] = []   # ungegatetes Pixel-Bit fuer --capture-pixel-strong
@@ -421,7 +445,8 @@ def main() -> None:
             return z["amount"], float(z["amount_unit_cycles"])
         return None, 1.0
 
-    amt_tab, amt_unit = amount_tab(home if phase == "home" else fsm)
+    if not args.full_stack:
+        amt_tab, amt_unit = amount_tab(home if phase == "home" else fsm)
 
     conn, srv = connect_policy_server(args.port, args.start_server)
     e3a_opts = {}
@@ -449,14 +474,14 @@ def main() -> None:
     codes: list[int] = []
     raw_codes: list[int] = []
     memory = ObjectMemory() if args.target_memory else None
-    check = HomeCheck() if args.home_check and not (args.home_overhead or args.home_stack) else None
-    guard = GoalGuard() if args.goal_guard else None
+    check = HomeCheck() if args.home_check and not (args.home_overhead or use_stack) else None
+    guard = GoalGuard() if args.goal_guard and not args.full_stack else None
     guard_blocked: list[bool] = []
-    can_guard = CanGuard() if args.can_guard and not (args.home_overhead or args.home_stack) else None
+    can_guard = CanGuard() if args.can_guard and not (args.home_overhead or use_stack) else None
     home_ovh = HomeOverhead(args.task % 2) if args.home_overhead else None
     stack = None
-    if args.home_stack:
-        from robot.planner.e3b_experts import SingleCanToGoal
+    if use_stack:
+        from robot.planner.e3b_experts import ExpertParams, SingleCanToGoal
         from robot.planner.stack import PlannerStack
         from robot.target_memory import MOTION_TRAIN, PoseFilter, PoseParams
         # unanchored start (12 heading hypotheses near the midpoint), motion table calibrated on the train split
@@ -465,7 +490,14 @@ def main() -> None:
         else:
             from robot.planner.e3a_remote import RemotePose
             pose_src = RemotePose()
-        stack = PlannerStack(SingleCanToGoal(args.task), pose_src, fix_pan_max_deg=args.stack_fix_pan)
+        if args.full_stack:
+            exp_cans = tuple(int(t) for t in args.expert_cans.replace(",", " ").split())
+            exp_params = ExpertParams(release_steps=int(args.release_steps))
+            expert = make_expert(args.expert, task=args.task, cans=exp_cans, params=exp_params)
+        else:
+            expert = SingleCanToGoal(args.task)
+        stack = PlannerStack(expert, pose_src, fix_pan_max_deg=args.stack_fix_pan)
+    prev_active_tc = int(stack.expert.tc) if (args.full_stack and stack is not None) else (args.task // 2)
     prev_cyc = 1.0
     stk_phase: list[str] = []
     stk_pose: list[np.ndarray] = []
@@ -512,6 +544,18 @@ def main() -> None:
                 gt.add(time.time() - float(frame_age or 0.0))
             fovea, periph = extract_retina_v1(rgb)
             pan_deg, tilt_deg = bridge.head_angles_deg()
+            if args.full_stack and stack is not None:
+                active_tc = int(stack.expert.tc)
+                if active_tc != prev_active_tc:
+                    cip_hist.clear()
+                    px_hist.clear()
+                    dist_hist.clear()
+                    head_hist.clear()
+                    prev_active_tc = active_tc
+                if args.pixel_target_color:
+                    tracker.target_can = active_tc
+            else:
+                active_tc = args.task // 2
             sb, _ = tracker.update(fovea, periph, pan_deg, tilt_deg, prev_action_id=prev_exec, frame_age_sec=frame_age)
             sb = int(sb) & 0xF
 
@@ -559,18 +603,23 @@ def main() -> None:
                 code = memory.code(pan_deg, args.task // 2, args.task % 2) & 0xFFF
             elif range_key is not None or (phase == "home" and guard is not None):
                 code = (code_h0_local(pc_pos, pc_vis, args.task % 2) if phase == "home"
-                        else code_v0_local(pc_pos, pc_vis, pan_deg, args.task // 2, args.task % 2)) & 0xFFF
+                        else code_v0_local(pc_pos, pc_vis, pan_deg, active_tc, args.task % 2)) & 0xFFF
             else:
                 op = "hexa_home_code" if phase == "home" else "hexa_code"
                 code = int(_call(conn, {"op": op}, arrs)[1]["code"][0]) & 0xFFF
             learned_p = None
-            if args.capture_learned and phase == "capture":
+            need_cip = args.capture_learned and (
+                phase == "capture"
+                or (args.full_stack and stack is not None
+                    and stack.expert.phase not in ("release", "home", "home_face", "done"))
+            )
+            if need_cip:
                 h_cip, a_cip = _call(conn, {"op": "hexa_cip"}, arrs)
                 learned_p = np.asarray(a_cip["p"][0], np.float32)
                 if learned_thr is None:
                     learned_thr = float(h_cip["thr"])
             gru = -1
-            if args.gru and phase == "capture":
+            if args.gru and phase == "capture" and not args.full_stack:
                 gru = int(_call(conn, {"op": "hexa_gru_act"}, dict(arrs, prev=np.array([prev_exec_gru], np.int64)))[1]["act"][0])
 
             port = code | (sb << 12)
@@ -578,7 +627,60 @@ def main() -> None:
             state_in = state
             mirror_in = mirror
             phase_in = phase
-            if phase == "nudge":
+            stk_p0, stk_why = -1, ""
+            if args.full_stack and stack is not None:
+                px_bit = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
+                px_any = (bool((compute_safety_bits_v1(fovea, periph, pan_deg, tilt_deg)[0] >> BIT_CAN_IN_PUSHER) & 1)
+                          if args.pixel_target_color else px_bit)
+                exp_phase = stack.expert.phase
+                gate_on = active_tc in pixel_gate_colors
+                cip, _ = capture_vote(px_bit, learned_p, active_tc,
+                                      learned_thr if learned_thr is not None else 1.0,
+                                      args.capture_pixel_gate if (args.capture_learned and gate_on) else None,
+                                      head_needs_pixel=args.capture_head_needs_pixel and gate_on)
+                if exp_phase in ("push_goal", "push_point"):
+                    target_in_pusher = bool(cip or px_bit)
+                elif exp_phase in ("release", "home", "home_face", "done"):
+                    cip_hist.clear()
+                    px_hist.clear()
+                    dist_hist.clear()
+                    head_hist.clear()
+                    target_in_pusher = False
+                else:
+                    cip_hist = (cip_hist + [cip])[-args.capture_window:]
+                    votes = sum(cip_hist)
+                    px_hist = (px_hist + [px_bit])[-args.capture_window:]
+                    dist_hist = (dist_hist + [(code >> 4) & 3])[-args.capture_window:]
+                    if (gate_on and votes < args.capture_votes
+                            and pixel_strong_fires(px_hist, dist_hist, args.capture_pixel_strong,
+                                                   args.capture_pixel_strong_maxdist)):
+                        votes = args.capture_votes
+                    head_hist = (head_hist + [bool(learned_p is not None and learned_thr is not None
+                                                   and float(learned_p[active_tc]) >= learned_thr)]
+                                 )[-args.capture_window:]
+                    if votes < args.capture_votes and head_votes_fire(head_hist, args.capture_head_votes):
+                        votes = args.capture_votes
+                    target_in_pusher = votes >= args.capture_votes
+                tag0 = stack.last[0].phase_tag if stack.last is not None else ""
+                prop = stack.decide(pan_deg, CaptureState(pixel_target_in_pusher=target_in_pusher,
+                                                          pixel_any_in_pusher=px_any))
+                cycles = 1.0
+                sg, stk_p0, _, why = stack.last
+                stk_why = why or ""
+                if sg.phase_tag in ("home", "home_detour", "home_face"):
+                    phase_in = phase = "home"
+                elif sg.phase_tag == "release":
+                    phase_in = phase = "release"
+                else:
+                    phase_in = phase = "capture"
+                if sg.phase_tag != tag0 or why:
+                    x, y, th = stack.pf.pose
+                    print(f"[live_fsm] Planer ({args.expert}, tc={stack.expert.tc}): {sg.phase_tag}"
+                          + (f" (E1 {why})" if why else "")
+                          + f" Pose {x:+.2f},{y:+.2f},{math.degrees(th):+.0f}"
+                          + ("" if stack.pf.pose_valid else " (nicht verankert)"), flush=True)
+                home_done = home_done + 1 if sg.hold_stop else 0
+            elif phase == "nudge":
                 prop = ACTION_FORWARD
                 nudge_left -= 1
                 if nudge_left <= 0:
@@ -635,8 +737,7 @@ def main() -> None:
                           + (f" (Pose {pose[0]:+.2f},{pose[1]:+.2f},{math.degrees(pose[2]):+.0f})" if pose else ""),
                           flush=True)
                 home_done = home_done + 1 if home_ovh.why == "done" else 0
-            stk_p0, stk_why = -1, ""
-            if phase_in == "home" and stack is not None:
+            if phase_in == "home" and stack is not None and not args.full_stack:
                 if stack.expert.phase not in ("home", "home_face"):
                     stack.expert.phase = "home"          # live_fsm did capture and release; the expert takes over here
                 tag0 = stack.last[0].phase_tag if stack.last is not None else ""
@@ -758,7 +859,8 @@ def main() -> None:
             elif home_done >= 3:
                 quit_req = True
                 act = ACTION_STOP
-                reason = "home_done"
+                reason = "expert_done" if (args.full_stack and stack is not None and stack.last is not None
+                                           and stack.last[0].phase_tag == "done") else "home_done"
 
             last = quit_req or step + 1 == total_steps
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
@@ -767,7 +869,7 @@ def main() -> None:
             raw_codes.append(raw_code)
             learned_ps.append(learned_p if learned_p is not None else np.full(4, np.nan, np.float32))
             learned_votes.append(bool(phase_in == "capture" and learned_p is not None
-                                      and learned_thr is not None and learned_p[args.task // 2] >= learned_thr))
+                                      and learned_thr is not None and learned_p[active_tc] >= learned_thr))
             phases.append(phase_in)
             mirrors.append(mirror_in)
             states.append(state_in)
@@ -783,11 +885,12 @@ def main() -> None:
             bridge.apply_action(act)
             if stack is not None:
                 stack.executed(act, cycles if act in LOCOMOTION else 0.0)
-                stk_phase.append(stack.last[0].phase_tag if (phase_in == "home" and stack.last is not None) else phase_in)
+                stk_active = (args.full_stack or phase_in == "home") and stack.last is not None
+                stk_phase.append(stack.last[0].phase_tag if stk_active else phase_in)
                 stk_pose.append(np.asarray(stack.pf.pose, np.float32))
                 stk_valid.append(bool(stack.pf.pose_valid))
                 stk_seen.append(bool(seen))
-                stk_sg.append(np.asarray(stack.last[0].subgoal_body_xy, np.float32) if (phase_in == "home" and stack.last)
+                stk_sg.append(np.asarray(stack.last[0].subgoal_body_xy, np.float32) if stk_active
                               else np.full(2, np.nan, np.float32))
                 stk_prop.append(int(stk_p0))
                 stk_veto.append(stk_why)
@@ -885,6 +988,8 @@ def main() -> None:
         n_st = len(stk_phase)
         payload.update(
             home_stack=np.asarray(True),
+            full_stack=np.asarray(bool(args.full_stack)),
+            stack_expert=np.asarray(args.expert if args.full_stack else "capture_home"),
             stack_phase=np.asarray(stk_phase),
             stack_pose_xy_yaw=np.asarray(stk_pose, np.float32).reshape(n_st, 3),
             stack_pose_valid=np.asarray(stk_valid, bool),

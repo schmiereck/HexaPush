@@ -397,3 +397,53 @@ def test_expert1_home_face_tight_hysteresis_and_bounded_recenter():
     assert ex.step(_st(pose=(0.04, 0.0, 0.0), gb=(None, 0.0)), CaptureState()).hold_stop
     sg_final = ex.step(_st(pose=(0.075, 0.0, 0.0), gb=(None, 0.0)), CaptureState())
     assert sg_final.phase_tag == "home_face" and sg_final.hold_stop
+
+
+def test_e1_carried_respects_pixel_target_in_pusher_even_when_e3a_can_map_lags():
+    """With E3aH2, a carried can's static Kalman map entry can lag behind the robot; E1 must never veto on it."""
+    # Can 0 map entry lagged at (-0.08, 0.02) right behind body center (within sweep_m=0.17) while carried in pusher
+    st = _st(pose=(0.0, 0.0, 0.0), cans=[[-0.08, 0.02], [0.5, 0.3], [-0.5, 0.3], [-0.5, -0.3]])
+    v = Veto()
+    sg = Subgoal(np.array([0.4, 0.0]), maul_freigabe=0, phase_tag="push_goal")
+    assert v.filter(TURN_LEFT, sg, st, CaptureState(pixel_target_in_pusher=True))[1] is None
+    assert v.filter(FORWARD, sg, st, CaptureState(pixel_target_in_pusher=True))[1] is None
+    # Without pixel_target_in_pusher and not in pusher box, sweep veto still fires as expected
+    assert v.filter(TURN_LEFT, sg, st, CaptureState(pixel_target_in_pusher=False))[1] == "sweep"
+
+
+def test_push_goal_flicker_tolerance_and_carried_xy_arrival():
+    """SingleCanToGoal(push_to_goal=True) survives 1-2 flickering frames without releasing, re-captures on 3 lost
+    frames, and detects goal arrival from robot pose + pusher offset even if E3a's can map lags behind."""
+    from robot.planner.e3b_experts import EXPERT_NAMES, make_expert
+    for name in EXPERT_NAMES:
+        assert make_expert(name, task=0) is not None
+    ex = make_expert("push_goal", task=0)  # can 0 -> goal A (-0.75, 0.0)
+    # Capture can 0 at (0.0, 0.0) facing -x; map entry stays stale at (0.0, 0.0)
+    cans = [[0.0, 0.0], [0.5, 0.3], [-0.5, 0.3], [0.5, -0.3]]
+    sg = ex.step(_st(pose=(0.1, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=True))
+    assert sg.phase_tag == "push_goal" and sg.wand_schieben_ok and sg.maul_freigabe == 0
+    # 1-2 flickering False frames stay in push_goal
+    assert ex.step(_st(pose=(-0.1, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=False)).phase_tag == "push_goal"
+    assert ex.step(_st(pose=(-0.2, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=False)).phase_tag == "push_goal"
+    # Fresh True frame resets flicker counter
+    assert ex.step(_st(pose=(-0.3, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=True)).phase_tag == "push_goal"
+    # Reaching goal A (-0.75, 0.0): robot at (-0.50, 0.0, pi) -> carried can at (-0.635, 0.0), dist 0.115 < 0.15 -> release!
+    sg_arr = ex.step(_st(pose=(-0.50, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=True))
+    assert sg_arr.phase_tag == "release" and sg_arr.reverse_ok
+    # Real drop (3 consecutive False frames mid-table) goes back to capture instead of abandoning to home
+    ex2 = make_expert("push_goal", task=0)
+    ex2.step(_st(pose=(0.1, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=True))
+    for _ in range(2):
+        assert ex2.step(_st(pose=(-0.1, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=False)).phase_tag == "push_goal"
+    sg_drop = ex2.step(_st(pose=(-0.1, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=False))
+    assert sg_drop.phase_tag == "capture"
+
+
+def test_e2_carrying_uses_arc_instead_of_turn():
+    """While carrying a can in the pusher (carrying=True), E2 steers with gentle ARC instead of on-the-spot TURN."""
+    from robot.planner.contracts import ARC_LEFT, ARC_RIGHT
+    c = Compass()
+    st = _st(pose=(0.0, 0.0, 0.0))
+    assert c.step(Subgoal(np.array([0.1, 0.3]), tol_pos_m=0.0, carrying=True), st) == ARC_LEFT
+    assert c.step(Subgoal(np.array([0.1, -0.3]), tol_pos_m=0.0, carrying=True), st) == ARC_RIGHT
+    assert c.step(Subgoal(np.array([0.3, 0.0]), tol_pos_m=0.0, carrying=True), st) == FORWARD
