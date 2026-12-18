@@ -83,7 +83,7 @@ def make_sim(
 def make_planner_stack(sim: HexaPushSim, expert_kind: str = "goal"):
     """Build a standalone E3a->E3b->E2->E1 PlannerStack using the sim's motion model."""
     from robot.planner.e2_compass import Compass, CompassParams
-    from robot.planner.e3b_experts import PushToPoint, SingleCanToGoal
+    from robot.planner.e3b_experts import CollectAllToCenter, PushAllToCorners, PushToPoint, SingleCanToGoal
     from robot.planner.stack import PlannerStack
     from robot.target_memory import PoseFilter, PoseParams
 
@@ -92,6 +92,10 @@ def make_planner_stack(sim: HexaPushSim, expert_kind: str = "goal"):
     pf.anchored = True
     if expert_kind == "center":
         expert = PushToPoint(sim.task_id, point=(0.0, 0.0))
+    elif expert_kind == "collect":
+        expert = CollectAllToCenter()
+    elif expert_kind == "corners":
+        expert = PushAllToCorners()
     else:
         expert = SingleCanToGoal(sim.task_id, push_to_goal=True)
     return PlannerStack(expert, pf, compass=Compass(CompassParams(look_head=False)), fix_pan_max_deg=7.5)
@@ -182,9 +186,9 @@ class SimViewApp:
             side="left", padx=4
         )
         tk.Label(bar2, text="  |  Planer (Leertaste):").pack(side="left")
-        tk.OptionMenu(bar2, self.expert_kind, "goal", "center", command=lambda _v: self.reset_planner()).pack(
-            side="left"
-        )
+        tk.OptionMenu(
+            bar2, self.expert_kind, "goal", "center", "collect", "corners", command=lambda _v: self.reset_planner()
+        ).pack(side="left")
         tk.Button(bar2, text="1 Schritt", command=self.planner_step).pack(side="left", padx=2)
         self.auto_btn = tk.Button(bar2, text="Auto-Play", command=self.toggle_auto)
         self.auto_btn.pack(side="left", padx=2)
@@ -383,8 +387,9 @@ class SimViewApp:
 
             pos, vis = gt_percept_for_sim(self.sim)
             cip = self.sim.can_in_pusher()
+            tc = int(getattr(self.planner.expert, "tc", self.sim.target_can))
             cs = CaptureState(
-                pixel_target_in_pusher=bool(cip[self.sim.target_can]),
+                pixel_target_in_pusher=bool(cip[tc]),
                 pixel_any_in_pusher=bool(cip.any()),
             )
             prop = self.planner.step(pos, vis, float(self.obs["head_pan_deg"]), cs, float(self.obs["head_tilt_deg"]))
@@ -392,10 +397,10 @@ class SimViewApp:
             done, reason = self._run_step(act)
             self.planner.executed(act, 1.0)
             sg, _a0, _a1, why = self.planner.last
-            self.last_planner_info = f"phase={sg.phase_tag} maul={sg.maul_freigabe} veto={why or '-'}"
+            self.last_planner_info = f"phase={sg.phase_tag} tc={tc} maul={sg.maul_freigabe} veto={why or '-'}"
             self.last = f"PLANER->{ACTION_NAMES[act]}" + (f" (E0!= {ACTION_NAMES[prop]})" if act != prop else "")
-            if done:
-                self.last += f"  (Ende: {reason})"
+            if done or getattr(self.planner.expert, "done", False):
+                self.last += f"  (Ende: {reason if done else 'expert_done'})"
                 self.stop_auto()
             self.draw()
         finally:

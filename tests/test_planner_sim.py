@@ -10,10 +10,10 @@ import pytest
 
 from bench.sim_obstacle import CAN_H, to_robot
 from robot.planner.contracts import CaptureState, wrap
-from robot.planner.e3b_experts import PushToPoint
+from robot.planner.e3b_experts import CollectAllToCenter, PushAllToCorners, PushToPoint
 from robot.planner.stack import PlannerStack
 from robot.target_memory import PoseFilter, PoseParams
-from sim.hexapush_sim import MOTION_V5, HexaPushSim, SimConfig
+from sim.hexapush_sim import MOTION_V5, MOTION_V7, HexaPushSim, SimConfig
 from sim.safety_detector import apply_safety_shield_v1
 
 GOALS = np.array([[-0.75, 0.0], [0.75, 0.0]])
@@ -88,3 +88,47 @@ def test_push_to_point_brings_the_can_to_the_midpoint(name, robot, red):
         assert math.hypot(*(end[k] - p)) < 0.02
     if name == "walk_round":
         assert "align_behind" in phases
+
+
+def _run_expert(expert, robot, cans, spec="sim_s1_v7", steps=240):
+    sim = HexaPushSim(SimConfig(max_steps=100_000, spec=spec), seed=5)
+    try:
+        obs = _place(sim, 0, robot, cans)
+        motion = MOTION_V7 if spec == "sim_s1_v7" else MOTION_V5
+        pf = PoseFilter(PoseParams(motion=motion), init=list(sim.robot_pose()), init_sd=(0.02, 3.0))
+        pf.anchored = True
+        stk = PlannerStack(expert, pf)
+        for _ in range(steps):
+            pos, vis = _percept(sim)
+            cip = sim.can_in_pusher()
+            tc = int(getattr(expert, "tc", 0))
+            a = stk.step(pos, vis, float(obs["head_pan_deg"]),
+                         CaptureState(pixel_target_in_pusher=bool(cip[tc]), pixel_any_in_pusher=bool(cip.any())))
+            x = apply_safety_shield_v1(a, obs["safety_bits"])
+            obs, done, _ = sim.step(x)
+            stk.executed(x, 1.0)
+            if getattr(expert, "done", False) or done:
+                break
+        return expert, sim.cans_xyz()[:, :2].copy()
+    finally:
+        sim.close()
+
+
+def test_collect_all_to_center_delivers_two_cans_in_sim_v7():
+    """Expert 3 (CollectAllToCenter) gathers 2 cans into center slots on realistic sim_s1_v7, leaving the others intact."""
+    cans = {0: (0.28, 0.08), 1: (-0.28, 0.08), 2: (0.52, -0.27), 3: (-0.52, -0.27)}
+    ex, end = _run_expert(CollectAllToCenter(cans=(0, 1)), robot=(0.45, 0.08, math.pi), cans=cans, steps=280)
+    assert ex.done, f"not finished: finished={ex.finished}, active={ex.active_can}, end={end[:2]}"
+    for k in (0, 1):
+        assert math.hypot(*(end[k] - ex.targets[k])) < 0.18, f"can {k} ended at {end[k]} (target {ex.targets[k]})"
+    for k in (2, 3):
+        assert math.hypot(*(end[k] - cans[k])) < 0.03, f"unrelated can {k} moved to {end[k]}"
+
+
+def test_push_all_to_corners_delivers_two_cans_in_sim_v7():
+    """Expert 3 (PushAllToCorners) pushes 2 cans into rail-safe corners on realistic sim_s1_v7."""
+    cans = {0: (-0.24, 0.12), 1: (0.24, 0.12), 2: (-0.52, -0.27), 3: (0.52, -0.27)}
+    ex, end = _run_expert(PushAllToCorners(cans=(0, 1)), robot=(-0.05, 0.05, math.pi), cans=cans, steps=280)
+    assert ex.done, f"not finished: finished={ex.finished}, active={ex.active_can}, end={end[:2]}"
+    for k in (0, 1):
+        assert math.hypot(*(end[k] - ex.targets[k])) < 0.20, f"can {k} ended at {end[k]} (target {ex.targets[k]})"

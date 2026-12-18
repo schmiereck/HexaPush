@@ -14,6 +14,7 @@ Both use the unchanged E2 / E1 / E3a below them.
 
 from __future__ import annotations
 
+import heapq
 import math
 from dataclasses import dataclass
 
@@ -29,9 +30,9 @@ class ExpertParams:
     look_after: int = 10           # ... and this many steps without a goal fix: look at the nearer goal
     look_max: int = 14             # up to ~180 deg of body turn; a look is finished by a goal fix or this limit
     look_cooldown: int = 20        # steps after a look before the next one (no look <-> steer ping-pong)
-    clear_m: float = 0.17          # can centre to the walking line (body half width 0.11 + can radius + margin)
-    detour_m: float = 0.25
-    wp_tol_m: float = 0.06
+    clear_m: float = 0.18          # can centre to the walking line (above E1 leg_y1=0.15 + margin so E1/E3b agree)
+    detour_m: float = 0.23
+    wp_tol_m: float = 0.08         # transit waypoint switch radius (no tight maneuvering around an air point)
     behind_m: float = 0.25
     behind_ok_deg: float = 60.0
     release_steps: int = 3
@@ -43,7 +44,7 @@ class ExpertParams:
                                     # away, but sim_s1_v6 home_b ok 0.25 -> 0.125 without it; kept until the
                                     # realistic sim decides
     push_tol_m: float = 0.10
-    limit_x: float = 0.45          # waypoints stay clear of rails and goal posts
+    limit_x: float = 0.50          # stay inside E0 wall_near interior (table +-0.75 x +-0.40)
     limit_y: float = 0.22
 
 
@@ -62,6 +63,9 @@ class _Base:
         self.cool = 0
         self.release_left = 0
         self.wp = None
+        self._path: list[np.ndarray] = []
+        self._path_tgt: np.ndarray | None = None
+        self._face_blind = 0
 
     # -- shared pieces ------------------------------------------------------------------------------------------------
     def _look(self, st: E3aState) -> Subgoal | None:
@@ -90,60 +94,165 @@ class _Base:
         return None
 
     def _route(self, st: E3aState, goal_xy, locked: list[int]):
-        """Next point towards goal_xy: a waypoint beside the first locked can near the straight line, else the goal."""
+        """Next point towards goal_xy: direct when the straight line is clear of all locked cans, else a smooth
+        lookahead point along a 2D clearance-aware A* path (handles 1 or 2+ blockers and table rails cleanly)."""
         p = self.p
-        pos = np.asarray(st.pose_xy_yaw[:2])
-        if self.wp is not None and math.hypot(*(self.wp - pos)) < p.wp_tol_m:
-            self.wp = None
-        if self.wp is not None:                        # keep a waypoint until reached or given up (E1 escape)
-            return self.wp, "detour"
+        pos = np.asarray(st.pose_xy_yaw[:2], float)
         tgt = np.asarray(goal_xy, float)
-        best = None
-        for k in locked:
-            if not st.can_known[k]:
-                continue
-            c = st.cans_world_xy[k]
-            d, t = _seg_dist(c, pos, tgt)
-            if d < p.clear_m and 0.0 < t < 1.0 and math.hypot(*(c - pos)) > 0.08:
-                if best is None or t < best[0]:
-                    best = (t, c)
-        if best is None:
+        # External reset (e.g. stack.py sets self.wp = None on E1 escape) also clears the cached A* polyline
+        if self.wp is None:
+            self._path = []
+            self._path_tgt = None
+
+        # Fast path: straight line clear with small hysteresis margin when exiting an active detour
+        margin = 0.015 if self._path else 0.0
+        if self._blocked(st, pos, tgt, locked, margin=margin) == 0:
+            vec = tgt - pos
+            dist_tgt = max(math.hypot(*vec), 1e-9)
+            u_tgt = vec / dist_tgt
+            near_turn = bool(self._path) and any(
+                st.can_known[k]
+                and math.hypot(*(st.cans_world_xy[k] - pos)) < 0.21
+                and float(np.dot(st.cans_world_xy[k] - pos, u_tgt)) > -0.02
+                for k in locked
+            )
+            if not near_turn:
+                self.wp, self._path, self._path_tgt = None, [], None
+                return tgt, "direct"
+
+        # Prune already-reached prefix of cached path
+        while self._path and math.hypot(*(self._path[0] - pos)) < p.wp_tol_m:
+            self._path.pop(0)
+
+        # Decide whether to (re)plan with 2D A*
+        need_plan = (not self._path or self._path_tgt is None
+                     or math.hypot(*(tgt - self._path_tgt)) > 0.06)
+        if not need_plan:
+            # Check if a newly seen locked can now sits inside the remaining path
+            prev = pos
+            for pt in self._path:
+                if self._blocked(st, prev, pt, locked, margin=-0.015) > 0:
+                    need_plan = True
+                    break
+                prev = pt
+        if need_plan:
+            self._path = self._plan_astar(st, pos, tgt, locked)
+            self._path_tgt = tgt.copy()
+            while self._path and math.hypot(*(self._path[0] - pos)) < p.wp_tol_m:
+                self._path.pop(0)
+
+        if not self._path:
+            self.wp = None
             return tgt, "direct"
-        c = best[1]
-        wp = self._waypoint(st, pos, tgt, c, locked)
-        if wp is None:
+
+        # String-pulling lookahead: aim for the furthest waypoint on the A* path with a clear straight line from pos
+        best_idx = 0
+        for i, pt in enumerate(self._path):
+            if self._blocked(st, pos, pt, locked) == 0:
+                best_idx = i
+        if best_idx > 0:
+            self._path = self._path[best_idx:]
+        wp = self._path[0]
+        if math.hypot(*(wp - tgt)) < 0.03 and self._blocked(st, pos, tgt, locked) == 0:
+            self.wp, self._path = None, []
             return tgt, "direct"
         self.wp = wp
         return wp, "detour"
 
-    def _blocked(self, st, a, b, locked) -> int:
+    def _blocked(self, st, a, b, locked, margin: float = 0.0) -> int:
         n = 0
+        clr = self.p.clear_m + margin
         for k in locked:
             if st.can_known[k]:
                 d, t = _seg_dist(st.cans_world_xy[k], a, b)
-                n += d < self.p.clear_m and 0.0 < t < 1.0 and math.hypot(*(st.cans_world_xy[k] - a)) > 0.08
+                n += d < clr and 0.0 < t < 1.0 and math.hypot(*(st.cans_world_xy[k] - a)) > 0.08
         return n
 
-    def _waypoint(self, st, pos, tgt, c, locked):
-        """Beside can c, both sides and two distances; a point squeezed by the table limits too close to c is dropped
-        (as HomeOverhead._waypoint); the one with the fewest cans on its two legs wins, the far side of c first."""
+    def _plan_astar(self, st: E3aState, pos: np.ndarray, tgt: np.ndarray, locked: list[int]) -> list[np.ndarray]:
+        """2D clearance-aware A* on a 4 cm grid over the navigable table (~420 cells, <0.4 ms).
+        Soft barrier below clear_m lets a robot starting close to a can escape outward while strongly preferring
+        >= detour_m clearance around all locked cans (including 2-blocker corridors and rails)."""
         p = self.p
-        line = tgt - pos
-        n = np.array([-line[1], line[0]]) / max(np.hypot(*line), 1e-9)
-        side = 1.0 if np.dot(c - pos, n) < 0 else -1.0
-        best = None
-        for s_ in (side, -side):
-            for dm in (p.detour_m, p.detour_m + 0.08):
-                w = c + s_ * dm * n
-                w = np.array([np.clip(w[0], -p.limit_x, p.limit_x), np.clip(w[1], -p.limit_y, p.limit_y)])
-                if math.hypot(*(w - c)) < p.clear_m:
-                    continue
-                bad = self._blocked(st, pos, w, locked) + self._blocked(st, w, tgt, locked)
-                if best is None or bad < best[0]:
-                    best = (bad, w)
-            if best is not None and best[0] == 0:
+        res = 0.04
+        # Grid covers navigable robot-centre box; expand slightly if start/target is near a rail
+        xmax = max(p.limit_x, min(0.60, abs(float(pos[0])) + 0.04), min(0.60, abs(float(tgt[0])) + 0.04))
+        ymax = max(p.limit_y, min(0.30, abs(float(pos[1])) + 0.04), min(0.30, abs(float(tgt[1])) + 0.04))
+        nx = int(round(2.0 * xmax / res)) + 1
+        ny = int(round(2.0 * ymax / res)) + 1
+        x0, y0 = -xmax, -ymax
+
+        def to_ij(pt):
+            i = int(np.clip(round((float(pt[0]) - x0) / res), 0, nx - 1))
+            j = int(np.clip(round((float(pt[1]) - y0) / res), 0, ny - 1))
+            return i, j
+
+        def to_xy(i, j):
+            return np.array([x0 + i * res, y0 + j * res], float)
+
+        obs = [st.cans_world_xy[k] for k in locked if st.can_known[k]]
+        # Precompute per-cell soft obstacle + rail cost
+        xs = x0 + np.arange(nx) * res
+        ys = y0 + np.arange(ny) * res
+        gx, gy = np.meshgrid(xs, ys, indexing="ij")
+        cell_pen = np.zeros((nx, ny), float)
+        for c in obs:
+            d = np.hypot(gx - c[0], gy - c[1])
+            # Hard-like wall inside 0.165 m, steep ramp 0.165..0.21 m, gentle margin 0.21..0.25 m
+            cell_pen += np.where(d < 0.165, 8.0 + 40.0 * (0.165 - d), 0.0)
+            cell_pen += np.where((d >= 0.165) & (d < 0.215), 1.5 * ((0.215 - d) / 0.05) ** 2, 0.0)
+            cell_pen += np.where((d >= 0.215) & (d < 0.25), 0.15 * ((0.25 - d) / 0.035) ** 2, 0.0)
+        # Rail-avoidance ramp so A* stays clear of E0 wall_near (rails at +-0.40 m, goals at +-0.75 m)
+        cell_pen += np.where(np.abs(gy) > 0.20, 0.35 + 6.0 * np.maximum(0.0, np.abs(gy) - 0.22), 0.0)
+        cell_pen += np.where(np.abs(gx) > 0.48, 0.35 + 6.0 * np.maximum(0.0, np.abs(gx) - 0.50), 0.0)
+
+        si, sj = to_ij(pos)
+        gi, gj = to_ij(tgt)
+        if (si, sj) == (gi, gj):
+            return [tgt.copy()]
+
+        nbrs = ((-1, 0, res), (1, 0, res), (0, -1, res), (0, 1, res),
+                (-1, -1, res * 1.4142), (-1, 1, res * 1.4142), (1, -1, res * 1.4142), (1, 1, res * 1.4142))
+        g_cost = {(si, sj): 0.0}
+        parent = {}
+        pq = [(math.hypot((gi - si) * res, (gj - sj) * res), 0.0, si, sj)]
+        visited = set()
+        yaw0 = float(st.pose_xy_yaw[2])
+        while pq:
+            _, gc, ci, cj = heapq.heappop(pq)
+            if (ci, cj) in visited:
+                continue
+            visited.add((ci, cj))
+            if (ci, cj) == (gi, gj):
                 break
-        return None if best is None else best[1]
+            for di, dj, step_d in nbrs:
+                ni, nj = ci + di, cj + dj
+                if 0 <= ni < nx and 0 <= nj < ny and (ni, nj) not in visited:
+                    # Do not charge obstacle penalty on the exact goal cell itself (e.g. target near a blocker)
+                    pen = 0.0 if (ni, nj) == (gi, gj) else float(cell_pen[ni, nj])
+                    # Initial turn-time cost (90 deg ~ 5.5 turn steps ~ 0.19 m of walking): prefer the open side we face
+                    turn_pen = 0.12 * abs(wrap(math.atan2(dj, di) - yaw0)) if (ci, cj) == (si, sj) else 0.0
+                    nc = gc + step_d + pen + turn_pen
+                    if nc < g_cost.get((ni, nj), 1e18):
+                        g_cost[(ni, nj)] = nc
+                        parent[(ni, nj)] = (ci, cj)
+                        h = math.hypot((gi - ni) * res, (gj - nj) * res)
+                        heapq.heappush(pq, (nc + h, nc, ni, nj))
+
+        if (gi, gj) not in parent:
+            return [tgt.copy()]
+        raw = []
+        cur = (gi, gj)
+        while cur != (si, sj):
+            raw.append(tgt.copy() if cur == (gi, gj) else to_xy(*cur))
+            cur = parent[cur]
+        raw.reverse()
+        # Keep waypoints spaced ~12 cm apart (plus exact target at the end)
+        out: list[np.ndarray] = []
+        for pt in raw[:-1]:
+            if not out or math.hypot(*(pt - out[-1])) >= 0.10:
+                out.append(pt)
+        out.append(tgt.copy())
+        return out
 
     def _home(self, st: E3aState, locked: list[int]) -> Subgoal:
         p = self.p
@@ -152,14 +261,22 @@ class _Base:
         if math.hypot(*pos) <= p.home_tol_m * (2.0 if self.phase == "home_face" else 1.0):
             self.phase = "home_face"
             cam = st.goal_bearing_deg[1 - self.tg]
+            if cam is not None:
+                self._face_blind = 0
             e = math.radians(cam) if cam is not None else wrap(
                 math.atan2(face[1] - pos[1], face[0] - pos[0]) - st.pose_xy_yaw[2])
             done = abs(math.degrees(e)) <= p.home_tol_deg
+            # If E3a thinks we are facing goal B but the camera has not seen any goal recently, do a bounded scan
+            # to lock onto goal B visually instead of halting with a large unmeasured yaw drift.
+            if done and cam is None and st.steps_since_goal_fix >= 3 and self._face_blind < 22:
+                self._face_blind += 1
+                return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="home_face")
             return Subgoal(np.zeros(2), target_yaw_body_rad=e, tol_pos_m=1.0, tol_yaw_rad=math.radians(p.home_tol_deg),
                            hold_stop=done, phase_tag="home_face")
         self.phase = "home"
+        self._face_blind = 0
         pt, tag = self._route(st, (0.0, 0.0), locked)
-        return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0 if tag == "direct" else p.wp_tol_m,
+        return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0,
                        phase_tag="home" if tag == "direct" else "home_detour")
 
     def _capture(self, st: E3aState, cs: CaptureState) -> Subgoal:
@@ -169,7 +286,7 @@ class _Base:
         pt, tag = self._route(st, c, others)
         if tag == "direct":
             return Subgoal(to_body(st.pose_xy_yaw, c), tol_pos_m=0.0, maul_freigabe=self.tc, phase_tag="capture")
-        return Subgoal(to_body(st.pose_xy_yaw, pt), maul_freigabe=MAUL_NONE, phase_tag="detour")
+        return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=MAUL_NONE, phase_tag="detour")
 
     def _align(self, st: E3aState, goal_xy) -> Subgoal | None:
         """Walk round to the far side of the can (seen from goal_xy) first, so it is pushed straight at goal_xy."""
@@ -186,7 +303,7 @@ class _Base:
         if math.hypot(*(behind - c)) < 0.12:           # no room behind the can on the table: take it as it comes
             return None
         pt, _ = self._route(st, behind, list(range(4)))
-        return Subgoal(to_body(st.pose_xy_yaw, pt), maul_freigabe=MAUL_NONE, phase_tag="align_behind")
+        return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=MAUL_NONE, phase_tag="align_behind")
 
     def _captured(self, cs: CaptureState) -> bool:
         return bool(cs.pixel_target_in_pusher)
@@ -272,4 +389,105 @@ class PushToPoint(_Base):
         return self._capture(st, cs)
 
 
-__all__ = ["ExpertParams", "SingleCanToGoal", "PushToPoint", "LOOK_NONE"]
+class MultiCanToTargets(_Base):
+    """Expert 3 (wiki/19 §3): sequentially deliver multiple cans to per-can target points on the table using the exact
+    same unchanged E3a/E2/E1/E0 stack. Callers populate CaptureState.pixel_target_in_pusher for `expert.tc`."""
+
+    def __init__(self, targets: dict[int, tuple[float, float]], params: ExpertParams | None = None,
+                 tol_m: float = 0.14, order: list[int] | None = None, wand_schieben_ok: bool = False):
+        first = int(order[0]) if order else int(next(iter(targets)))
+        super().__init__(task=first * 2, params=params)
+        self.targets = {int(k): np.asarray(v, float) for k, v in targets.items()}
+        self.order = [int(k) for k in order] if order is not None else None
+        self.tol = float(tol_m)
+        self.wand_schieben_ok = bool(wand_schieben_ok)
+        self.finished: set[int] = set()
+        self.active_can: int | None = None
+        self.done = False
+
+    def _pick_can(self, st: E3aState, cs: CaptureState) -> int | None:
+        pos = np.asarray(st.pose_xy_yaw[:2], float)
+        # Mark any known non-carried can already sitting at its destination as finished (a carried can must release first)
+        for k, dst in self.targets.items():
+            if k not in self.finished and st.can_known[k]:
+                if k == self.active_can and self._captured(cs):
+                    continue
+                if math.hypot(*(st.cans_world_xy[k] - dst)) <= self.tol:
+                    self.finished.add(k)
+        remaining = [k for k in (self.order or list(self.targets)) if k not in self.finished]
+        if not remaining:
+            self.done = True
+            return None
+        if self.active_can in remaining and st.can_known[self.active_can]:
+            return self.active_can
+        known = [k for k in remaining if st.can_known[k]]
+        if not known:
+            return None
+        chosen = known[0] if self.order is not None else min(
+            known, key=lambda k: math.hypot(*(st.cans_world_xy[k] - pos)))
+        self.active_can = chosen
+        self.tc = chosen
+        self.wp, self._path = None, []
+        return chosen
+
+    def step(self, st: E3aState, cs: CaptureState) -> Subgoal:
+        if self.done:
+            return Subgoal(np.zeros(2), hold_stop=True, phase_tag="done")
+        look = self._look(st)
+        if look is not None:
+            return look
+        if self.phase == "release":
+            if self.release_left > 0:
+                self.release_left -= 1
+                return Subgoal(np.array([-0.10, 0.0]), tol_pos_m=0.0, reverse_ok=True, phase_tag="release")
+            if self.active_can is not None:
+                self.finished.add(self.active_can)
+                self.active_can = None
+            self.wp, self._path = None, []
+            self.phase = "select"
+        k = self._pick_can(st, cs)
+        if self.done:
+            return Subgoal(np.zeros(2), hold_stop=True, phase_tag="done")
+        if k is None:
+            self.phase = "search"
+            return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
+        dst = self.targets[k]
+        if self._captured(cs):
+            self.phase = "push_point"
+            if math.hypot(*(st.cans_world_xy[k] - dst)) <= self.tol:
+                self.phase, self.release_left = "release", self.p.release_steps
+                self.wp, self._path = None, []
+                return self.step(st, cs)
+            others = [j for j in range(4) if j != k]
+            pt, _ = self._route(st, dst, others)
+            return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=k,
+                           wand_schieben_ok=self.wand_schieben_ok, phase_tag="push_point")
+        sg = self._align(st, dst)
+        if sg is not None:
+            return sg
+        self.phase = "capture"
+        return self._capture(st, cs)
+
+
+class CollectAllToCenter(MultiCanToTargets):
+    """Preset multi-can expert: gather the selected cans into non-overlapping slots around the table midpoint."""
+
+    SLOTS = ((0.09, 0.09), (-0.09, 0.09), (0.09, -0.09), (-0.09, -0.09))
+
+    def __init__(self, cans=(0, 1, 2, 3), params: ExpertParams | None = None, tol_m: float = 0.14):
+        targets = {int(c): self.SLOTS[i % len(self.SLOTS)] for i, c in enumerate(cans)}
+        super().__init__(targets, params=params, tol_m=tol_m)
+
+
+class PushAllToCorners(MultiCanToTargets):
+    """Preset multi-can expert: push the selected cans into the four rail-safe table corners."""
+
+    CORNERS = ((-0.46, 0.22), (0.46, 0.22), (-0.46, -0.22), (0.46, -0.22))
+
+    def __init__(self, cans=(0, 1, 2, 3), params: ExpertParams | None = None, tol_m: float = 0.15):
+        targets = {int(c): self.CORNERS[i % len(self.CORNERS)] for i, c in enumerate(cans)}
+        super().__init__(targets, params=params, tol_m=tol_m, wand_schieben_ok=True)
+
+
+__all__ = ["ExpertParams", "SingleCanToGoal", "PushToPoint", "MultiCanToTargets", "CollectAllToCenter",
+           "PushAllToCorners", "LOOK_NONE"]

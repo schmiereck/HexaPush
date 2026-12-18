@@ -23,8 +23,12 @@ from .contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, LOOK_GOAL_A, LOO
 
 @dataclass
 class CompassParams:
-    turn_deg: float = 25.0
-    arc_deg: float = 10.0
+    turn_deg: float = 20.0
+    arc_deg: float = 7.0
+    # Real / sim_s1_v7 asymmetric gait turning radii (ARC_LEFT +3.5 deg / 2.4 cm -> R~0.39 m, ARC_RIGHT -6.3 deg -> R~0.22 m):
+    # if a close target requires tighter curvature than ARC can achieve, turn on the spot instead of orbiting past it.
+    arc_radius_left_m: float = 0.35
+    arc_radius_right_m: float = 0.22
     pan_max_deg: float = 45.0      # look by panning only this far; beyond, turn the body
     pan_step_deg: float = 15.0
     look_head: bool = False        # True: pan the head (v17t bearings are camera-relative under pan: off by default)
@@ -69,6 +73,9 @@ class Compass:
         if abs(b) > p.turn_deg:
             return TURN_LEFT if b > 0 else TURN_RIGHT
         if abs(b) > p.arc_deg:
+            r_arc = p.arc_radius_left_m if b > 0 else p.arc_radius_right_m
+            if r_arc > 0 and 2.0 * abs(math.sin(math.radians(b))) / max(d, 1e-3) > 1.0 / r_arc:
+                return TURN_LEFT if b > 0 else TURN_RIGHT
             return ARC_LEFT if b > 0 else ARC_RIGHT
         return FORWARD
 

@@ -406,7 +406,10 @@ class PoseFilter:
         self._carry(action, cycles)
 
     def _carry(self, action: int, cycles: float) -> None:
-        """A can in the pusher funnel moves with the robot: re-place it in front of the robot's new pose."""
+        """A can in the pusher funnel moves with the robot: re-place it in front of the robot's new pose.
+        Never on BACKWARD/STOP (backing off releases the can rather than dragging it along)."""
+        if int(action) in (0, 2) or cycles <= 0:
+            return
         rel = self.cans_body_prev if hasattr(self, "cans_body_prev") else None
         if rel is None:
             return

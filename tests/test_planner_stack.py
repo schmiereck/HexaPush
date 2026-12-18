@@ -6,7 +6,7 @@ from robot.planner.contracts import (ARC_LEFT, BACKWARD, FORWARD, LOOK_GOAL_B, L
                                      TURN_LEFT, TURN_RIGHT, CaptureState, E3aState, Subgoal)
 from robot.planner.e1_veto import Veto
 from robot.planner.e2_compass import Compass, CompassParams
-from robot.planner.e3b_experts import PushToPoint, SingleCanToGoal
+from robot.planner.e3b_experts import CollectAllToCenter, MultiCanToTargets, PushAllToCorners, PushToPoint, SingleCanToGoal
 from robot.planner.stack import PlannerStack
 from robot.target_memory import GOALS_XY, PoseFilter
 
@@ -220,3 +220,85 @@ def test_remote_pose_feeds_the_stack():
     a = stk.decide(0.0, CaptureState())
     stk.executed(a, 1.0)
     assert np.allclose(rp.pose, [0.2, -0.1, 0.5])          # no local ego-motion: the server gets it with the next frame
+
+
+def test_pose_filter_carry_does_not_drag_can_on_backward():
+    """Backing off during release must leave the released can at its world spot instead of pulling it backwards."""
+    pf = PoseFilter(init=[0.0, 0.0, 0.0])
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[0], vis[0] = (0.13, 0.0), 0.95                      # can 0 inside the pusher funnel
+    pf.observe(pos, vis)
+    c0 = pf.cans_world()[0].copy()
+    pf.move(BACKWARD, 1.0)
+    assert np.allclose(pf.cans_world()[0], c0, atol=1e-9)
+    pf.move(FORWARD, 1.0)
+    assert pf.cans_world()[0][0] > c0[0]                    # forward still carries the can
+
+
+def test_e2_turns_on_spot_for_close_left_target_beyond_arc_curvature():
+    """Asymmetric real gait: ARC_LEFT has R~0.35 m, so a close target at +18 deg turns on the spot instead of orbiting."""
+    e2 = Compass()
+    assert e2.step(Subgoal(np.array([0.14, 0.045]), tol_pos_m=0.0), _st()) == TURN_LEFT
+
+
+def test_e1_sweep_forward_escape_checks_front_obstacles():
+    """If a rear can triggers sweep on TURN and a front can blocks FORWARD, E1 returns STOP instead of walking into it."""
+    v = Veto()
+    st = _st(cans=[[-0.08, 0.08], [0.14, 0.0], [0.5, -0.3], [-0.5, -0.3]])
+    a, why = v.filter(TURN_LEFT, Subgoal(np.zeros(2), maul_freigabe=-1), st, CaptureState())
+    assert why == "sweep" and a == STOP
+
+
+def test_e1_leaky_pingpong_triggers_escape_on_two_step_oscillation():
+    """Alternating VETO <-> OK cycles (e.g. FWD <-> BWD:corridor) must still trigger E1 escape."""
+    v = Veto()
+    blocked = _st(cans=[[0.13, 0.0], [-0.5, 0.3], [0.5, -0.3], [-0.5, -0.3]])
+    clear = _st()
+    sg = Subgoal(np.array([0.3, 0.0]), maul_freigabe=-1)
+    for _ in range(12):
+        v.filter(FORWARD, sg, blocked, CaptureState())
+        v.filter(FORWARD, sg, clear, CaptureState())
+    assert v.fired["escape"] >= 1
+
+
+def test_expert1_detour_subgoal_uses_zero_pos_tol_and_routes_around_two_blockers():
+    """A* router handles two staggered blockers and never emits a nonzero tol_pos_m that would freeze E2 at STOP."""
+    ex = SingleCanToGoal(task=0)
+    st = _st(pose=(-0.35, 0.0, 0.0), cans=[[0.15, 0.0], [-0.12, 0.07], [0.0, -0.07], [0.5, -0.3]])
+    sg = ex.step(st, CaptureState())
+    assert sg.phase_tag == "detour" and sg.tol_pos_m == 0.0 and sg.maul_freigabe == -1
+    assert Compass().step(sg, st) != STOP
+
+
+def test_expert1_home_face_scans_when_goal_b_missing_and_unfixed():
+    """If E3a thinks we face goal B at home but goal B is unseen and no fix was taken recently, scan to lock visually."""
+    ex = SingleCanToGoal(task=0)
+    ex.phase = "home_face"
+    sg = ex.step(_st(pose=(0.0, 0.0, 0.0), gb=(None, None), since=8), CaptureState())
+    assert sg.phase_tag == "home_face" and sg.look_target == LOOK_SCAN and not sg.hold_stop
+
+
+def test_expert3_multi_can_sequences_capture_push_release_and_done():
+    """MultiCanToTargets / CollectAllToCenter / PushAllToCorners deliver cans sequentially and finish with hold_stop."""
+    ex = CollectAllToCenter(cans=(0, 1))
+    cans = [[0.40, 0.20], [-0.40, -0.20], [0.5, -0.3], [-0.5, -0.3]]
+    st = _st(pose=(0.20, 0.20, 0.0), cans=cans)
+    sg = ex.step(st, CaptureState())
+    assert ex.tc == 0 and sg.phase_tag in ("align_behind", "capture", "detour")
+    # Once can 0 is captured and reaches its slot (0.09, 0.09), it releases and switches to can 1
+    cans[0] = [0.09, 0.09]
+    sg = ex.step(_st(pose=(0.20, 0.09, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=True))
+    assert sg.phase_tag == "release" and sg.reverse_ok
+    for _ in range(3):
+        sg = ex.step(_st(pose=(0.25, 0.09, math.pi), cans=cans), CaptureState())
+    assert ex.tc == 1 and 0 in ex.finished and not ex.done
+    # Deliver can 1 to its slot (-0.09, 0.09)
+    cans[1] = [-0.09, 0.09]
+    sg = ex.step(_st(pose=(-0.20, 0.09, 0.0), cans=cans), CaptureState(pixel_target_in_pusher=True))
+    assert sg.phase_tag == "release"
+    for _ in range(3):
+        sg = ex.step(_st(pose=(-0.25, 0.09, 0.0), cans=cans), CaptureState())
+    assert ex.done and sg.hold_stop and sg.phase_tag == "done"
+    # Preset sanity check for PushAllToCorners
+    corners = PushAllToCorners(cans=(2, 3))
+    assert set(corners.targets) == {2, 3} and corners.wand_schieben_ok
