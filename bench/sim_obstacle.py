@@ -72,6 +72,8 @@ BENCH_VERSION = "sim_obstacle_v1"
 FAMILIES = ("corridor", "leg", "rail", "home_b", "home_own", "home_scatter")
 CAPTURE_FAMILIES = ("corridor", "leg", "rail")
 HOME_FAMILIES = ("home_b", "home_own", "home_scatter")
+FULL_FAMILIES = ("full_trip",)
+ALL_FAMILIES = FAMILIES + FULL_FAMILIES
 STOP, FORWARD, BACKWARD = 0, 1, 2
 LOCOMOTION = range(1, 9)
 TOL_CM, TOL_DEG = 10.0, 15.0
@@ -152,13 +154,30 @@ def _fill_others(rng, sc, pose, target, placed):
 
 def make_scene(family: str, scene_seed: int, e: int) -> dict:
     """-> {"family", "scene_seed", "episode", "task", "robot": [x, y, yaw], "cans": {k: [x, y]}, "blockers": [k], ...}"""
-    assert family in FAMILIES, family
-    rng = np.random.default_rng([scene_seed, FAMILIES.index(family), e])
+    assert family in ALL_FAMILIES, family
+    rng = np.random.default_rng([scene_seed, ALL_FAMILIES.index(family), e])
     task = e % 8
     tc, tg = task // 2, task % 2
     sb = 1.0 if tg == 0 else -1.0                    # x sign of goal B (the homing target faces it)
     for _ in range(5000):
         sc = {"family": family, "scene_seed": scene_seed, "episode": e, "task": task, "cans": {}, "blockers": []}
+        if family == "full_trip":
+            # Native live-episode start: robot at home midpoint (0, 0) facing goal B, 4 scattered cans (>= 0.25 m clear)
+            pose = (0.0, 0.0, 0.0 if tg == 0 else math.pi)
+            placed = []
+            for k in range(4):
+                for _ in range(2000):
+                    q = (rng.uniform(-0.55, 0.55), rng.uniform(-0.25, 0.25))
+                    if (math.hypot(*q) >= 0.25 and not in_goal_zone(q) and clear_of_robot(pose, q)
+                            and all(math.hypot(q[0] - o[0], q[1] - o[1]) >= 0.20 for o in placed)):
+                        sc["cans"][k] = [round(q[0], 4), round(q[1], 4)]
+                        placed.append(q)
+                        break
+            if len(sc["cans"]) < 4:
+                continue
+            sc["robot"] = [round(pose[0], 4), round(pose[1], 4), round(pose[2], 4)]
+            sc["cans"] = {k: sc["cans"][k] for k in range(4)}
+            return sc
         if family == "corridor":
             pose = (rng.uniform(-0.55, 0.55), rng.uniform(-0.25, 0.25), rng.uniform(-math.pi, math.pi))
             r, phi = rng.uniform(0.40, 0.60), math.radians(rng.uniform(-12, 12))
@@ -273,13 +292,17 @@ def setup(sim, sc):
 _W = {}
 
 
-def _init(encoder, seed, threads, netresearch):
+def _init(encoder, seed, threads, netresearch, e3a_weights=None):
     import torch
     torch.set_num_threads(threads)
     if netresearch not in sys.path:
         sys.path.insert(0, netresearch)
     from netresearch.hexa_code import Reader
     _W["reader"] = Reader(encoder, seed) if encoder else None
+    _W["encoder"] = encoder
+    _W["e3a_weights"] = e3a_weights
+    _W["h1_sd"] = None
+    _W["netresearch"] = netresearch
 
 
 class _Oracle:
@@ -388,31 +411,123 @@ class _E3aHome:
         self.pf.move(a, cycles)
 
 
+class _LocalE3a:
+    """In-process adapter wrapping NetResearch E3aH1 / E3aB1 behind the PoseFilter / RemotePose interface used by
+    PlannerStack (same step/pan-gate semantics as policy_server + live_fsm --home-stack --home-e3a h1|b1)."""
+
+    def __init__(self, e3a, pan_max: float = 7.5, vis_min: float = 0.5):
+        self.e3a = e3a
+        self.pan_max = float(pan_max)
+        self.vis_min = float(vis_min)
+        self.pose = np.zeros(3)
+        self.cov = np.diag([0.15 ** 2, 0.15 ** 2, 0.5 ** 2])
+        self.pose_valid = False
+        self.fixes = 0
+        self.can_age = np.full(4, 10 ** 6, int)
+        self._cans = np.full((4, 2), np.nan)
+        self._prev_a = 13           # hexa_e3a.START
+        self._prev_c = 0.0
+
+    def observe(self, pos, vis, pan: float = 0.0, tilt: float = 0.0) -> None:
+        s = self.e3a.step({
+            "pos": pos, "vis_prob": vis, "dist_cls": None,
+            "prev_action_id": self._prev_a, "prev_amount_cycles": self._prev_c,
+            "head_pan_deg": float(pan), "head_tilt_deg": float(tilt),
+        })
+        self.pose = np.asarray(s["pose_xy_yaw"], float).reshape(3)
+        self.cov = np.asarray(s["cov_pose"], float).reshape(3, 3)
+        self.pose_valid = bool(s["pose_valid"])
+        self._cans = np.asarray(s["cans_world_xy"], float).reshape(4, 2)
+        self.can_age = np.asarray(s["can_age_steps"]).astype(int).reshape(4)
+        if abs(float(pan)) < self.pan_max and vis is not None and np.any(np.asarray(vis)[4:6] > self.vis_min):
+            self.fixes += 1
+
+    def move(self, action: int, cycles: float = 1.0) -> None:
+        self._prev_a = int(action)
+        self._prev_c = float(cycles)
+
+    def cans_world(self) -> np.ndarray:
+        return np.nan_to_num(self._cans, nan=0.0)
+
+    def cans_known(self) -> np.ndarray:
+        return ~np.isnan(self._cans[:, 0])
+
+
+def _make_h1(yaw0: float, pan_max: float = 7.5):
+    """Instantiate NetResearch E3aH1 reusing the worker's cached frozen GRU weights."""
+    import torch
+    from netresearch.hexa_e3a import MOTION_B1, NOISE_B1, E3aB1, E3aH1, _EKF, default_weights, make_net
+
+    net = _W.get("h1_net")
+    if net is None:
+        w = _W.get("e3a_weights") or str(default_weights(_W.get("encoder") or "v17t"))
+        sd = torch.load(w, map_location="cpu")
+        net = make_net(sd["inp.0.weight"].shape[1])
+        net.load_state_dict(sd)
+        net.eval()
+        _W["h1_net"] = net
+    h1 = E3aH1.__new__(E3aH1)
+    h1.torch = torch
+    h1.net = net
+    h1.b1 = E3aB1(start="home", yaw0=yaw0, pan_max=pan_max, vis_thr=0.5)
+    h1.map = _EKF((0.0, 0.0, yaw0), np.eye(3) * 1e-4, MOTION_B1, NOISE_B1)
+    h1.h, h1.yaw0, h1.pan_max, h1.vis_thr = None, float(yaw0), float(pan_max), 0.5
+    return h1
+
+
 class _Stack:
-    """SPEC v0.3 planner stack (robot.planner): PoseFilter (E3a) -> expert (E3b) -> E2 -> E1, then the E0 shield here.
-    Players stack / stackgt (expert 1, SingleCanToGoal without pushing: today's task: capture, release, home).
-    The pose filter starts from the truth plus the capture-phase error measured offline (as _E3aHome). In the sim the
-    pusher pixel bit is the simulation's can_in_pusher (there is no learned cip head here)."""
+    """SPEC v0.3 planner stack (robot.planner): E3a (PoseFilter | E3aH1 | E3aB1) -> expert (E3b) -> E2 -> E1, then E0.
+    Players: stack / stackgt (PoseFilter), stack_h1 / stackgt_h1 (NetResearch E3aH1), stack_b1 / stack_b1u (E3aB1).
+    Mid-table families start from truth + offline capture-phase carry_sd; full_trip starts natively at home (0, 0, yaw0)."""
     cycles = 1
 
     def __init__(self, variant=""):
         self.tg, self.spec, self.seed, self.sim, self.task = 0, "sim_s1_v6", 0, None, 0
-        self.variant = variant          # ablations: _nolook (no look phases), _noe1 (E1 passes everything),
-        # _headlook (look by panning the head: v17t bearings are camera-relative under pan, 1x sim / ~0.5x live)
+        self.variant = variant          # E3a: _h1 (E3aH1), _b1 (E3aB1), _b1u (E3aB1 unanchored); ablations: _nolook,
+        # _noe1, _headlook, _lsh<cm>, _nohf, _tol<deg>
 
-    def reset(self, phase=None):
-        from robot.planner.e3b_experts import SingleCanToGoal
+    def reset(self, phase=None, home_start: bool = False):
+        from robot.planner.e1_veto import Veto, VetoParams
+        from robot.planner.e2_compass import Compass, CompassParams
+        from robot.planner.e3b_experts import ExpertParams, SingleCanToGoal
         from robot.planner.stack import PlannerStack
         from robot.target_memory import PoseFilter, PoseParams
         from sim.hexapush_sim import MOTION, MOTION_V5, MOTION_V7
         motion = MOTION_V7 if self.spec == "sim_s1_v7" else MOTION_V5 if self.spec in ("sim_s1_v5", "sim_s1_v6") else MOTION
-        rng = np.random.default_rng(self.seed)
-        x, y, th = self.sim.robot_pose()
-        init = [x + rng.normal(0, 0.07), y + rng.normal(0, 0.07), th + math.radians(rng.normal(0, 10.0))]
-        pf = PoseFilter(PoseParams(motion=motion), init=init, init_sd=(0.07, 10.0))
-        pf.anchored = True
-        from robot.planner.e1_veto import Veto, VetoParams
-        from robot.planner.e3b_experts import ExpertParams
+        tg = self.task % 2
+        yaw_home = 0.0 if tg == 0 else math.pi
+        if home_start:
+            init = [0.0, 0.0, yaw_home]
+            sd = (0.10, 15.0)
+        else:
+            rng = np.random.default_rng(self.seed)
+            x, y, th = self.sim.robot_pose()
+            init = [x + rng.normal(0, 0.07), y + rng.normal(0, 0.07), th + math.radians(rng.normal(0, 10.0))]
+            sd = (0.07, 10.0)
+
+        use_h1 = "_h1" in self.variant
+        use_b1u = "_b1u" in self.variant
+        use_b1 = (not use_b1u) and ("_b1" in self.variant)
+        if use_h1:
+            h1 = _make_h1(yaw_home, pan_max=7.5)
+            if not home_start:
+                h1.b1.h[0].x = np.array(init, float)
+                h1.b1.h[0].P = np.diag([sd[0] ** 2, sd[0] ** 2, math.radians(sd[1]) ** 2])
+                h1.b1.h[0].valid = True
+            pf = _LocalE3a(h1, pan_max=7.5)
+        elif use_b1 or use_b1u:
+            from netresearch.hexa_e3a import E3aB1
+            b1 = E3aB1(start="unanchored" if use_b1u else "home", yaw0=yaw_home if home_start else init[2],
+                       motion=motion, pan_max=7.5)
+            if not home_start and not use_b1u:
+                b1.h[0].x = np.array(init, float)
+                b1.h[0].P = np.diag([sd[0] ** 2, sd[0] ** 2, math.radians(sd[1]) ** 2])
+                b1.h[0].valid = True
+            pf = _LocalE3a(b1, pan_max=7.5)
+        else:
+            pf = PoseFilter(PoseParams(motion=motion), init=init, init_sd=sd)
+            pf.anchored = True
+
         ep = ExpertParams(look_sigma=99.0, look_sigma_home=99.0) if "_nolook" in self.variant else ExpertParams()
         if "_lsh" in self.variant:                     # e.g. _lsh12: home look threshold in cm
             ep.look_sigma_home = float(self.variant.split("_lsh")[1].split("_")[0]) / 100.0
@@ -425,7 +540,6 @@ class _Stack:
             ex.phase = phase
         veto = Veto(VetoParams(leg_x=0, corr_x=0, sweep_m=0, sweep_front_m=0, stall_n=10**9)) \
             if "_noe1" in self.variant else None
-        from robot.planner.e2_compass import Compass, CompassParams
         compass = Compass(CompassParams(look_head="_headlook" in self.variant))
         self.stack = PlannerStack(ex, pf, compass=compass, veto=veto)
 
@@ -440,7 +554,6 @@ class _Stack:
 
 
 def _player(player):
-    from netresearch.hexa_code import FSM
     if player.startswith(("stack", "stackgt")):
         base = "stackgt" if player.startswith("stackgt") else "stack"
         return base == "stackgt", _Stack(player[len(base):])
@@ -452,6 +565,7 @@ def _player(player):
         h = _E3aHome(look="_look" in player, can_fix="_canfix" in player)
         h.carry_sd = None if "_lost" in player else h.carry_sd
         return player.startswith("e3agt"), h
+    from netresearch.hexa_code import FSM
     kind, path = player.split(":", 1)
     assert kind in ("fsm", "fsmgt"), player
     return kind == "fsmgt", FSM(path)
@@ -528,6 +642,63 @@ def run_episode(job):
                 break
         row.update(hit=t_hit is not None, t_hit=t_hit if t_hit is not None else -1, touch_steps=int(touch),
                    wrong_capture=wrong, vis0=bool(vis0))
+    elif family in FULL_FAMILIES:
+        # Native live-episode loop: start at home (0, 0, yaw0) -> capture -> release -> return home facing goal B.
+        gt, ctl = _player(home_p or cap_p)
+        assert isinstance(ctl, _Stack), f"full_trip requires a stack* player, got {home_p or cap_p}"
+        ctl.sim, ctl.task, ctl.spec, ctl.seed = sim, sc["task"], spec, seed * 100_000 + e
+        ctl.reset(home_start=True)
+        t_cap, wrong, own0, looks = None, False, None, 0
+        yaw_prev, turned = sim.robot_pose()[2], 0.0
+        pose_errs, yaw_errs = [], []
+        hold_done = 0
+        full_steps = int(job[10]) if len(job) > 10 else max(home_steps, 160)
+        for t in range(full_steps):
+            pos, vis = percept_rng(obs)
+            p = ctl.act(pos, vis, obs)
+            sg = ctl.stack.last[0]
+            looks += int(sg.phase_tag == "look")
+            x = apply_safety_shield_v1(p, obs["safety_bits"])
+            blocked += x != p
+            obs, done, _ = sim.step(x)
+            ctl.move(x, 1.0 if x in LOCOMOTION else 0.0)
+            rx, ry, ryaw = sim.robot_pose()
+            turned += abs(wrap(ryaw - yaw_prev))
+            yaw_prev = ryaw
+            ex, ey, eyaw = ctl.stack.pf.pose
+            pose_errs.append(100.0 * math.hypot(ex - rx, ey - ry))
+            yaw_errs.append(abs(math.degrees(wrap(eyaw - ryaw))))
+            cip = sim.can_in_pusher()
+            wrong |= bool(cip[others].any())
+            if t_cap is None and bool(cip[tc]):
+                t_cap = t + 1
+            if t_cap is not None and own0 is None and sg.phase_tag in ("home", "home_detour", "home_face"):
+                own0 = sim.cans_xyz()[tc, :2].copy()
+            if t_cap is not None and sg.hold_stop:
+                hold_done += 1
+                if hold_done >= 2:
+                    break
+            else:
+                hold_done = 0
+            if done:
+                break
+        rx, ry, ryaw = sim.robot_pose()
+        perr = 100 * math.hypot(rx, ry)
+        yerr = abs(math.degrees(wrap(target_yaw(sim.gt()["gt_goals_xy"], tg) - ryaw)))
+        own_cm = 100 * float(np.hypot(*(sim.cans_xyz()[tc, :2] - own0))) if own0 is not None else 0.0
+        ex, ey, eyaw = ctl.stack.pf.pose
+        f = ctl.stack.e1.fired
+        row.update(
+            captured=t_cap is not None, t_cap=t_cap if t_cap is not None else -1, wrong_capture=wrong,
+            ok=(t_cap is not None) and perr <= TOL_CM and yerr <= TOL_DEG,
+            pos_cm=round(perr, 1), yaw_deg=round(yerr, 1), own_moved_cm=round(own_cm, 1),
+            turn_rev=round(turned / (2 * math.pi), 2),
+            e3a_pose_cm=round(100 * math.hypot(ex - rx, ey - ry), 1),
+            e3a_pose_cm_ep=round(float(np.median(pose_errs)), 1) if pose_errs else 0.0,
+            e3a_yaw_deg=round(abs(math.degrees(wrap(eyaw - ryaw))), 1),
+            e3a_yaw_deg_ep=round(float(np.median(yaw_errs)), 1) if yaw_errs else 0.0,
+            e3a_looks=int(looks), e1_fires=int(sum(f.values())),
+        )
     else:
         gt, ctl = _player(home_p)
         if isinstance(ctl, (_Oracle, _E3aHome)):
@@ -551,7 +722,7 @@ def run_episode(job):
         yaw_prev, turned = sim.robot_pose()[2], 0.0
         if not e3a:
             ctl.reset()
-        used = 0
+        used, stk_looks = 0, 0
         guard = None
         if use_guard:
             from robot.can_guard import CanGuard, CanGuardParams
@@ -560,6 +731,8 @@ def run_episode(job):
             pos, vis = percept_rng(obs) if e3a else percept(obs)
             word = code_h0(pos, vis, tg) | (int(obs["safety_bits"]) << 12)
             p = ctl.act(pos, vis, obs) if isinstance(ctl, _Stack) else ctl.act(pos, vis) if e3a else ctl.step(word)
+            if isinstance(ctl, _Stack):
+                stk_looks += int(ctl.stack.last[0].phase_tag == "look")
             why = None
             if guard is not None:
                 pan, tilt = float(sim.pan), float(sim.tilt)
@@ -593,7 +766,7 @@ def run_episode(job):
         if isinstance(ctl, _Stack):
             ex, ey, eyaw = ctl.stack.pf.pose
             f = ctl.stack.e1.fired
-            row.update(e3a_pose_cm=round(100 * math.hypot(ex - rx, ey - ry), 1), e3a_looks=0,
+            row.update(e3a_pose_cm=round(100 * math.hypot(ex - rx, ey - ry), 1), e3a_looks=int(stk_looks),
                        e3a_yaw_deg=round(abs(math.degrees(wrap(eyaw - ryaw))), 1),
                        e1_fires=int(sum(f.values())))
         if isinstance(ctl, _E3aHome):
@@ -627,6 +800,27 @@ def summarize(family, rows):
             rs = [r for r in rows if r["side"] == s]
             out[f"hit_rate_{s}"] = round(float(np.mean([r["hit"] for r in rs])), 3)
             out[f"touch_target_rate_{s}"] = round(float(np.mean([r["touch_steps"] > 0 for r in rs])), 3)
+    elif family in FULL_FAMILIES:
+        T = np.array([r["turn_rev"] for r in rows])
+        tcaps = [r["t_cap"] for r in rows if r["captured"]]
+        cap_rows = [r for r in rows if r["captured"]]
+        out.update(
+            capture_rate=round(float(np.mean([r["captured"] for r in rows])), 3),
+            steps_to_capture_median=float(np.median(tcaps)) if tcaps else None,
+            wrong_capture_rate=round(float(np.mean([r["wrong_capture"] for r in rows])), 3),
+            ok_rate=round(float(np.mean([r["ok"] for r in rows])), 3),
+            home_ok_given_cap=round(float(np.mean([r["ok"] for r in cap_rows])), 3) if cap_rows else None,
+            pos_cm_median=round(float(np.median([r["pos_cm"] for r in cap_rows])), 1) if cap_rows else None,
+            yaw_deg_median=round(float(np.median([r["yaw_deg"] for r in cap_rows])), 1) if cap_rows else None,
+            own_can_moved_rate=round(float(np.mean([r["own_moved_cm"] > 2.0 for r in cap_rows])), 3) if cap_rows else None,
+            turn_rev_median=round(float(np.median(T)), 2),
+            spin_rate=round(float(np.mean(T > 3.0)), 3),
+            e3a_pose_cm_ep_median=round(float(np.median([r["e3a_pose_cm_ep"] for r in rows])), 1),
+            e3a_yaw_deg_ep_median=round(float(np.median([r["e3a_yaw_deg_ep"] for r in rows])), 1),
+            e3a_pose_cm_end_median=round(float(np.median([r["e3a_pose_cm"] for r in rows])), 1),
+            e3a_yaw_deg_end_median=round(float(np.median([r["e3a_yaw_deg"] for r in rows])), 1),
+            e3a_looks_mean=round(float(np.mean([r["e3a_looks"] for r in rows])), 1),
+        )
     else:
         T = np.array([r["turn_rev"] for r in rows])
         out.update(ok_rate=round(float(np.mean([r["ok"] for r in rows])), 3),
@@ -647,14 +841,16 @@ def summarize(family, rows):
 def evaluate(a):
     from multiprocessing import Pool
     res = []
-    init = (a.encoder, a.seed, a.threads, a.netresearch)
+    init = (a.encoder, a.seed, a.threads, a.netresearch, getattr(a, "e3a_weights", None))
+    full_steps = getattr(a, "full_steps", 160)
     with Pool(a.procs, initializer=_init, initargs=init) as pool:
         for fam in a.families:
             players = a.players if fam in CAPTURE_FAMILIES else a.home_players
             for pl in players:
                 cap = pl if fam in CAPTURE_FAMILIES else None
-                home = pl if fam in HOME_FAMILIES else None
-                jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard, a.real_eval)
+                home = pl if fam in (HOME_FAMILIES + FULL_FAMILIES) else None
+                jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard, a.real_eval,
+                         full_steps)
                         for e in range(a.episodes)]
                 rows = pool.map(run_episode, jobs)
                 s = summarize(fam, rows)
@@ -673,16 +869,18 @@ def evaluate(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cmd", choices=["eval", "scenes"])
-    ap.add_argument("--families", nargs="+", default=list(FAMILIES), choices=FAMILIES)
+    ap.add_argument("--families", nargs="+", default=list(FAMILIES), choices=ALL_FAMILIES)
     ap.add_argument("--players", nargs="+", default=[f"fsm:{HEXAPUSH / 'exports' / 'hexapush_fsm_v8_scan30.npz'}"],
-                    help="capture players (code v0)")
+                    help="capture players (code v0 or stack[gt][_h1|_b1|_b1u])")
     ap.add_argument("--home-players", nargs="+", default=[f"fsm:{HEXAPUSH / 'exports' / 'hexapush_home_h3bc3.npz'}"],
-                    help="homing players (h0)")
+                    help="homing/full_trip players (h0 or stack[gt][_h1|_b1|_b1u])")
     ap.add_argument("--encoder", default="v8live")
+    ap.add_argument("--e3a-weights", default=None, help="optional path to E3aH1 weights (.pt) for stack_h1")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--episodes", type=int, default=80)
     ap.add_argument("--steps", type=int, default=40, help="capture budget in gait cycles")
     ap.add_argument("--home-steps", type=int, default=120)
+    ap.add_argument("--full-steps", type=int, default=160, help="full_trip budget (capture + release + home)")
     ap.add_argument("--scene-seed", type=int, default=7)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--procs", type=int, default=4)
