@@ -630,8 +630,9 @@ def main() -> None:
             stk_p0, stk_why = -1, ""
             if args.full_stack and stack is not None:
                 px_bit = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
-                px_any = (bool((compute_safety_bits_v1(fovea, periph, pan_deg, tilt_deg)[0] >> BIT_CAN_IN_PUSHER) & 1)
-                          if args.pixel_target_color else px_bit)
+                # Use the same tracker-filtered bit as --home-stack (color-free compute_safety_bits_v1 fired 64/64
+                # wood/floor false-positive corridor vetoes in live vf1 Runs 1 & 3 with 0 real cans in pusher).
+                px_any = px_bit
                 exp_phase = stack.expert.phase
                 gate_on = active_tc in pixel_gate_colors
                 cip, _ = capture_vote(px_bit, learned_p, active_tc,
