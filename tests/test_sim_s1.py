@@ -208,3 +208,23 @@ def test_v7_on_substep_callback_and_sim_view_helpers():
     act = stack.step(pos, vis, float(obs["head_pan_deg"]), CaptureState(), float(obs["head_tilt_deg"]))
     assert 0 <= act <= 12
     sim.close()
+
+
+def test_v7_env_presets_random_yellow_corner_vs_real_lab():
+    """Training nutzt zufaellige gelbe Holzecken (yellow_corner_p); real_lab stellt die Labor-Pruefumgebung ohne bunte room_obj auf."""
+    from sim.hexapush_sim import Randomization
+
+    s_tr = HexaPushSim(SimConfig(spec="sim_s1_v7", rand=Randomization(yellow_corner_p=1.0)), seed=5)
+    s_tr.reset(task_id=6)
+    names_tr = {s_tr.model.body(b).name for b in range(s_tr.model.nbody)}
+    assert any(n.startswith("ycorn_") for n in names_tr)
+    assert "lab_yellow_desk" not in names_tr
+    s_tr.close()
+
+    s_lab = HexaPushSim(SimConfig(spec="sim_s1_v7", rand=Randomization(env_preset="real_lab", can_real_rgb_p=1.0)), seed=5)
+    s_lab.reset(task_id=6)
+    names_lab = {s_lab.model.body(b).name for b in range(s_lab.model.nbody)}
+    geom_names = {s_lab.model.geom(g).name for g in range(s_lab.model.ngeom)}
+    assert "lab_yellow_desk" in names_lab and "lab_wood_door" in names_lab
+    assert not any(n.startswith("room_obj_") for n in geom_names)
+    s_lab.close()

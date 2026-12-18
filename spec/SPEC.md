@@ -155,7 +155,9 @@ In der Simulation (`sim_mujoco`) stammen `gt_*` direkt aus MuJoCo; bei echten Ha
 Zusätzlich schreibt `live_fsm.py --overhead` die Orakel-Ereignisse (`foreign_can_bumped`, `target_can_knuckle_hit`, `target_can_captured`, `wall_near`) als Sidecar `<episode>.overhead.jsonl`.
 
 ### 5.3 Simulation & Benchmarks (`sim/`, `bench/`)
-- **Realitätsnahe Störungen (`sim/hexapush_sim.py`, opt-in, Baselines unverändert):** `--real-look` (`real_look_p` für gemusterte Raumwände, Möbel, `0..3` Fremddosen; `camera_look` für Bewegungsunschärfe, Defokus, Belichtung, Farbstich, JPEG) und `--can-look` (echte Dosenfarben + Metallring).
+- **Realitätsnahe Störungen & Umgebungs-Trennung (`sim/hexapush_sim.py`, opt-in, Baselines unverändert):**
+  - **Training (gewürfelt, gegen Hintergrund-Auswendiglernen):** `--real-look` (`real_look_p` für gemusterte Raumwände, Möbel, `0..3` Fremddosen; `yellow_corner_p = 0.8` für 1–2 gelblich-helle Holztischecken an **zufälligen** Ecken/Seiten; `camera_look` für Bewegungsunschärfe, Doppelbild, Defokus, Belichtung, Farbstich, JPEG) und `--can-look --can-rubber` (echte Dosenfarben, Metallring, gelbe Gummiringe).
+  - **Prüf-Umgebung (`env_preset="real_lab"`, ausschließlich für Evaluierung/Vergleichsfahrten):** Nachgebildete echte Labor-Umgebung (helle gelbliche Nachbartisch-Ecke hinter `(-x, +y)`, dunkle Holztür bei `-y`, kühle helle Rückwände, reine `CAN_REAL_RGB`-Farben ohne bunte Zufallskisten), direkt aktivierbar in `bench/sim_obstacle.py --spec sim_s1_v7 --real-eval`, `tools/sim_view.py` und `tools/sim_real_compare.py`.
 - **Standard-Benchmark:** `80` feste Szenen (Seeds `7` und `11`, `60` Schritte, niemals im Training).
 - **Hindernis-Benchmark (`bench/sim_obstacle.py`):** Sechs Szenenfamilien (`corridor` Fremddosen im Laufweg, `leg` Dose vor Vorderbein, `rail` Dose an Bande, `home_b`, `home_own` Heimkehr an abgelegter eigener Dose vorbei sowie `home_scatter` mit frei auf dem Tisch verteilten Dosen) mit einheitlichen Sim- & Live-Kennzahlen (`hit`, `touch_target`, `foreign_moved > 2 cm`, `wrong_capture`, `home_ok` `< 10 cm / 15°`, `own_can_moved`, `spin` / `turn_rev`).
 

@@ -79,7 +79,7 @@ def _worker(args):
     if scene_look or real_look:
         look.update(clutter_p=0.8, goal_look_p=0.8)
     if real_look:
-        look.update(real_look_p=0.9, camera_look=True)
+        look.update(real_look_p=0.9, yellow_corner_p=0.8, camera_look=True)
     rand = Randomization(**look)
     cfg = SimConfig(max_steps=max_steps, spec=spec, rand=rand)
     sim = HexaPushSim(cfg, seed=seed)

@@ -461,12 +461,17 @@ def run_episode(job):
     """job: (family, scene_seed, e, capture player, home player, steps, home_steps, spec) -> row dict."""
     from netresearch.hexa_code import code_v0, gt_percept
     from netresearch.hexa_home import code_h0, target_yaw, wrap
-    from sim.hexapush_sim import HexaPushSim, SimConfig
+    from sim.hexapush_sim import HexaPushSim, Randomization, SimConfig
     from sim.safety_detector import apply_safety_shield_v1
     family, seed, e, cap_p, home_p, steps, home_steps, spec = job[:8]
     use_guard = len(job) > 8 and bool(job[8])
+    real_eval = len(job) > 9 and bool(job[9])
     sc = make_scene(family, seed, e)
-    sim = HexaPushSim(SimConfig(max_steps=100_000, spec=spec), seed=seed * 100_000 + 50_000 + e)
+    rand = Randomization(
+        can_bands_p=0.0, can_rubber_p=1.0, can_real_rgb_p=1.0, can_light_lid_p=0.0, can_rim_p=0.9,
+        goal_look_p=0.0, env_preset="real_lab", camera_look=True,
+    ) if real_eval else Randomization()
+    sim = HexaPushSim(SimConfig(max_steps=100_000, spec=spec, rand=rand), seed=seed * 100_000 + 50_000 + e)
     obs = setup(sim, sc)
     reader = _W.get("reader")
     tc, tg = sc["task"] // 2, sc["task"] % 2
@@ -649,7 +654,7 @@ def evaluate(a):
             for pl in players:
                 cap = pl if fam in CAPTURE_FAMILIES else None
                 home = pl if fam in HOME_FAMILIES else None
-                jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard)
+                jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard, a.real_eval)
                         for e in range(a.episodes)]
                 rows = pool.map(run_episode, jobs)
                 s = summarize(fam, rows)
@@ -682,6 +687,8 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--procs", type=int, default=4)
     ap.add_argument("--spec", default="sim_s1_v5", choices=list(SIM_SPECS))
+    ap.add_argument("--real-eval", action="store_true",
+                    help="realistic lab evaluation visuals (env_preset=real_lab, real can colors/rubber/rim, camera_look)")
     ap.add_argument("--netresearch", default=os.environ.get("NETRESEARCH_ROOT", str(HEXAPUSH.parent / "NetResearch")))
     ap.add_argument("--can-guard", action="store_true", help="homing players behind robot.can_guard")
     ap.add_argument("--out", default=None, help="append one JSON row per family and player (with per-episode rows)")

@@ -169,6 +169,8 @@ class Randomization:
     can_real_rgb_p: float = 0.0          # je Dose: Farbe zwischen CAN_RGB und CAN_REAL_RGB (Anteil U(0.4, 1)); > 0 nimmt
                                          # Cyan aus den fremden Dosen. 0 = aus, keine Zufallszuege
     real_look_p: float = 0.0             # je Szene: gemusterte Raumwaende, nahe Moebel, 0-3 fremde Dosen auf dem Tisch
+    yellow_corner_p: float = 0.0         # je Szene (Training): 1-2 gelbliche Holztischecken an ZUFAELLIGEN Ecken/Seiten
+    env_preset: str = "random"           # "random" (Standard/Training) oder "real_lab" (reale Labor-Pruefumgebung)
     camera_look: bool = False            # je Bild: Bewegungsunschaerfe, Doppelbild, Defokus, Belichtung, Farbstich,
                                          # Vignette, Rauschen, JPEG (eigener Zufallsstrom, Dynamik unveraendert)
     friction: tuple[float, float] = (0.25, 0.7)
@@ -389,6 +391,71 @@ def _furniture(rng):
     return out
 
 
+def _yellow_corners_random(rng):
+    """Training-Randomisierung (yellow_corner_p): 1-2 helle gelbliche Holztischecken knapp ausserhalb der Bande an
+    ZUFAELLIGEN Ecken/Seiten, damit das Netz gelbes Holz hinter der Bande von echten gelben Dosen trennt, ohne eine
+    feste Raum-Ecke auswendig zu lernen."""
+    out = []
+    corners = [(-1, 1), (-1, -1), (1, 1), (1, -1)]
+    rng.shuffle(corners)
+    n_c = int(rng.integers(1, 3))
+    for k in range(n_c):
+        sx, sy = corners[k]
+        # Knapp ausserhalb der Ecke oder langen Bande
+        dx = rng.uniform(0.06, 0.28)
+        dy = rng.uniform(0.08, 0.28)
+        x = sx * (TABLE_X + dx) if rng.random() < 0.6 else rng.uniform(-TABLE_X + 0.1, TABLE_X - 0.1)
+        y = sy * (TABLE_Y + dy)
+        yaw = rng.uniform(-0.35, 0.35)
+        top_z = rng.uniform(0.06, 0.16)
+        thick = rng.uniform(0.014, 0.028)
+        w, d = rng.uniform(0.28, 0.60), rng.uniform(0.22, 0.48)
+        base = np.array([rng.uniform(0.76, 0.92), rng.uniform(0.64, 0.80), rng.uniform(0.28, 0.48)])
+        top_c = _rgb(base, rng, 0.04)
+        leg_c = _rgb(base * rng.uniform(0.82, 0.96), rng, 0.04)
+        apron_c = _rgb(base * rng.uniform(0.65, 0.85), rng, 0.04)
+        g = [
+            f'<geom type="box" size="{w/2:.3f} {d/2:.3f} {thick/2:.3f}" pos="0 0 {top_z:.3f}" rgba="{top_c} 1"/>',
+            f'<geom type="box" size="{w/2 - 0.03:.3f} {d/2 - 0.03:.3f} 0.035" pos="0 0 {top_z - thick/2 - 0.035:.3f}" rgba="{apron_c} 1"/>',
+            f'<geom type="box" size="0.028 0.028 {(top_z + 0.70)/2:.3f}" pos="{-sx * (w/2 - 0.04):.3f} {-sy * (d/2 - 0.04):.3f} {(top_z - 0.70)/2:.3f}" rgba="{leg_c} 1"/>',
+        ]
+        g = [t.replace("<geom ", '<geom contype="0" conaffinity="0" ') for t in g]
+        out.append(f'  <body name="ycorn_{k}" pos="{x:.3f} {y:.3f} 0" euler="0 0 {yaw:.3f}">{"".join(g)}</body>')
+    return out
+
+
+def _real_lab_env(rng):
+    """Realistische Pruefumgebung (env_preset='real_lab', NUR fuer Evaluation & Vergleichsfahrten):
+    bildet die echte Labor-Umgebung aus den Live-Aufnahmen nach (insb. helle ockergelbe Nachbartisch-Ecke hinter
+    (-x, +y), dunkle Holztuer/Schrank entlang -y, kuehle helle Rueckwaende hinter Tor A/B, Regal/Kommode bei -x,-y)."""
+    jit = 0.02
+    out = [
+        # 1) Helle gelbliche Nachbartisch-Ecke hinter (-x, +y), leicht ueber Bandenhoehe (Haupt-Fehlalarm bei Gelb)
+        f'  <body name="lab_yellow_desk" pos="-0.82 0.64 0" euler="0 0 0.04">'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.28 0.20 0.016" pos="0 0 0.115" rgba="{_rgb((0.86, 0.74, 0.42), rng, jit)} 1"/>'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.25 0.17 0.035" pos="0 0 0.064" rgba="{_rgb((0.76, 0.65, 0.36), rng, jit)} 1"/>'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.032 0.032 0.42" pos="0.22 -0.15 -0.32" rgba="{_rgb((0.82, 0.70, 0.38), rng, jit)} 1"/>'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.032 0.032 0.42" pos="-0.22 -0.15 -0.32" rgba="{_rgb((0.78, 0.66, 0.36), rng, jit)} 1"/>'
+        f'</body>',
+        # 2) Dunkle Holztuer / Schrank hinter der -y-Bande (und rechts neben Tor B)
+        f'  <body name="lab_wood_door" pos="0.20 -0.92 0">'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.85 0.03 0.90" pos="0 0 0.15" rgba="{_rgb((0.36, 0.24, 0.13), rng, jit)} 1"/>'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.02 0.04 0.90" pos="0.35 0.03 0.15" rgba="{_rgb((0.22, 0.15, 0.09), rng, jit)} 1"/>'
+        f'</body>',
+        # 3) Holzkommode + dunkler Hintergrund hinter (-x, -y)
+        f'  <body name="lab_chest_sw" pos="-1.05 -0.58 0" euler="0 0 0.25">'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.24 0.36 0.45" pos="0 0 -0.18" rgba="{_rgb((0.48, 0.36, 0.22), rng, jit)} 1"/>'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.16 0.20 0.18" pos="0 0.12 0.36" rgba="{_rgb((0.14, 0.22, 0.36), rng, jit)} 1"/>'
+        f'</body>',
+        # 4) Regal / Arbeitsplatz-Struktur rechts hinter Tor B (+x, -y)
+        f'  <body name="lab_shelf_ne" pos="1.15 -0.45 0">'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.18 0.45 0.70" pos="0 0 0.15" rgba="{_rgb((0.32, 0.23, 0.15), rng, jit)} 1"/>'
+        f'<geom contype="0" conaffinity="0" type="box" size="0.19 0.44 0.015" pos="0 0 0.18" rgba="{_rgb((0.55, 0.45, 0.32), rng, jit)} 1"/>'
+        f'</body>',
+    ]
+    return out
+
+
 def _quat_mul(a, b):
     w1, x1, y1, z1 = a
     w2, x2, y2, z2 = b
@@ -516,17 +583,18 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
   <geom name="wall_w" type="box" size="0.01 {TABLE_Y} {hw}" pos="{-TABLE_X - 0.01} 0 {hw}" rgba="{_rgb(R.wall_rgb, rng, jit)} 1"/>
   <geom name="wall_e" type="box" size="0.01 {TABLE_Y} {hw}" pos="{TABLE_X + 0.01} 0 {hw}" rgba="{_rgb(R.wall_rgb, rng, jit)} 1"/>"""]
     lines.append(goal_geoms(tint=R.goal_white_tint))
-    for k in range(int(rng.integers(3, 9))):
-        ang = rng.uniform(-math.pi, math.pi)
-        rad = rng.uniform(1.2, 1.9)
-        sz = rng.uniform(0.1, 0.4, 3)
-        lines.append(f'  <geom name="room_obj_{k}" type="box" size="{sz[0]:.2f} {sz[1]:.2f} {sz[2]:.2f}"'
-                     f' pos="{rad * math.cos(ang):.2f} {rad * math.sin(ang):.2f} {sz[2] - 0.2:.2f}"'
-                     f' rgba="{_rgb(rng.uniform(0.1, 0.9, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>')
+    if R.env_preset != "real_lab":
+        for k in range(int(rng.integers(3, 9))):
+            ang = rng.uniform(-math.pi, math.pi)
+            rad = rng.uniform(1.2, 1.9)
+            sz = rng.uniform(0.1, 0.4, 3)
+            lines.append(f'  <geom name="room_obj_{k}" type="box" size="{sz[0]:.2f} {sz[1]:.2f} {sz[2]:.2f}"'
+                         f' pos="{rad * math.cos(ang):.2f} {rad * math.sin(ang):.2f} {sz[2] - 0.2:.2f}"'
+                         f' rgba="{_rgb(rng.uniform(0.1, 0.9, 3), rng, 0.0)} 1" contype="0" conaffinity="0"/>')
     for i, (x, y, m) in enumerate(cans):
         base = CAN_RGB[i]
         if R.can_real_rgb_p > 0 and rng.random() < R.can_real_rgb_p:
-            u = rng.uniform(0.4, 1.0)
+            u = 1.0 if R.env_preset == "real_lab" else rng.uniform(0.4, 1.0)
             base = tuple((1 - u) * a + u * b for a, b in zip(CAN_RGB[i], CAN_REAL_RGB[i]))
         body_rgb = _rgb(base, rng, jit)
         lid_rgb = _rgb(R.can_inside_rgb, rng, jit) if rng.random() < R.open_can_p else body_rgb
@@ -576,22 +644,31 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
     # Umgebung und Tore (nur wenn eingeschaltet; die Zuege kommen nach allen anderen, Szenen sonst unveraendert)
     if R.goal_look_p > 0 and rng.random() < R.goal_look_p:
         lines[1] = goal_geoms(_goal_look(rng), tint=R.goal_white_tint)
-    if R.clutter_p > 0 and rng.random() < R.clutter_p:
-        lines[1:1] = _clutter(rng)
-    if R.real_look_p > 0 and rng.random() < R.real_look_p:
-        lines[0] = lines[0].replace(' <worldbody>', ' ' + _wall_textures(rng).replace('</asset>',
-                                    '<material name="glow" emission="0.8"/></asset>') + '\n <worldbody>')
-        for k, nm in enumerate(("room_back", "room_front", "room_l", "room_r")):
-            lines[0] = re.sub(rf'(name="{nm}" [^>]*?)rgba="[^"]*"', rf'\1material="rmat{k}"', lines[0])
-        lines[1:1] = _furniture(rng)
-        for k in range(int(rng.integers(0, 4))):      # fremde Dosen auf dem Tisch (cyan, Blech, beige, weiss, braun)
-            x, y = _free(rng, placed, CAN_R + 0.01)
-            xc = EXTRA_CAN_RGB_NO_GAME if R.can_real_rgb_p > 0 else EXTRA_CAN_RGB
-            c = _rgb(xc[int(rng.integers(len(xc)))], rng, jit)
-            h = rng.uniform(0.07, 0.12)
-            lines.insert(2, f'  <body name="xcan_{k}" pos="{x:.4f} {y:.4f} {h / 2:.4f}"><freejoint/>'
-                            f'<geom type="cylinder" size="{CAN_R * rng.uniform(0.85, 1.1):.4f} {h / 2:.4f}" mass="0.1"'
-                            f' rgba="{c} 1" friction="{fr:.3f} 0.005 0.0001"/></body>')
+    if R.env_preset == "real_lab":
+        # Kuehle helle Laborwaende (AWB unter warmer Tischlampe) + echte Nachbar-Geometrie inkl. gelber Tischecke (-x,+y)
+        for nm, col in (("room_back", (0.76, 0.88, 0.92)), ("room_front", (0.78, 0.89, 0.93)),
+                        ("room_l", (0.74, 0.86, 0.90)), ("room_r", (0.38, 0.28, 0.18))):
+            lines[0] = re.sub(rf'(name="{nm}" [^>]*?)rgba="[^"]*"', rf'\1rgba="{_rgb(col, rng, 0.015)} 1"', lines[0])
+        lines[1:1] = _real_lab_env(rng)
+    else:
+        if R.clutter_p > 0 and rng.random() < R.clutter_p:
+            lines[1:1] = _clutter(rng)
+        if R.real_look_p > 0 and rng.random() < R.real_look_p:
+            lines[0] = lines[0].replace(' <worldbody>', ' ' + _wall_textures(rng).replace('</asset>',
+                                        '<material name="glow" emission="0.8"/></asset>') + '\n <worldbody>')
+            for k, nm in enumerate(("room_back", "room_front", "room_l", "room_r")):
+                lines[0] = re.sub(rf'(name="{nm}" [^>]*?)rgba="[^"]*"', rf'\1material="rmat{k}"', lines[0])
+            lines[1:1] = _furniture(rng)
+            for k in range(int(rng.integers(0, 4))):      # fremde Dosen auf dem Tisch (cyan, Blech, beige, weiss, braun)
+                x, y = _free(rng, placed, CAN_R + 0.01)
+                xc = EXTRA_CAN_RGB_NO_GAME if R.can_real_rgb_p > 0 else EXTRA_CAN_RGB
+                c = _rgb(xc[int(rng.integers(len(xc)))], rng, jit)
+                h = rng.uniform(0.07, 0.12)
+                lines.insert(2, f'  <body name="xcan_{k}" pos="{x:.4f} {y:.4f} {h / 2:.4f}"><freejoint/>'
+                                f'<geom type="cylinder" size="{CAN_R * rng.uniform(0.85, 1.1):.4f} {h / 2:.4f}" mass="0.1"'
+                                f' rgba="{c} 1" friction="{fr:.3f} 0.005 0.0001"/></body>')
+        if R.yellow_corner_p > 0 and rng.random() < R.yellow_corner_p:
+            lines[1:1] = _yellow_corners_random(rng)
     # Kontakte mit dem Tisch (world) sind fuer den Rumpf ausgeschlossen; Banden sind ebenfalls world-Geoms,
     # daher eigene Bandenkontakte ueber einen separaten Koerper (siehe _wall_body unten).
     xml = "\n".join(lines)

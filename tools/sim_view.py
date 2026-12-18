@@ -59,17 +59,20 @@ def make_sim(
     can_look: bool = True,
     scene_look: bool = True,
     real_look: bool = False,
+    env_preset: str = "random",
 ) -> tuple[HexaPushSim, dict]:
     """Create a HexaPushSim instance with realistic defaults (opt-in `sim_s1_v7`)."""
     R = Randomization(
         can_bands_p=0.0,
         can_rubber_p=1.0 if can_look else 0.0,
-        can_real_rgb_p=0.7 if can_look else 0.0,
+        can_real_rgb_p=1.0 if (can_look and env_preset == "real_lab") else (0.7 if can_look else 0.0),
         can_light_lid_p=0.0,
         can_rim_p=0.9 if can_look else 0.0,
         clutter_p=0.8 if (scene_look or real_look) else 0.0,
         goal_look_p=0.8 if (scene_look or real_look) else 0.0,
         real_look_p=0.9 if real_look else 0.0,
+        yellow_corner_p=0.8 if (scene_look or real_look) else 0.0,
+        env_preset=env_preset,
         camera_look=real_look,
     )
     sim = HexaPushSim(SimConfig(rand=R, max_steps=10_000, spec=spec), seed=seed)
@@ -124,7 +127,7 @@ def native(a: argparse.Namespace) -> None:
     """Open MuJoCo's native 3D viewer on the exact same scene/spec."""
     import mujoco.viewer
 
-    sim, _ = make_sim(a.seed, a.task, a.spec, a.can_look, a.scene_look, a.real_look)
+    sim, _ = make_sim(a.seed, a.task, a.spec, a.can_look, a.scene_look, a.real_look, a.env_preset)
     mujoco.viewer.launch(sim.model, sim.data)
 
 
@@ -146,6 +149,7 @@ class SimViewApp:
         self.can_look = tk.BooleanVar(value=a.can_look)
         self.scene_look = tk.BooleanVar(value=a.scene_look)
         self.real_look = tk.BooleanVar(value=a.real_look)
+        self.env_preset = tk.StringVar(value=a.env_preset)
         self.animate = tk.BooleanVar(value=not a.no_animate)
         self.follow_robot = tk.BooleanVar(value=False)
         self.expert_kind = tk.StringVar(value="goal")
@@ -154,6 +158,8 @@ class SimViewApp:
         bar.pack(fill="x", padx=4, pady=2)
         tk.Label(bar, text="Spec").pack(side="left")
         tk.OptionMenu(bar, self.spec, *SIM_SPECS, command=lambda _v: self.new_scene()).pack(side="left")
+        tk.Label(bar, text=" Raum").pack(side="left")
+        tk.OptionMenu(bar, self.env_preset, "random", "real_lab", command=lambda _v: self.new_scene()).pack(side="left")
         tk.Label(bar, text=" Seed").pack(side="left")
         tk.Spinbox(bar, from_=0, to=10**6, width=6, textvariable=self.seed, command=self.new_scene).pack(side="left")
         tk.Label(bar, text=" Task").pack(side="left")
@@ -297,6 +303,7 @@ class SimViewApp:
             self.can_look.get(),
             self.scene_look.get(),
             self.real_look.get(),
+            self.env_preset.get(),
         )
         self.ov_r = mujoco.Renderer(self.sim.model, OV_H, OV_W)
         self.planner = make_planner_stack(self.sim, self.expert_kind.get())
@@ -312,6 +319,8 @@ class SimViewApp:
             "--native",
             "--spec",
             self.spec.get(),
+            "--env-preset",
+            self.env_preset.get(),
             "--seed",
             str(self.seed.get()),
             "--task",
@@ -504,6 +513,7 @@ class SimViewApp:
 def main() -> None:
     ap = argparse.ArgumentParser(description="HexaPush Sim Viewer (sim_s1_v7 Außen- & Kameraansicht)")
     ap.add_argument("--spec", default="sim_s1_v7", choices=SIM_SPECS)
+    ap.add_argument("--env-preset", default="real_lab", choices=("random", "real_lab"))
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--task", type=int, default=0)
     ap.add_argument("--can-look", action=argparse.BooleanOptionalAction, default=True)
