@@ -181,3 +181,30 @@ def test_v7_preserves_v6_start_scene_and_matches_real_kinematics():
     assert 11.0 < pan_gt < 24.0
     assert float(o7["head_pan_deg"]) == 0.0
     s7.close()
+
+
+def test_v7_on_substep_callback_and_sim_view_helpers():
+    """on_substep-Callback fuer Echtzeit-Animation veraendert die Physik nicht; sim_view-Helfer laufen headless."""
+    from tools.sim_view import gt_percept_for_sim, make_planner_stack, make_sim
+
+    a = HexaPushSim(SimConfig(spec="sim_s1_v7"), seed=19)
+    b = HexaPushSim(SimConfig(spec="sim_s1_v7"), seed=19)
+    a.reset(task_id=0)
+    b.reset(task_id=0)
+    calls = []
+    oa, _, _ = a.step(1)
+    ob, _, _ = b.step(1, on_substep=lambda i, n: calls.append((i, n)))
+    assert len(calls) >= 15 and calls[-1][0] == calls[-1][1]
+    assert np.allclose(a.robot_pose(), b.robot_pose(), atol=1e-9)
+    assert np.array_equal(oa["fovea_rgb"], ob["fovea_rgb"])
+    a.close()
+    b.close()
+
+    sim, obs = make_sim(seed=7, task=0, spec="sim_s1_v7", can_look=True, scene_look=True)
+    stack = make_planner_stack(sim, "goal")
+    pos, vis = gt_percept_for_sim(sim)
+    assert pos.shape == (6, 2) and vis.shape == (6,)
+    from robot.planner.contracts import CaptureState
+    act = stack.step(pos, vis, float(obs["head_pan_deg"]), CaptureState(), float(obs["head_tilt_deg"]))
+    assert 0 <= act <= 12
+    sim.close()

@@ -816,7 +816,7 @@ class HexaPushSim:
                 "safety_diag": diag, "safety_raw": int(diag["raw_safety_bits"]), "timestamp_sec": self.time_sec}
 
     # ---------------------------------------------------------------- Schritt
-    def step(self, action: int):
+    def step(self, action: int, on_substep=None):
         a = int(action)
         if not 0 <= a < NUM_ACTIONS:
             raise ValueError(f"action {a} not in 0..12")
@@ -825,7 +825,7 @@ class HexaPushSim:
         if a in MOTION:
             dt = DT_LOCO_V5 if (v5 and a != 0) else DT_STEP
             if v7:
-                self._move_v7(a, dt=dt)
+                self._move_v7(a, dt=dt, on_substep=on_substep)
                 self.pan_actual = self._sample_pan_actual(jitter=(a != 0))
                 if a != 0:
                     self._cam_pitch_step = float(self.v7_rng.normal(0.0, V7_CAM_SETTLE_SD_DEG))
@@ -834,7 +834,7 @@ class HexaPushSim:
                     self._cam_pitch_step *= 0.5
                     self._cam_roll_step *= 0.5
             else:
-                self._move(*(MOTION_V5 if v5 else MOTION)[a], dt=dt)
+                self._move(*(MOTION_V5 if v5 else MOTION)[a], dt=dt, on_substep=on_substep)
         else:
             dt = DT_STEP
             if a == ACTION_LOOK_LEFT:
@@ -847,16 +847,16 @@ class HexaPushSim:
                 self.pan, self.tilt = HOME_PAN, HOME_TILT
             if v7:
                 self.pan_actual = self._sample_pan_actual(jitter=True)
-                self._move_v7(0, dt=dt)
+                self._move_v7(0, dt=dt, on_substep=on_substep)
             else:
-                self._move(0.0, 0.0, 0.0)
+                self._move(0.0, 0.0, 0.0, on_substep=on_substep)
         self.t += 1
         self.time_sec += dt
         obs = self._observe(a)
         done, reason = self._termination()
         return obs, done, reason
 
-    def _move(self, fwd, left, yaw_deg, dt=DT_STEP):
+    def _move(self, fwd, left, yaw_deg, dt=DT_STEP, on_substep=None):
         m, d, R = self.model, self.data, self.cfg.rand
         x, y, yaw = self.robot_pose()
         k = self.slip * (1 + self.rng.normal(0, R.step_noise)) if (fwd or left or yaw_deg) else 0.0
@@ -868,17 +868,21 @@ class HexaPushSim:
         for i in range(n):
             d.ctrl[:3] = start + (goal - start) * min(1.0, (i + 1) / ramp)
             mujoco.mj_step(m, d)
+            if on_substep is not None and ((i + 1) % 25 == 0 or i + 1 == n):
+                on_substep(i + 1, n)
 
-    def _move_v7(self, a: int, dt: float = DT_STEP):
+    def _move_v7(self, a: int, dt: float = DT_STEP, on_substep=None):
         """sim_s1_v7: reale asymmetrische Schrittweiten + 3-Achsen-Rauschen + alternierendes Tripod-Pendeln."""
         m, d = self.model, self.data
         x, y, yaw = self.robot_pose()
         start = np.array([x, y, yaw])
         n = int(round(dt / m.opt.timestep))
         if a == 0:
-            for _ in range(n):
+            for i in range(n):
                 d.ctrl[:3] = start
                 mujoco.mj_step(m, d)
+                if on_substep is not None and ((i + 1) % 25 == 0 or i + 1 == n):
+                    on_substep(i + 1, n)
             return
         v = self.v7_rng
         mu = MOTION_V7[a]
@@ -900,6 +904,7 @@ class HexaPushSim:
         goal = np.array([x + c * fwd - s * left, y + s * fwd + c * left, yaw + math.radians(yaw_deg)])
         ramp = int(n * 0.75)
         sway_yaw = math.radians(V7_MIDSTEP_SWAY_DEG)
+        prev_roll = self._cam_roll_step
         for i in range(n):
             u = min(1.0, (i + 1) / ramp)
             sway = ph * math.sin(2.0 * math.pi * u) if u < 1.0 else 0.0
@@ -912,6 +917,10 @@ class HexaPushSim:
             d.ctrl[1] = base[1] + cu * lat
             d.ctrl[2] = base[2] + sway * sway_yaw
             mujoco.mj_step(m, d)
+            if on_substep is not None and ((i + 1) % 25 == 0 or i + 1 == n):
+                self._cam_roll_step = prev_roll + 1.4 * sway
+                on_substep(i + 1, n)
+        self._cam_roll_step = prev_roll
 
     def _termination(self):
         ig = self.in_goal()
