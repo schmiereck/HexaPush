@@ -50,6 +50,10 @@ class E3aState:
     def sigma_pos(self) -> float:
         return float(math.sqrt(max(self.cov_pose[0, 0], self.cov_pose[1, 1])))
 
+    @property
+    def sigma_yaw_deg(self) -> float:
+        return float(math.degrees(math.sqrt(max(float(self.cov_pose[2, 2]), 0.0))))
+
     def cans_body(self) -> np.ndarray:
         return np.stack([to_body(self.pose_xy_yaw, c) for c in self.cans_world_xy])
 

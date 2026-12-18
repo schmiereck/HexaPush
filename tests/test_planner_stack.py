@@ -353,3 +353,27 @@ def test_e1_and_e3b_ignore_stale_cans_above_max_age():
     st.can_age_steps = np.array([10, 0, 0, 0])
     assert v.filter(FORWARD, Subgoal(np.array([0.3, 0.0]), maul_freigabe=-1), st, CaptureState())[1] == "corridor"
     assert ex.step(st, CaptureState()).phase_tag == "detour"
+
+
+def test_expert1_home_face_guards_against_edge_compressed_cam_bearing():
+    """H2 Seed 11 fix: when v17t compresses a ~20 deg goal bearing at the image edge down to ~5 deg while confident
+    E3a still reports > 10 deg, home_face takes up to 2 extra turn steps instead of stopping 1 step early."""
+    ex = SingleCanToGoal(task=0)
+    ex.phase = "home_face"
+    st = _st(pose=(0.0, 0.0, math.radians(-18.0)), gb=(None, 5.5))   # goal B at +18 deg in E3a, cam says +5.5 deg
+    st.cov_pose = np.diag([0.04 ** 2, 0.04 ** 2, math.radians(10.0) ** 2])
+    sg1 = ex.step(st, CaptureState())
+    assert sg1.phase_tag == "home_face" and not sg1.hold_stop and math.degrees(sg1.target_yaw_body_rad) > 15.0
+    sg2 = ex.step(st, CaptureState())
+    assert not sg2.hold_stop                                         # 2nd bounded extra step
+    sg3 = ex.step(st, CaptureState())
+    assert sg3.hold_stop                                             # bounded at 2 extra steps: never oscillates
+
+
+def test_expert1_look_triggers_on_high_yaw_uncertainty():
+    """Connecting NetResearch's yaw_var_scale to E3b: large yaw sd triggers a goal look even if sigma_pos is small."""
+    ex = SingleCanToGoal(task=0)
+    ex.phase = "home"
+    st = _st(pose=(0.35, 0.0, math.pi), since=15)
+    st.cov_pose = np.diag([0.04 ** 2, 0.04 ** 2, math.radians(25.0) ** 2])
+    assert ex.step(st, CaptureState()).phase_tag == "look"

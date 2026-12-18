@@ -369,6 +369,10 @@ def main() -> None:
                     help="--home-stack: Posequelle. pf = HexaPush-PoseFilter (unverankert, Standard); h1 / b1 = "
                          "NetResearch E3aH1 / E3aB1 im policy_server (Heimstart: Roboter steht in der Mitte mit "
                          "Blick +x bei geraden, -x bei ungeraden Aufgaben; h1 nur fuer --encoder v17t trainiert)")
+    ap.add_argument("--home-e3a-weights", default=None,
+                    help="--home-e3a h1: optionaler Pfad auf E3aH1/H2-Gewichte (.pt) fuer hexa_load e3a_weights")
+    ap.add_argument("--home-e3a-yaw-var-scale", type=float, default=1.0,
+                    help="--home-e3a h1: Gier-Varianzfaktor fuer hexa_load e3a_yaw_var_scale (NetResearch empfiehlt 1.5 fuer H2)")
     args = ap.parse_args()
     if args.home_e3a != "pf" and not args.home_stack:
         ap.error("--home-e3a braucht --home-stack")
@@ -420,8 +424,15 @@ def main() -> None:
     amt_tab, amt_unit = amount_tab(home if phase == "home" else fsm)
 
     conn, srv = connect_policy_server(args.port, args.start_server)
+    e3a_opts = {}
+    if args.home_e3a != "pf":
+        e3a_opts["e3a"] = args.home_e3a
+        if args.home_e3a_weights:
+            e3a_opts["e3a_weights"] = args.home_e3a_weights
+        if args.home_e3a_yaw_var_scale != 1.0:
+            e3a_opts["e3a_yaw_var_scale"] = float(args.home_e3a_yaw_var_scale)
     _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None,
-                 "cip_encoder": args.cip_encoder, **({"e3a": args.home_e3a} if args.home_e3a != "pf" else {})})
+                 "cip_encoder": args.cip_encoder, **e3a_opts})
     if args.home_e3a != "pf":   # home start: facing +x (goal B) for target goal A tasks, -x else (NetResearch yaw0)
         _call(conn, {"op": "hexa_e3a_reset", "yaw0": 0.0 if args.task % 2 == 0 else math.pi})
     if args.gru:

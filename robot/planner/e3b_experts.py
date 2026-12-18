@@ -40,6 +40,9 @@ class ExpertParams:
     home_tol_deg: float = 10.0      # sim 40 ep.: 12 -> 8 deg lifts home ok 0.30 -> 0.42 (scatter); live vs2: a turn step
                                     # is ~16 deg, 8 deg pendles -> 10 (above half a live step, architect 2026-12-17)
     look_sigma_home: float = 0.20   # home phase: look only when the pose is this uncertain (live vs2: 80 deg away)
+    look_yaw_deg: float = 28.0      # yaw sd (deg) above which look triggers (only genuine yaw loss, not normal drift)
+    look_yaw_home_deg: float = 22.0
+    face_e3a_yaw_deg: float = 18.0  # in home_face, trust E3a over edge-compressed cam_gb when yaw sd <= this
     look_home_face: bool = True     # allow the look while facing the goal at home: live vs2 it turned the body ~80 deg
                                     # away, but sim_s1_v6 home_b ok 0.25 -> 0.125 without it; kept until the
                                     # realistic sim decides
@@ -67,6 +70,7 @@ class _Base:
         self._path: list[np.ndarray] = []
         self._path_tgt: np.ndarray | None = None
         self._face_blind = 0
+        self._face_extra = 0
 
     # -- shared pieces ------------------------------------------------------------------------------------------------
     def _look(self, st: E3aState) -> Subgoal | None:
@@ -76,11 +80,13 @@ class _Base:
         self.cool = max(0, self.cool - 1)
         # while walking at a target in view the body-frame bearing steers, not the world pose: no look there
         # never while facing the goal at home (home_face): the look turns the body ~80 deg away (live vs2)
-        no_look = ("capture", "detour", "search", "localize") + (() if p.look_home_face else ("home_face",))
+        no_look = ("capture", "detour", "search", "localize", "push_point", "push_goal") + (() if p.look_home_face else ("home_face",))
         world = (self.phase not in no_look
                  or ((p.look_home_face or self.phase != "home_face") and st.can_age_steps[self.tc] > 0))
         sigma_min = p.look_sigma_home if self.phase.startswith("home") else p.look_sigma
-        if (world and self.looking == 0 and self.cool == 0 and st.sigma_pos > sigma_min
+        yaw_min = p.look_yaw_home_deg if self.phase.startswith("home") else p.look_yaw_deg
+        uncertain = st.sigma_pos > sigma_min or st.sigma_yaw_deg > yaw_min
+        if (world and self.looking == 0 and self.cool == 0 and uncertain
                 and st.steps_since_goal_fix >= p.look_after):
             self.looking = p.look_max
         if self.looking and st.steps_since_goal_fix == 0:
@@ -266,10 +272,21 @@ class _Base:
         if math.hypot(*pos) <= p.home_tol_m * (2.0 if self.phase == "home_face" else 1.0):
             self.phase = "home_face"
             cam = st.goal_bearing_deg[1 - self.tg]
+            e_e3a = wrap(math.atan2(face[1] - pos[1], face[0] - pos[0]) - st.pose_xy_yaw[2])
             if cam is not None:
                 self._face_blind = 0
-            e = math.radians(cam) if cam is not None else wrap(
-                math.atan2(face[1] - pos[1], face[0] - pos[0]) - st.pose_xy_yaw[2])
+                # v17t compresses wide goal bearings toward 0 deg when goal B first enters the image edge
+                # (~18-26 deg -> 2-8 deg). If cam <= tol while confident E3a still reports > tol, take up to 2 extra
+                # turn steps via e_e3a instead of stopping 1 step early (bounded so a biased E3a cannot oscillate).
+                if (abs(cam) <= p.home_tol_deg < abs(math.degrees(e_e3a))
+                        and st.sigma_yaw_deg <= p.face_e3a_yaw_deg
+                        and self._face_extra < 2):
+                    self._face_extra += 1
+                    e = e_e3a
+                else:
+                    e = math.radians(cam)
+            else:
+                e = e_e3a
             done = abs(math.degrees(e)) <= p.home_tol_deg
             # If E3a thinks we are facing goal B but the camera has not seen any goal recently, do a bounded scan
             # to lock onto goal B visually instead of halting with a large unmeasured yaw drift.
@@ -280,6 +297,7 @@ class _Base:
                            hold_stop=done, phase_tag="home_face")
         self.phase = "home"
         self._face_blind = 0
+        self._face_extra = 0
         pt, tag = self._route(st, (0.0, 0.0), locked)
         return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0,
                        phase_tag="home" if tag == "direct" else "home_detour")

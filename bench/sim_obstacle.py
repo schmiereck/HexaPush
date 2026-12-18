@@ -292,7 +292,7 @@ def setup(sim, sc):
 _W = {}
 
 
-def _init(encoder, seed, threads, netresearch, e3a_weights=None):
+def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_scale=1.0):
     import torch
     torch.set_num_threads(threads)
     if netresearch not in sys.path:
@@ -301,7 +301,8 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None):
     _W["reader"] = Reader(encoder, seed) if encoder else None
     _W["encoder"] = encoder
     _W["e3a_weights"] = e3a_weights
-    _W["h1_sd"] = None
+    _W["e3a_yaw_var_scale"] = float(e3a_yaw_var_scale)
+    _W["h1_net"] = None
     _W["netresearch"] = netresearch
 
 
@@ -462,7 +463,7 @@ class _LocalE3a:
         return self._rp.cans_known()
 
 
-def _make_h1(yaw0: float, pan_max: float = 7.5):
+def _make_h1(yaw0: float, pan_max: float = 7.5, yaw_var_scale: float | None = None):
     """Instantiate NetResearch E3aH1 reusing the worker's cached frozen GRU weights."""
     import torch
     from netresearch.hexa_e3a import MOTION_B1, NOISE_B1, E3aB1, E3aH1, _EKF, default_weights, make_net
@@ -475,11 +476,14 @@ def _make_h1(yaw0: float, pan_max: float = 7.5):
         net.load_state_dict(sd)
         net.eval()
         _W["h1_net"] = net
+    yvs = float(_W.get("e3a_yaw_var_scale", 1.0) if yaw_var_scale is None else yaw_var_scale)
     h1 = E3aH1.__new__(E3aH1)
     h1.torch = torch
     h1.net = net
     h1.b1 = E3aB1(start="home", yaw0=yaw0, pan_max=pan_max, vis_thr=0.5)
     h1.map = _EKF((0.0, 0.0, yaw0), np.eye(3) * 1e-4, MOTION_B1, NOISE_B1)
+    h1.map.gate = None
+    h1.yaw_var_scale = yvs
     h1.h, h1.yaw0, h1.pan_max, h1.vis_thr = None, float(yaw0), float(pan_max), 0.5
     return h1
 
@@ -850,7 +854,8 @@ def summarize(family, rows):
 def evaluate(a):
     from multiprocessing import Pool
     res = []
-    init = (a.encoder, a.seed, a.threads, a.netresearch, getattr(a, "e3a_weights", None))
+    init = (a.encoder, a.seed, a.threads, a.netresearch, getattr(a, "e3a_weights", None),
+            getattr(a, "e3a_yaw_var_scale", 1.0))
     full_steps = getattr(a, "full_steps", 160)
     with Pool(a.procs, initializer=_init, initargs=init) as pool:
         for fam in a.families:
@@ -885,6 +890,8 @@ def main(argv=None):
                     help="homing/full_trip players (h0 or stack[gt][_h1|_b1|_b1u])")
     ap.add_argument("--encoder", default="v8live")
     ap.add_argument("--e3a-weights", default=None, help="optional path to E3aH1 weights (.pt) for stack_h1")
+    ap.add_argument("--e3a-yaw-var-scale", type=float, default=1.0,
+                    help="yaw variance scale for E3aH1/H2 (NetResearch recommends 1.5 for H2)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--episodes", type=int, default=80)
     ap.add_argument("--steps", type=int, default=40, help="capture budget in gait cycles")
