@@ -568,7 +568,8 @@ class _Stack:
     def act(self, pos, vis, obs):
         from robot.planner.contracts import CaptureState
         cip = self.sim.can_in_pusher()
-        cs = CaptureState(pixel_target_in_pusher=bool(cip[self.task // 2]), pixel_any_in_pusher=bool(cip.any()))
+        tc = int(getattr(self.stack.expert, "tc", self.task // 2))
+        cs = CaptureState(pixel_target_in_pusher=bool(cip[tc]), pixel_any_in_pusher=bool(cip.any()))
         return self.stack.step(pos, vis, float(obs["head_pan_deg"]), cs, float(obs["head_tilt_deg"]))
 
     def move(self, a, cycles):

@@ -37,14 +37,17 @@ HEXAPUSH = Path(__file__).resolve().parents[1]
 if str(HEXAPUSH) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH))
 
+from bench import sim_obstacle as _so  # noqa: E402
 from bench.sim_obstacle import LOCOMOTION, TOL_CM, TOL_DEG, _player, make_scene, setup  # noqa: E402
+from robot.planner.e3b_experts import EXPERT_NAMES, make_expert  # noqa: E402
 from sim.hexapush_sim import HexaPushSim, Randomization, SimConfig  # noqa: E402
 from sim.safety_detector import apply_safety_shield_v1  # noqa: E402
 
 EVAL_SEEDS = {7, 11}
 _W: dict = {}
+MULTI_CAN_PAIRS = ((0, 1), (2, 3), (0, 2), (1, 3), (0, 3), (1, 2))
 
-# Known live --home-stack series by episode timestamp range / stamp (ProveNet ACC reports)
+# Known live --home-stack / --full-stack series by episode timestamp (ProveNet ACC reports)
 LIVE_SERIES = {
     "1797526464": "vs1", "1797526551": "vs1", "1797526599": "vs1", "1797526735": "vs1",
     "1797533220": "vs2", "1797533378": "vs2", "1797533461": "vs2", "1797533542": "vs2",
@@ -52,6 +55,8 @@ LIVE_SERIES = {
     "1797584072": "vh1", "1797584165": "vh1", "1797584220": "vh1", "1797584303": "vh1",
     "1797588329": "vp1", "1797588457": "vp1", "1797588531": "vp1", "1797588682": "vp1",
     "1797589336": "vo1", "1797589617": "vo1",
+    "1797601005": "vh2", "1797601147": "vh2", "1797601234": "vh2", "1797601352": "vh2",
+    "1797615597": "vf1", "1797615743": "vf1", "1797615837": "vf1", "1797615979": "vf1",
 }
 
 
@@ -84,10 +89,8 @@ def _init_worker(encoder: str, threads: int, netresearch: str) -> None:
     if netresearch and netresearch not in sys.path:
         sys.path.insert(0, netresearch)
     if encoder:
-        import torch
-        torch.set_num_threads(threads)
-        from netresearch.hexa_code import Reader
-        _W["reader"] = Reader(encoder, 0)
+        _so._init(encoder, 0, threads, netresearch, None, None)
+        _W["reader"] = _so._W["reader"]
     else:
         _W["reader"] = None
     _W["encoder"] = encoder
@@ -101,8 +104,9 @@ def record_full_trip_episode(
     max_steps: int = 160,
     jitter: bool = False,
     rand: Randomization | None = None,
+    expert_name: str = "capture_home",
 ) -> tuple[dict, dict]:
-    """Run one `sim_s1_v7 full_trip` episode and return (npz_payload, summary_row)."""
+    """Run one `sim_s1_v7 full_trip` episode (with any exchangeable E3b expert) and return (npz_payload, summary)."""
     assert scene_seed not in EVAL_SEEDS, f"scene_seed {scene_seed} is reserved for evaluation!"
     sc = make_scene("full_trip", scene_seed, ep_idx)
     rng = np.random.default_rng([scene_seed, ep_idx, 9137])
@@ -123,6 +127,9 @@ def record_full_trip_episode(
     gt_mode, ctl = _player(player_name)
     ctl.sim, ctl.task, ctl.spec, ctl.seed = sim, sc["task"], spec, scene_seed * 100_000 + ep_idx
     ctl.reset(home_start=True)
+    cans_pair = MULTI_CAN_PAIRS[(scene_seed + ep_idx) % len(MULTI_CAN_PAIRS)]
+    if expert_name != "capture_home":
+        ctl.stack.expert = make_expert(expert_name, task=sc["task"], cans=cans_pair)
     reader = _W.get("reader")
 
     def percept_rng(o):
@@ -171,9 +178,10 @@ def record_full_trip_episode(
 
         obs, done, _ = sim.step(x)
         ctl.move(x, 1.0 if x in LOCOMOTION else 0.0)
-        if t_cap is None and bool(sim.can_in_pusher()[tc]):
+        active_tc = int(getattr(ctl.stack.expert, "tc", tc))
+        if t_cap is None and bool(sim.can_in_pusher()[active_tc]):
             t_cap = t + 1
-        if t_cap is not None and sg.hold_stop:
+        if sg.hold_stop and (t_cap is not None or sg.phase_tag == "done"):
             hold_done += 1
             if hold_done >= 2:
                 break
@@ -185,7 +193,15 @@ def record_full_trip_episode(
     rx, ry, ryaw = sim.robot_pose()
     perr = 100.0 * math.hypot(rx, ry)
     yerr = abs(math.degrees((ryaw - yaw_home + math.pi) % (2 * math.pi) - math.pi))
-    ok = (t_cap is not None) and perr <= TOL_CM and yerr <= TOL_DEG
+    cans_end = sim.cans_xyz()[:, :2]
+    goals_xy = sim.gt()["gt_goals_xy"]
+    if expert_name == "push_goal":
+        ok = (t_cap is not None) and (100.0 * float(np.hypot(*(cans_end[tc] - goals_xy[tg]))) <= 25.0)
+    elif expert_name in ("collect_center", "push_corners"):
+        ex_t = ctl.stack.expert.targets
+        ok = all(100.0 * float(np.hypot(*(cans_end[k] - dst))) <= 22.0 for k, dst in ex_t.items())
+    else:
+        ok = (t_cap is not None) and perr <= TOL_CM and yerr <= TOL_DEG
     sim.close()
 
     T = len(act_l)
@@ -205,10 +221,11 @@ def record_full_trip_episode(
         "gt_cans_valid": np.ones((T, 4), bool),
         "safety_bits": np.asarray(sb_l, np.uint8),
         "home_stack": np.asarray(True),
+        "stack_expert": np.asarray(expert_name),
         "stack_phase": np.asarray(sph_l),
         "stack_pose_xy_yaw": np.stack(spose_l).astype(np.float32),
         "stack_e3a": np.asarray(player_name),
-        "source": np.asarray("sim_s1_v7_full_trip"),
+        "source": np.asarray(f"sim_s1_v7_{expert_name}"),
         "sim_spec": np.asarray(spec),
         "scene_seed": np.asarray(scene_seed, np.int32),
         "episode_idx": np.asarray(ep_idx, np.int32),
@@ -219,6 +236,7 @@ def record_full_trip_episode(
         "scene_seed": scene_seed,
         "episode_idx": ep_idx,
         "task_id": sc["task"],
+        "expert": expert_name,
         "yaw0": round(yaw_home, 4),
         "player": player_name,
         "jitter": bool(jitter),
@@ -234,9 +252,12 @@ def record_full_trip_episode(
 
 
 def _run_job(job):
-    scene_seed, ep_idx, player_name, spec, max_steps, jitter, out_dir = job
-    payload, summary = record_full_trip_episode(scene_seed, ep_idx, player_name, spec, max_steps, jitter)
-    fname = f"sim_stack_{player_name}_s{scene_seed}_e{ep_idx:03d}_t{summary['task_id']}.npz"
+    scene_seed, ep_idx, player_name, spec, max_steps, jitter, out_dir, expert_name = job
+    payload, summary = record_full_trip_episode(
+        scene_seed, ep_idx, player_name, spec, max_steps, jitter, expert_name=expert_name
+    )
+    tag = "" if expert_name == "capture_home" else f"_{expert_name}"
+    fname = f"sim_stack_{player_name}{tag}_s{scene_seed}_e{ep_idx:03d}_t{summary['task_id']}.npz"
     out_path = Path(out_dir) / fname
     np.savez_compressed(out_path, **payload)
     summary["file"] = fname
@@ -288,6 +309,11 @@ def main(argv=None) -> None:
     ap.add_argument("--spec", default="sim_s1_v7")
     ap.add_argument("--encoder", default="v17t")
     ap.add_argument("--max-steps", type=int, default=160)
+    ap.add_argument("--experts", nargs="+", default=["capture_home"], choices=list(EXPERT_NAMES),
+                    help="E3b experts to cycle across exported sim episodes (e.g. push_goal collect_center push_corners)")
+    ap.add_argument("--players", nargs="+", default=None,
+                    help="Optional player cycle (default: stack_b1/stack/stackgt for capture_home, "
+                         "stackgt/stack_h1/stack_b1 for push/multi-can)")
     ap.add_argument("--procs", type=int, default=4)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--netresearch", default=os.environ.get("NETRESEARCH_ROOT", str(HEXAPUSH.parent / "NetResearch")))
@@ -299,8 +325,15 @@ def main(argv=None) -> None:
 
     if a.sim_out is not None and a.episodes > 0:
         a.sim_out.mkdir(parents=True, exist_ok=True)
-        # Mix: 40% stack_b1, 40% stack (PoseFilter), 20% stackgt; 50% exact home start, 50% slight reset jitter
-        players_cycle = ("stack_b1", "stack_b1", "stack", "stack", "stackgt")
+        experts_cycle = tuple(a.experts)
+        if a.players:
+            players_cycle = tuple(a.players)
+        elif experts_cycle == ("capture_home",):
+            # Mix: 40% stack_b1, 40% stack (PoseFilter), 20% stackgt; 50% exact home start, 50% slight reset jitter
+            players_cycle = ("stack_b1", "stack_b1", "stack", "stack", "stackgt")
+        else:
+            # Push/multi-can mix: 40% stackgt (clean long deliveries), 40% stack_h1 (on-policy E3aH2), 20% stack_b1
+            players_cycle = ("stackgt", "stackgt", "stack_h1", "stack_h1", "stack_b1")
         jobs = []
         s = a.seed_start
         ep = 0
@@ -308,8 +341,9 @@ def main(argv=None) -> None:
             while s in EVAL_SEEDS:
                 s += 1
             pl = players_cycle[idx % len(players_cycle)]
+            ex_name = experts_cycle[idx % len(experts_cycle)]
             jitter = (idx % 2) == 1
-            jobs.append((s, ep, pl, a.spec, a.max_steps, jitter, str(a.sim_out)))
+            jobs.append((s, ep, pl, a.spec, a.max_steps, jitter, str(a.sim_out), ex_name))
             ep += 1
             if ep >= a.per_seed:
                 ep = 0
