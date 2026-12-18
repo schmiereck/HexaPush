@@ -46,6 +46,7 @@ class ExpertParams:
     push_tol_m: float = 0.10
     limit_x: float = 0.50          # stay inside E0 wall_near interior (table +-0.75 x +-0.40)
     limit_y: float = 0.22
+    max_can_age: int = 60          # locked obstacle cans unseen for >60 steps are too stale to block routing (live vo1)
 
 
 def _seg_dist(p, a, b):
@@ -93,6 +94,10 @@ class _Base:
             return Subgoal(np.zeros(2), look_target=LOOK_GOAL_A + g, phase_tag="look")
         return None
 
+    def _obs_known(self, st: E3aState, k: int) -> bool:
+        """Locked obstacle can k is known and fresh enough to route around."""
+        return bool(st.can_known[k]) and int(st.can_age_steps[k]) <= self.p.max_can_age
+
     def _route(self, st: E3aState, goal_xy, locked: list[int]):
         """Next point towards goal_xy: direct when the straight line is clear of all locked cans, else a smooth
         lookahead point along a 2D clearance-aware A* path (handles 1 or 2+ blockers and table rails cleanly)."""
@@ -111,7 +116,7 @@ class _Base:
             dist_tgt = max(math.hypot(*vec), 1e-9)
             u_tgt = vec / dist_tgt
             near_turn = bool(self._path) and any(
-                st.can_known[k]
+                self._obs_known(st, k)
                 and math.hypot(*(st.cans_world_xy[k] - pos)) < 0.21
                 and float(np.dot(st.cans_world_xy[k] - pos, u_tgt)) > -0.02
                 for k in locked
@@ -163,7 +168,7 @@ class _Base:
         n = 0
         clr = self.p.clear_m + margin
         for k in locked:
-            if st.can_known[k]:
+            if self._obs_known(st, k):
                 d, t = _seg_dist(st.cans_world_xy[k], a, b)
                 n += d < clr and 0.0 < t < 1.0 and math.hypot(*(st.cans_world_xy[k] - a)) > 0.08
         return n
@@ -189,7 +194,7 @@ class _Base:
         def to_xy(i, j):
             return np.array([x0 + i * res, y0 + j * res], float)
 
-        obs = [st.cans_world_xy[k] for k in locked if st.can_known[k]]
+        obs = [st.cans_world_xy[k] for k in locked if self._obs_known(st, k)]
         # Precompute per-cell soft obstacle + rail cost
         xs = x0 + np.arange(nx) * res
         ys = y0 + np.arange(ny) * res

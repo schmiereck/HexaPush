@@ -302,3 +302,54 @@ def test_expert3_multi_can_sequences_capture_push_release_and_done():
     # Preset sanity check for PushAllToCorners
     corners = PushAllToCorners(cans=(2, 3))
     assert set(corners.targets) == {2, 3} and corners.wand_schieben_ok
+
+
+def test_remote_pose_negative_evidence_clears_unseen_in_view_can_and_respects_occlusion():
+    """vo1 fix: RemotePose clears a phantom/moved can squarely in unobstructed FOV after clear_misses frames,
+    keeps rear/occluded/close cans, and re-activates immediately on a fresh server sighting (age == 0)."""
+    from robot.planner.e3a_remote import RemotePose
+    rp = RemotePose(clear_misses=6)
+    # Can 0 ahead at (0.45, 0.08) in sweet spot; can 1 behind at (-0.45, 0.0); can 2 at (0.60, -0.08) occluded by can 3
+    cans = np.array([[0.45, 0.08], [-0.45, 0.0], [0.60, -0.08], [0.35, -0.05]], float)
+    arr = {"pose_xy_yaw": np.array([0.0, 0.0, 0.0]), "cov_pose": np.eye(3) * 1e-3,
+           "cans_world_xy": cans, "can_age_steps": np.array([5, 5, 5, 0])}
+    pos = np.zeros((6, 2))
+    pos[3] = (0.35, -0.05)
+    vis = np.array([0.0, 0.0, 0.0, 0.95, 0.0, 0.0])
+    for step in range(6):
+        arr["can_age_steps"] = np.array([5 + step, 5 + step, 5 + step, 0])
+        rp.update({"pose_valid": True}, arr)
+        rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    known = list(rp.cans_known())
+    assert known == [False, True, True, True]               # can 0 cleared; rear can 1 and occluded can 2 kept!
+    # A fresh sighting from the server (age == 0) immediately restores can 0
+    arr["can_age_steps"] = np.array([0, 11, 11, 0])
+    rp.update({"pose_valid": True}, arr)
+    assert bool(rp.cans_known()[0]) is True
+
+
+def test_pose_filter_fades_unseen_in_view_can_faster_than_rear_can():
+    pf = PoseFilter(init=[0.0, 0.0, 0.0])
+    pos = np.zeros((6, 2))
+    pos[0], pos[1] = (0.45, 0.0), (-0.45, 0.0)
+    pf.observe(pos, np.array([0.95, 0.95, 0, 0, 0, 0]), pan=0.0, tilt=-3.0)
+    pf.can_conf[:2] = 3.0
+    for _ in range(5):
+        pf.observe(np.zeros((6, 2)), np.zeros(6), pan=0.0, tilt=-3.0)
+    assert not pf.cans_known()[0]                           # unobstructed ahead (0.45 m): cleared within 5 frames
+    assert pf.cans_known()[1]                               # behind robot: still remembered
+
+
+def test_e1_and_e3b_ignore_stale_cans_above_max_age():
+    """vo1 fix: stale cans (age > max_can_age) do not trigger hard E1 vetoes or block E3b routing."""
+    st = _st(pose=(0.0, 0.0, 0.0), cans=[[0.14, 0.0], [0.5, 0.0], [0.5, -0.3], [-0.5, -0.3]])
+    st.can_age_steps = np.array([80, 0, 0, 0])
+    v = Veto()
+    assert v.filter(FORWARD, Subgoal(np.array([0.3, 0.0]), maul_freigabe=-1), st, CaptureState())[1] is None
+    ex = SingleCanToGoal(task=2)                            # target can 1 at (0.5, 0.0), stale can 0 at (0.14, 0.0)
+    sg = ex.step(st, CaptureState())
+    assert sg.phase_tag == "capture"                        # goes direct instead of detouring around age-80 phantom
+    # Fresh can (age 10) at the same spot STILL vetoes and detours
+    st.can_age_steps = np.array([10, 0, 0, 0])
+    assert v.filter(FORWARD, Subgoal(np.array([0.3, 0.0]), maul_freigabe=-1), st, CaptureState())[1] == "corridor"
+    assert ex.step(st, CaptureState()).phase_tag == "detour"

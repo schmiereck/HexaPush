@@ -412,21 +412,35 @@ class _E3aHome:
 
 
 class _LocalE3a:
-    """In-process adapter wrapping NetResearch E3aH1 / E3aB1 behind the PoseFilter / RemotePose interface used by
-    PlannerStack (same step/pan-gate semantics as policy_server + live_fsm --home-stack --home-e3a h1|b1)."""
+    """In-process adapter wrapping NetResearch E3aH1 / E3aB1 behind RemotePose (same step, pan-gate and FOV negative-
+    evidence semantics as policy_server + live_fsm --home-stack --home-e3a h1|b1)."""
 
-    def __init__(self, e3a, pan_max: float = 7.5, vis_min: float = 0.5):
+    def __init__(self, e3a, pan_max: float = 7.5, vis_min: float = 0.5, clear_misses: int = 6):
+        from robot.planner.e3a_remote import RemotePose
         self.e3a = e3a
-        self.pan_max = float(pan_max)
-        self.vis_min = float(vis_min)
-        self.pose = np.zeros(3)
-        self.cov = np.diag([0.15 ** 2, 0.15 ** 2, 0.5 ** 2])
-        self.pose_valid = False
-        self.fixes = 0
-        self.can_age = np.full(4, 10 ** 6, int)
-        self._cans = np.full((4, 2), np.nan)
+        self._rp = RemotePose(vis_min=vis_min, pan_max=pan_max, clear_misses=clear_misses)
         self._prev_a = 13           # hexa_e3a.START
         self._prev_c = 0.0
+
+    @property
+    def pose(self):
+        return self._rp.pose
+
+    @property
+    def cov(self):
+        return self._rp.cov
+
+    @property
+    def pose_valid(self):
+        return self._rp.pose_valid
+
+    @property
+    def fixes(self):
+        return self._rp.fixes
+
+    @property
+    def can_age(self):
+        return self._rp.can_age
 
     def observe(self, pos, vis, pan: float = 0.0, tilt: float = 0.0) -> None:
         s = self.e3a.step({
@@ -434,23 +448,18 @@ class _LocalE3a:
             "prev_action_id": self._prev_a, "prev_amount_cycles": self._prev_c,
             "head_pan_deg": float(pan), "head_tilt_deg": float(tilt),
         })
-        self.pose = np.asarray(s["pose_xy_yaw"], float).reshape(3)
-        self.cov = np.asarray(s["cov_pose"], float).reshape(3, 3)
-        self.pose_valid = bool(s["pose_valid"])
-        self._cans = np.asarray(s["cans_world_xy"], float).reshape(4, 2)
-        self.can_age = np.asarray(s["can_age_steps"]).astype(int).reshape(4)
-        if abs(float(pan)) < self.pan_max and vis is not None and np.any(np.asarray(vis)[4:6] > self.vis_min):
-            self.fixes += 1
+        self._rp.update({"pose_valid": bool(s["pose_valid"])}, s)
+        self._rp.observe(pos, vis, pan, tilt)
 
     def move(self, action: int, cycles: float = 1.0) -> None:
         self._prev_a = int(action)
         self._prev_c = float(cycles)
 
     def cans_world(self) -> np.ndarray:
-        return np.nan_to_num(self._cans, nan=0.0)
+        return self._rp.cans_world()
 
     def cans_known(self) -> np.ndarray:
-        return ~np.isnan(self._cans[:, 0])
+        return self._rp.cans_known()
 
 
 def _make_h1(yaw0: float, pan_max: float = 7.5):

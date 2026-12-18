@@ -313,7 +313,8 @@ class PoseParams:
     can_blend: float = 0.5
     can_gate: float = 0.25
     can_hit: float = 1.0
-    can_miss: float = 0.05      # per step without a sighting (slow fade, cans rarely move unless pushed)
+    can_miss: float = 0.05      # per step without a sighting (slow fade out of view)
+    can_view_miss: float = 0.55 # faster fade when expected squarely in the unobstructed 0.30-0.90 m FOV and unseen
     can_on: float = 1.0
     # cans as landmarks (SLAM-lite): a can mapped with conf >= can_fix_conf, outside the pusher, that is seen again near
     # its mapped place corrects the pose like a goal, with can_fix_scale x the goal noise (it may have been pushed)
@@ -456,7 +457,22 @@ class PoseFilter:
                 else:
                     self.can_conf[k] = max(0.0, self.can_conf[k] - p.can_hit)
             elif self.can_seen[k]:
-                self.can_conf[k] = max(0.0, self.can_conf[k] - p.can_miss)
+                decay = p.can_miss
+                if self.anchored and p.can_view_miss > p.can_miss and abs(float(pan)) < 7.5:
+                    dx, dy = self.can_xy[k, 0] - x, self.can_xy[k, 1] - y
+                    rel = np.array([c * dx + s * dy, -s * dx + c * dy])
+                    r = float(math.hypot(rel[0], rel[1]))
+                    if 0.30 <= r <= 0.90 and in_view(rel, pan, tilt, *OBJ_Z[k], margin_deg=10.0):
+                        b_k = math.atan2(rel[1], rel[0])
+                        occluded = any(
+                            j != k and vis[j] > p.vis_min
+                            and float(math.hypot(pos[j, 0], pos[j, 1])) < r + 0.05
+                            and abs(math.degrees(_wrap(math.atan2(pos[j, 1], pos[j, 0]) - b_k))) < 10.0
+                            for j in range(4)
+                        )
+                        if not occluded:
+                            decay = p.can_view_miss
+                self.can_conf[k] = max(0.0, self.can_conf[k] - decay)
         self.cans_body_prev = self.cans_body()
 
     def _fix(self, goal_xy, rel, scale: float = 1.0, count: bool = True) -> None:

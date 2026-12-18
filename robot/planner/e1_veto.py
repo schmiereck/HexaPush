@@ -44,6 +44,7 @@ class VetoParams:
     stall_n: int = 6            # leaky veto score threshold (catches both consecutive vetoes and 2-step ping-pong)
     escape_n: int = 2           # turns away from the nearest locked can before stepping clear (SPEC 7.4.3 escape)
     e0_stall: int = 3           # this many walking proposals in a row turned into STOP by E0 (wall_near) ...
+    max_can_age: int = 60       # cans unseen for longer than this are too stale for hard near-field vetoes (live vo1)
 
 
 class Veto:
@@ -90,7 +91,8 @@ class Veto:
         if self.in_row >= self.p.stall_n * 2:
             self.in_row = 0
             rel = st.cans_body()
-            ks = [k for k in range(4) if st.can_known[k] and k != sg.maul_freigabe]
+            age = np.asarray(st.can_age_steps)
+            ks = [k for k in range(4) if st.can_known[k] and age[k] <= self.p.max_can_age and k != sg.maul_freigabe]
             if ks:
                 k = min(ks, key=lambda k: math.hypot(*rel[k]))
                 turn = TURN_RIGHT if rel[k][1] > 0 else TURN_LEFT
@@ -101,7 +103,8 @@ class Veto:
     def _filter(self, a: int, sg: Subgoal, st: E3aState, cs: CaptureState) -> tuple[int, str | None]:
         p = self.p
         rel = st.cans_body()
-        known = np.asarray(st.can_known, bool)
+        age = np.asarray(st.can_age_steps)
+        known = np.asarray(st.can_known, bool) & (age <= p.max_can_age)
         released = sg.maul_freigabe
 
         def carried(k):
