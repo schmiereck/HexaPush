@@ -371,8 +371,8 @@ def main() -> None:
                          "Blick +x bei geraden, -x bei ungeraden Aufgaben; h1 nur fuer --encoder v17t trainiert)")
     ap.add_argument("--home-e3a-weights", default=None,
                     help="--home-e3a h1: optionaler Pfad auf E3aH1/H2-Gewichte (.pt) fuer hexa_load e3a_weights")
-    ap.add_argument("--home-e3a-yaw-var-scale", type=float, default=1.0,
-                    help="--home-e3a h1: Gier-Varianzfaktor fuer hexa_load e3a_yaw_var_scale (NetResearch empfiehlt 1.5 fuer H2)")
+    ap.add_argument("--home-e3a-yaw-var-scale", type=float, default=None,
+                    help="--home-e3a h1: optionaler Gier-Varianzfaktor fuer hexa_load e3a_yaw_var_scale (None = Server-Standard)")
     args = ap.parse_args()
     if args.home_e3a != "pf" and not args.home_stack:
         ap.error("--home-e3a braucht --home-stack")
@@ -429,7 +429,7 @@ def main() -> None:
         e3a_opts["e3a"] = args.home_e3a
         if args.home_e3a_weights:
             e3a_opts["e3a_weights"] = args.home_e3a_weights
-        if args.home_e3a_yaw_var_scale != 1.0:
+        if args.home_e3a_yaw_var_scale is not None:
             e3a_opts["e3a_yaw_var_scale"] = float(args.home_e3a_yaw_var_scale)
     _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None,
                  "cip_encoder": args.cip_encoder, **e3a_opts})
