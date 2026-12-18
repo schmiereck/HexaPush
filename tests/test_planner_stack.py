@@ -377,3 +377,23 @@ def test_expert1_look_triggers_on_high_yaw_uncertainty():
     st = _st(pose=(0.35, 0.0, math.pi), since=15)
     st.cov_pose = np.diag([0.04 ** 2, 0.04 ** 2, math.radians(25.0) ** 2])
     assert ex.step(st, CaptureState()).phase_tag == "look"
+
+
+def test_expert1_home_face_tight_hysteresis_and_bounded_recenter():
+    """vh2 Runs 2/3 fix: home_face exits above 1.5*home_tol_m (9 cm), stays inside while turning, and after alignment
+    does at most one bounded recenter pass (allowing direct BACKWARD when the origin is behind)."""
+    ex = SingleCanToGoal(task=0)
+    ex.phase = "home_face"
+    # 9.5 cm > 1.5 * 6 cm -> exits home_face directly
+    assert ex.step(_st(pose=(0.095, 0.0, 0.0), gb=(None, 0.0)), CaptureState()).phase_tag == "home"
+    # Back inside 6 cm -> enters home_face; while still turning at 8 cm it stays in home_face
+    ex.phase = "home_face"
+    sg_turn = ex.step(_st(pose=(0.08, 0.0, math.radians(40.0)), gb=(None, None)), CaptureState())
+    assert sg_turn.phase_tag == "home_face" and not sg_turn.hold_stop
+    # Once aligned at 8 cm > 6 cm -> triggers 1 bounded recenter pass with reverse_ok=True (origin is straight behind)
+    sg_rec = ex.step(_st(pose=(0.08, 0.0, 0.0), gb=(None, 0.0)), CaptureState())
+    assert sg_rec.phase_tag == "home" and sg_rec.reverse_ok and not sg_rec.hold_stop
+    # After stepping back inside 6 cm and re-entering home_face, if it drifts again to 7.5 cm it stops (never loops!)
+    assert ex.step(_st(pose=(0.04, 0.0, 0.0), gb=(None, 0.0)), CaptureState()).hold_stop
+    sg_final = ex.step(_st(pose=(0.075, 0.0, 0.0), gb=(None, 0.0)), CaptureState())
+    assert sg_final.phase_tag == "home_face" and sg_final.hold_stop

@@ -37,6 +37,8 @@ class ExpertParams:
     behind_ok_deg: float = 60.0
     release_steps: int = 3
     home_tol_m: float = 0.06
+    home_face_tol_mult: float = 1.5  # hysteresis during home_face turns (9 cm instead of 12 cm; live vh2 Runs 2/3)
+    home_recenter_max: int = 1       # bounded post-alignment recenter passes if turning/fix left r > home_tol_m
     home_tol_deg: float = 10.0      # sim 40 ep.: 12 -> 8 deg lifts home ok 0.30 -> 0.42 (scatter); live vs2: a turn step
                                     # is ~16 deg, 8 deg pendles -> 10 (above half a live step, architect 2026-12-17)
     look_sigma_home: float = 0.20   # home phase: look only when the pose is this uncertain (live vs2: 80 deg away)
@@ -71,6 +73,7 @@ class _Base:
         self._path_tgt: np.ndarray | None = None
         self._face_blind = 0
         self._face_extra = 0
+        self._home_recenter = 0
 
     # -- shared pieces ------------------------------------------------------------------------------------------------
     def _look(self, st: E3aState) -> Subgoal | None:
@@ -268,8 +271,9 @@ class _Base:
     def _home(self, st: E3aState, locked: list[int]) -> Subgoal:
         p = self.p
         pos = np.asarray(st.pose_xy_yaw[:2])
+        r = math.hypot(*pos)
         face = st.goals_world_xy[1 - self.tg]
-        if math.hypot(*pos) <= p.home_tol_m * (2.0 if self.phase == "home_face" else 1.0):
+        if r <= p.home_tol_m * (p.home_face_tol_mult if self.phase == "home_face" else 1.0):
             self.phase = "home_face"
             cam = st.goal_bearing_deg[1 - self.tg]
             e_e3a = wrap(math.atan2(face[1] - pos[1], face[0] - pos[0]) - st.pose_xy_yaw[2])
@@ -293,6 +297,18 @@ class _Base:
             if done and cam is None and st.steps_since_goal_fix >= 3 and self._face_blind < 22:
                 self._face_blind += 1
                 return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="home_face")
+            # Bounded post-alignment recenter (live vh2 Runs 2/3): if turning on the spot / a fresh goal fix left us
+            # outside home_tol_m, do at most home_recenter_max short recenter pass(es) (allowing direct BACKWARD when
+            # the origin is right behind us) without interrupting mid-turn or looping.
+            if done and r > p.home_tol_m and self._home_recenter < p.home_recenter_max:
+                self._home_recenter += 1
+                self.phase = "home"
+                self._face_blind = 0
+                self._face_extra = 0
+                pt, tag = self._route(st, (0.0, 0.0), locked)
+                return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0,
+                               reverse_ok=(tag == "direct" and r <= 0.16),
+                               phase_tag="home" if tag == "direct" else "home_detour")
             return Subgoal(np.zeros(2), target_yaw_body_rad=e, tol_pos_m=1.0, tol_yaw_rad=math.radians(p.home_tol_deg),
                            hold_stop=done, phase_tag="home_face")
         self.phase = "home"
@@ -300,6 +316,7 @@ class _Base:
         self._face_extra = 0
         pt, tag = self._route(st, (0.0, 0.0), locked)
         return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0,
+                       reverse_ok=(tag == "direct" and r <= 0.16 and self._home_recenter > 0),
                        phase_tag="home" if tag == "direct" else "home_detour")
 
     def _capture(self, st: E3aState, cs: CaptureState) -> Subgoal:
