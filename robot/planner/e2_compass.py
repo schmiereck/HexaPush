@@ -71,9 +71,11 @@ class Compass:
                 return STOP
             return TURN_LEFT if e > 0 else TURN_RIGHT
         if sg.carrying:
-            if abs(b) > p.arc_deg:
+            if abs(b) <= p.arc_deg:
+                return FORWARD
+            if abs(b) <= 75.0:
                 return ARC_LEFT if b > 0 else ARC_RIGHT
-            return FORWARD
+            return TURN_LEFT if b > 0 else TURN_RIGHT
         if abs(b) > p.turn_deg:
             return TURN_LEFT if b > 0 else TURN_RIGHT
         if abs(b) > p.arc_deg:

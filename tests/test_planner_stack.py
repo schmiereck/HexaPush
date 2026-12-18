@@ -427,8 +427,8 @@ def test_push_goal_flicker_tolerance_and_carried_xy_arrival():
     assert ex.step(_st(pose=(-0.2, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=False)).phase_tag == "push_goal"
     # Fresh True frame resets flicker counter
     assert ex.step(_st(pose=(-0.3, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=True)).phase_tag == "push_goal"
-    # Reaching goal A (-0.75, 0.0): robot at (-0.50, 0.0, pi) -> carried can at (-0.635, 0.0), dist 0.115 < 0.15 -> release!
-    sg_arr = ex.step(_st(pose=(-0.50, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=True))
+    # Reaching goal A (-0.75, 0.0): robot at (-0.53, 0.0, pi) -> carried can at (-0.665, 0.0), dist 0.085 < 0.10 -> release!
+    sg_arr = ex.step(_st(pose=(-0.53, 0.0, math.pi), cans=cans), CaptureState(pixel_target_in_pusher=True))
     assert sg_arr.phase_tag == "release" and sg_arr.reverse_ok
     # Real drop (3 consecutive False frames mid-table) goes back to capture instead of abandoning to home
     ex2 = make_expert("push_goal", task=0)
@@ -439,11 +439,62 @@ def test_push_goal_flicker_tolerance_and_carried_xy_arrival():
     assert sg_drop.phase_tag == "capture"
 
 
+def test_e1_does_not_sweep_veto_turning_towards_released_target_in_front():
+    """Avoid leg <-> sweep deadlock: turning towards the released target can in front of the funnel is allowed."""
+    st = _st(pose=(0.0, 0.0, 0.0), cans=[[0.14, 0.07], [0.5, 0.3], [-0.5, 0.3], [-0.5, -0.3]])
+    v = Veto()
+    sg = Subgoal(np.array([0.14, 0.07]), maul_freigabe=0, phase_tag="capture")
+    assert v.filter(TURN_LEFT, sg, st, CaptureState())[1] is None       # turning left towards target can 0: allowed
+    assert v.filter(TURN_LEFT, Subgoal(np.array([0.3, 0.0]), maul_freigabe=-1), st, CaptureState())[1] == "sweep"
+
+
+def test_align_uses_angled_side_approach_and_multican_no_noisy_auto_finish():
+    """When straight behind a wall-adjacent can is outside the table, _align picks an angled side-approach inside the
+    table; push stall triggers at most 1 bounded reback; MultiCan ignores distant/noisy auto-finish."""
+    from robot.planner.e3b_experts import make_expert
+    ex = make_expert("push_goal", task=1)  # can 0 -> goal B (+0.75, 0)
+    # Can 0 near (-0.40, -0.30) close to -y wall; straight behind (-0.70, -0.35) is out of bounds -> angled side approach
+    cans = [[-0.40, -0.30], [0.5, 0.3], [0.5, -0.3], [-0.5, 0.3]]
+    sg = ex.step(_st(pose=(0.0, 0.0, math.pi), cans=cans), CaptureState())
+    assert sg.phase_tag == "align_behind"
+    # CollectAllToCenter must not auto-finish a distant can (dist from robot > 0.35 m) even on noisy map match
+    mc = make_expert("collect_center", cans=(0, 1))
+    st = _st(pose=(0.4, 0.0, math.pi), cans=[[0.3, 0.1], [-0.09, 0.09], [0.5, -0.3], [-0.5, -0.3]])
+    st.can_age_steps = np.array([0, 0, 0, 0])
+    mc.step(st, CaptureState())
+    assert 1 not in mc.finished
+
+
 def test_e2_carrying_uses_arc_instead_of_turn():
-    """While carrying a can in the pusher (carrying=True), E2 steers with gentle ARC instead of on-the-spot TURN."""
+    """While carrying a can in the pusher (carrying=True), E2 steers with gentle ARC up to 75 deg."""
     from robot.planner.contracts import ARC_LEFT, ARC_RIGHT
     c = Compass()
     st = _st(pose=(0.0, 0.0, 0.0))
     assert c.step(Subgoal(np.array([0.1, 0.3]), tol_pos_m=0.0, carrying=True), st) == ARC_LEFT
     assert c.step(Subgoal(np.array([0.1, -0.3]), tol_pos_m=0.0, carrying=True), st) == ARC_RIGHT
     assert c.step(Subgoal(np.array([0.3, 0.0]), tol_pos_m=0.0, carrying=True), st) == FORWARD
+
+
+def test_remote_pose_tracks_carried_and_moved_cans():
+    """RemotePose moves a carried can with the pusher and updates responsively when a pushed can is seen at a new spot."""
+    from robot.planner.e3a_remote import RemotePose
+    rp = RemotePose()
+    arr = {"pose_xy_yaw": np.array([0.0, 0.0, 0.0]), "cov_pose": np.eye(3) * 1e-3,
+           "cans_world_xy": np.array([[0.30, 0.0], [0.5, 0.3], [-0.5, 0.3], [-0.5, -0.3]]),
+           "can_age_steps": np.array([0, 5, 5, 5])}
+    rp.update({"pose_valid": True}, arr)
+    # Robot pushes can 0 to x=-0.50 facing pi -> set_carried moves can 0 to (-0.635, 0.0) even though server stays stale
+    arr["pose_xy_yaw"] = np.array([-0.50, 0.0, math.pi])
+    arr["can_age_steps"] = np.array([20, 25, 25, 25])
+    rp.update({"pose_valid": True}, arr)
+    rp.set_carried(0)
+    assert math.hypot(*(rp.cans_world()[0] - np.array([-0.635, 0.0]))) < 1e-3
+    # Subsequent server update with frozen Q_can=0 old spot must not overwrite the moved can
+    rp.update({"pose_valid": True}, arr)
+    assert math.hypot(*(rp.cans_world()[0] - np.array([-0.635, 0.0]))) < 1e-3
+    # Fresh observation at a new spot pulls the local map responsively toward it
+    pos = np.zeros((6, 2))
+    pos[0] = (0.30, 0.0)  # in front of robot at (-0.50, 0, pi) -> world (-0.80, 0.0)
+    vis = np.array([0.95, 0.0, 0.0, 0.0, 0.0, 0.0])
+    rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    assert rp.cans_world()[0, 0] < -0.70

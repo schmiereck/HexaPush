@@ -59,6 +59,8 @@ class PlannerStack:
 
     def decide(self, pan: float, cs: CaptureState) -> int:
         pos, vis = self._seen
+        if cs.pixel_target_in_pusher and hasattr(self.pf, "set_carried") and hasattr(self.expert, "tc"):
+            self.pf.set_carried(int(self.expert.tc))
         st = self.state(pan, vis, pos)
         sg = self.expert.step(st, cs)
         a0 = self.e2.step(sg, st)

@@ -144,6 +144,9 @@ class Veto:
                 if not known[k] or carried(k):
                     continue
                 x, y = rel[k]
+                # Turning towards the released target can right in front of the funnel centers it (matches leg veto)
+                if k == released and x > FRONT - 0.02 and abs(y) < p.leg_y1 and sgn * y >= 0:
+                    continue
                 r = math.hypot(x, y)
                 if (r < p.sweep_m or (x > -0.02 and sgn * y > 0 and r < p.sweep_front_m)
                         or (k != released and 0.0 < x < p.free_x and abs(y) < p.free_y)):

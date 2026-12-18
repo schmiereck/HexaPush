@@ -79,6 +79,9 @@ class _Base:
         self._home_recenter = 0
         self._push_lost = 0
         self._align_steps = 0
+        self._push_steps = 0
+        self._reback_left = 0
+        self._reback_used = 0
 
     # -- shared pieces ------------------------------------------------------------------------------------------------
     def _look(self, st: E3aState) -> Subgoal | None:
@@ -334,25 +337,46 @@ class _Base:
         return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=MAUL_NONE, phase_tag="detour")
 
     def _align(self, st: E3aState, goal_xy) -> Subgoal | None:
-        """Walk round to the far side of the can (seen from goal_xy) first, so it is pushed straight at goal_xy."""
+        """Walk round to the far side of the can (seen from goal_xy) first, so it is pushed straight at goal_xy.
+        When straight behind is blocked by a wall or another can, try angled side-approach points (+-45 / +-70 deg)
+        that stay inside the table and clear of all cans so the robot can grab parallel to the wall and ARC inward."""
         p = self.p
         if self._align_steps >= p.align_max_steps:
             return None
         c, g = st.cans_world_xy[self.tc], np.asarray(goal_xy, float)
         u = (c - g) / max(np.hypot(*(c - g)), 1e-9)
-        r = np.asarray(st.pose_xy_yaw[:2]) - c
+        pos = np.asarray(st.pose_xy_yaw[:2], float)
+        r = pos - c
         ang = math.degrees(math.acos(float(np.clip(np.dot(r, u) / max(np.hypot(*r), 1e-9), -1, 1))))
         if ang <= p.behind_ok_deg + (30.0 if self.phase == "capture" else 0.0):    # hysteresis: no capture/align flip
             return None
-        behind = c + p.behind_m * u
-        behind = np.array([np.clip(behind[0], -p.limit_x, p.limit_x), np.clip(behind[1], -p.limit_y, p.limit_y)])
-        # If clipping or another can puts `behind` inside E1's sweep/clear zone, there is no clean room behind the can:
-        # skip align_behind instead of fighting E1 forever in a corner.
-        if math.hypot(*(behind - c)) < p.clear_m + 0.02:
+
+        # Candidate approach angles around `u`: prefer straight behind (0 deg), then nearer side (+-45, +-70 deg).
+        cross = u[0] * r[1] - u[1] * r[0]
+        sgn = 1.0 if cross >= 0.0 else -1.0
+        behind = None
+        for deg in (0.0, sgn * 45.0, -sgn * 45.0, sgn * 70.0, -sgn * 70.0):
+            rad = math.radians(deg)
+            ca, sa = math.cos(rad), math.sin(rad)
+            du = np.array([ca * u[0] - sa * u[1], sa * u[0] + ca * u[1]], float)
+            cand = c + p.behind_m * du
+            cand = np.array([np.clip(cand[0], -p.limit_x, p.limit_x), np.clip(cand[1], -p.limit_y, p.limit_y)])
+            v = cand - c
+            dist_c = math.hypot(*v)
+            if dist_c < p.clear_m + 0.02:
+                continue
+            cand_ang = math.degrees(math.acos(float(np.clip(np.dot(v, u) / max(dist_c, 1e-9), -1.0, 1.0))))
+            if cand_ang > 90.0:
+                continue
+            blocked = any(
+                k != self.tc and self._obs_known(st, k) and math.hypot(*(cand - st.cans_world_xy[k])) < p.clear_m
+                for k in range(4)
+            )
+            if not blocked:
+                behind = cand
+                break
+        if behind is None:
             return None
-        for k in range(4):
-            if k != self.tc and self._obs_known(st, k) and math.hypot(*(behind - st.cans_world_xy[k])) < p.clear_m:
-                return None
         self.phase = "align_behind"
         self._align_steps += 1
         pt, _ = self._route(st, behind, list(range(4)))
@@ -368,6 +392,18 @@ class _Base:
         return np.array([x + d * math.cos(th), y + d * math.sin(th)], float)
 
 
+    def _push_needs_reback(self, st: E3aState, dst) -> bool:
+        """True only once per can when pushing stalls >45 steps without arrival (e.g. side-rail jam): back off briefly
+        so the robot can re-approach cleanly without ever looping capture <-> reback."""
+        return self._reback_used < 1 and self._push_steps >= 45
+
+    def _step_reback(self) -> Subgoal | None:
+        if self._reback_left > 0:
+            self._reback_left -= 1
+            return Subgoal(np.array([-0.10, 0.0]), tol_pos_m=0.0, reverse_ok=True, phase_tag="reback")
+        return None
+
+
 class SingleCanToGoal(_Base):
     def __init__(self, task: int, params: ExpertParams | None = None, push_to_goal: bool = False):
         super().__init__(task, params)
@@ -377,12 +413,16 @@ class SingleCanToGoal(_Base):
         look = self._look(st)
         if look is not None:
             return look
+        rb = self._step_reback()
+        if rb is not None:
+            return rb
         all_cans = list(range(4))
         if self.phase in ("localize", "search", "align_behind", "capture", "detour"):
             if self._captured(cs):
                 self.phase = "push_goal" if self.push_to_goal else "release"
                 self.release_left = self.p.release_steps
                 self._push_lost = 0
+                self._push_steps = 0
                 self.wp = None
             elif not st.can_known[self.tc]:
                 self.phase = "search"
@@ -400,15 +440,22 @@ class SingleCanToGoal(_Base):
                 self._push_lost = 0
             else:
                 self._push_lost += 1
-            if self._captured(cs) and math.hypot(*(self._carried_xy(st) - g)) < self.p.push_tol_m + 0.05:
-                self.phase, self.release_left, self._push_lost = "release", self.p.release_steps, 0
+            if self._captured(cs) and math.hypot(*(self._carried_xy(st) - g)) < self.p.push_tol_m:
+                self.phase, self.release_left, self._push_lost, self._push_steps = "release", self.p.release_steps, 0, 0
             elif self._push_lost >= self.p.push_lost_max:
-                self.phase, self._push_lost, self.wp = "capture", 0, None
+                self.phase, self._push_lost, self._push_steps, self.wp = "capture", 0, 0, None
                 if not st.can_known[self.tc]:
                     self.phase = "search"
                     return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
                 return self._capture(st, cs)
+            elif self._push_needs_reback(st, g):
+                self._reback_left = self.p.release_steps
+                self._reback_used += 1
+                self._push_steps, self._push_lost, self._align_steps, self.wp = 0, 0, 0, None
+                self.phase = "capture"
+                return self._step_reback()
             else:
+                self._push_steps += 1
                 others = [k for k in range(4) if k != self.tc]
                 pt, _ = self._route(st, g, others)
                 return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=self.tc,
@@ -425,7 +472,7 @@ class PushToPoint(_Base):
     """Expert 2: capture can `can` (default the task's target) and push it to `point` (default the midpoint)."""
 
     def __init__(self, task: int, params: ExpertParams | None = None, point=(0.0, 0.0), can: int | None = None,
-                 tol_m: float = 0.12):
+                 tol_m: float = 0.10):
         super().__init__(task, params)
         self.point, self.tol = np.asarray(point, float), tol_m
         if can is not None:
@@ -438,6 +485,9 @@ class PushToPoint(_Base):
         look = self._look(st)
         if look is not None:
             return look
+        rb = self._step_reback()
+        if rb is not None:
+            return rb
         if self.phase == "release":
             if self.release_left > 0:
                 self.release_left -= 1
@@ -449,13 +499,21 @@ class PushToPoint(_Base):
             self._push_lost = 0 if self._captured(cs) else self._push_lost + 1
             self.phase = "push_point"
             if self._captured(cs) and math.hypot(*(self._carried_xy(st) - self.point)) <= self.tol:
-                self.phase, self.release_left, self._push_lost = "release", self.p.release_steps, 0
+                self.phase, self.release_left, self._push_lost, self._push_steps = "release", self.p.release_steps, 0, 0
                 return self.step(st, cs)
+            if self._push_needs_reback(st, self.point):
+                self._reback_left = self.p.release_steps
+                self._reback_used += 1
+                self._push_steps, self._push_lost, self._align_steps, self.wp = 0, 0, 0, None
+                self.phase = "capture"
+                return self._step_reback()
+            self._push_steps += 1
             others = [k for k in range(4) if k != self.tc]
             pt, _ = self._route(st, self.point, others)
             return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=self.tc,
                            carrying=True, phase_tag="push_point")
         self._push_lost = 0
+        self._push_steps = 0
         if not st.can_known[self.tc]:
             self.phase = "search"
             return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
@@ -471,7 +529,7 @@ class MultiCanToTargets(_Base):
     same unchanged E3a/E2/E1/E0 stack. Callers populate CaptureState.pixel_target_in_pusher for `expert.tc`."""
 
     def __init__(self, targets: dict[int, tuple[float, float]], params: ExpertParams | None = None,
-                 tol_m: float = 0.14, order: list[int] | None = None, wand_schieben_ok: bool = False):
+                 tol_m: float = 0.10, order: list[int] | None = None, wand_schieben_ok: bool = False):
         first = int(order[0]) if order else int(next(iter(targets)))
         super().__init__(task=first * 2, params=params)
         self.targets = {int(k): np.asarray(v, float) for k, v in targets.items()}
@@ -484,12 +542,13 @@ class MultiCanToTargets(_Base):
 
     def _pick_can(self, st: E3aState, cs: CaptureState) -> int | None:
         pos = np.asarray(st.pose_xy_yaw[:2], float)
-        # Mark any known non-carried can already sitting at its destination as finished (a carried can must release first)
+        # Only auto-mark a never-touched can as already at its destination on a close, current sighting (avoid E3a FP)
         for k, dst in self.targets.items():
-            if k not in self.finished and st.can_known[k]:
+            if k not in self.finished and st.can_known[k] and int(st.can_age_steps[k]) == 0:
                 if k == self.active_can and (self._captured(cs) or self.phase == "push_point"):
                     continue
-                if math.hypot(*(st.cans_world_xy[k] - dst)) <= self.tol:
+                if (math.hypot(*(st.cans_world_xy[k] - pos)) <= 0.35
+                        and math.hypot(*(st.cans_world_xy[k] - dst)) <= self.tol * 0.5):
                     self.finished.add(k)
         remaining = [k for k in (self.order or list(self.targets)) if k not in self.finished]
         if not remaining:
@@ -504,7 +563,7 @@ class MultiCanToTargets(_Base):
             known, key=lambda k: math.hypot(*(st.cans_world_xy[k] - pos)))
         self.active_can = chosen
         self.tc = chosen
-        self.wp, self._path = None, []
+        self.wp, self._path, self._align_steps, self._push_steps, self._reback_used = None, [], 0, 0, 0
         return chosen
 
     def step(self, st: E3aState, cs: CaptureState) -> Subgoal:
@@ -513,6 +572,9 @@ class MultiCanToTargets(_Base):
         look = self._look(st)
         if look is not None:
             return look
+        rb = self._step_reback()
+        if rb is not None:
+            return rb
         if self.phase == "release":
             if self.release_left > 0:
                 self.release_left -= 1
@@ -520,7 +582,7 @@ class MultiCanToTargets(_Base):
             if self.active_can is not None:
                 self.finished.add(self.active_can)
                 self.active_can = None
-            self.wp, self._path, self._push_lost, self._align_steps = None, [], 0, 0
+            self.wp, self._path, self._push_lost, self._align_steps, self._push_steps, self._reback_used = None, [], 0, 0, 0, 0
             self.phase = "select"
         k = self._pick_can(st, cs)
         if self.done:
@@ -534,14 +596,22 @@ class MultiCanToTargets(_Base):
             self._push_lost = 0 if self._captured(cs) else self._push_lost + 1
             self.phase = "push_point"
             if self._captured(cs) and math.hypot(*(self._carried_xy(st) - dst)) <= self.tol:
-                self.phase, self.release_left, self._push_lost = "release", self.p.release_steps, 0
+                self.phase, self.release_left, self._push_lost, self._push_steps = "release", self.p.release_steps, 0, 0
                 self.wp, self._path = None, []
                 return self.step(st, cs)
+            if self._push_needs_reback(st, dst):
+                self._reback_left = self.p.release_steps
+                self._reback_used += 1
+                self._push_steps, self._push_lost, self._align_steps, self.wp = 0, 0, 0, None
+                self.phase = "capture"
+                return self._step_reback()
+            self._push_steps += 1
             others = [j for j in range(4) if j != k]
             pt, _ = self._route(st, dst, others)
             return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=k,
                            wand_schieben_ok=self.wand_schieben_ok, carrying=True, phase_tag="push_point")
         self._push_lost = 0
+        self._push_steps = 0
         sg = self._align(st, dst)
         if sg is not None:
             return sg
@@ -554,7 +624,7 @@ class CollectAllToCenter(MultiCanToTargets):
 
     SLOTS = ((0.09, 0.09), (-0.09, 0.09), (0.09, -0.09), (-0.09, -0.09))
 
-    def __init__(self, cans=(0, 1, 2, 3), params: ExpertParams | None = None, tol_m: float = 0.14):
+    def __init__(self, cans=(0, 1, 2, 3), params: ExpertParams | None = None, tol_m: float = 0.10):
         targets = {int(c): self.SLOTS[i % len(self.SLOTS)] for i, c in enumerate(cans)}
         super().__init__(targets, params=params, tol_m=tol_m)
 
@@ -564,7 +634,7 @@ class PushAllToCorners(MultiCanToTargets):
 
     CORNERS = ((-0.46, 0.22), (0.46, 0.22), (-0.46, -0.22), (0.46, -0.22))
 
-    def __init__(self, cans=(0, 1, 2, 3), params: ExpertParams | None = None, tol_m: float = 0.15):
+    def __init__(self, cans=(0, 1, 2, 3), params: ExpertParams | None = None, tol_m: float = 0.12):
         targets = {int(c): self.CORNERS[i % len(self.CORNERS)] for i, c in enumerate(cans)}
         super().__init__(targets, params=params, tol_m=tol_m, wand_schieben_ok=True)
 
