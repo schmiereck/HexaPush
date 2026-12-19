@@ -498,3 +498,32 @@ def test_remote_pose_tracks_carried_and_moved_cans():
     vis = np.array([0.95, 0.0, 0.0, 0.0, 0.0, 0.0])
     rp.observe(pos, vis, pan=0.0, tilt=-3.0)
     assert rp.cans_world()[0, 0] < -0.70
+
+
+def test_push_side_rail_guard_goal_wall_arrival_and_close_clear_in_view():
+    """Live vg3 fixes: pushing into a non-target side rail triggers reback after 2 steps (no 86 cm phantom drive),
+    pressing against the target goal wall releases cleanly, and clear_in_view clears close empty phantoms (0.22 m)."""
+    from robot.planner.e3a_remote import RemotePose
+    from robot.planner.e3b_experts import make_expert
+    # 1) Side-rail guard (vg3 Run 3: robot at (-0.25, -0.25, -94 deg) pushing can toward Goal B (+0.75, 0))
+    ex = make_expert("push_goal", task=3)  # can 1 -> Goal B (+0.75, 0)
+    cans = [[0.5, 0.3], [-0.25, -0.35], [0.5, -0.3], [-0.5, 0.3]]
+    st_rail = _st(pose=(-0.25, -0.25, math.radians(-94.0)), cans=cans)
+    assert ex.step(st_rail, CaptureState(pixel_target_in_pusher=True)).phase_tag == "push_goal"
+    assert ex.step(st_rail, CaptureState(pixel_target_in_pusher=True)).phase_tag == "push_goal"
+    assert ex.step(st_rail, CaptureState(pixel_target_in_pusher=True)).phase_tag == "reback"
+    # 2) Goal-wall stall arrival: robot stuck pushing for >=28 steps within 16 cm of Goal B releases cleanly
+    ex2 = make_expert("push_goal", task=3)
+    st_goal = _st(pose=(0.50, -0.10, 0.0), cans=cans)  # carried (+0.635, -0.10), gdist=0.152 < 0.16
+    ex2.phase = "push_goal"
+    ex2._push_steps = 28
+    assert ex2.step(st_goal, CaptureState(pixel_target_in_pusher=True)).phase_tag == "release"
+    # 3) Close phantom clearing (vg3 Run 4: 0.22 m empty spot cleared after 6 misses)
+    rp = RemotePose(clear_misses=6)
+    arr = {"pose_xy_yaw": np.array([0.0, 0.0, 0.0]), "cov_pose": np.eye(3) * 1e-3,
+           "cans_world_xy": np.array([[0.22, 0.0], [0.5, 0.3], [-0.5, 0.3], [-0.5, -0.3]]),
+           "can_age_steps": np.array([5, 5, 5, 5])}
+    rp.update({"pose_valid": True}, arr)
+    for _ in range(6):
+        rp.observe(np.zeros((6, 2)), np.zeros(6), pan=0.0, tilt=-3.0)
+    assert not bool(rp.cans_known()[0])

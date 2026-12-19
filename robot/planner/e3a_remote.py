@@ -22,11 +22,11 @@ from .contracts import to_body, wrap
 
 
 def clear_in_view(rel: np.ndarray, pos: np.ndarray | None, vis: np.ndarray | None, k: int,
-                  pan: float, tilt: float, vis_min: float = 0.5, r_min: float = 0.30, r_max: float = 0.90,
+                  pan: float, tilt: float, vis_min: float = 0.5, r_min: float = 0.22, r_max: float = 0.90,
                   margin_deg: float = 10.0, occlude_deg: float = 10.0) -> bool:
-    """True when a mapped can at body-frame `rel` sits squarely in the unobstructed mid-range camera sweet spot
-    (0.30-0.90 m, >= 10 deg inside image edges, not occluded behind another seen can) so missing it counts as
-    negative evidence."""
+    """True when a mapped can at body-frame `rel` sits squarely in the unobstructed mid/near-range camera sweet spot
+    (0.22-0.90 m, >= 10 deg inside image edges, not occluded behind another seen can) so missing it counts as
+    negative evidence (r_min lowered 0.30->0.22 after live vg3 Run 4 100-step close phantom search)."""
     r = float(math.hypot(rel[0], rel[1]))
     if not (r_min <= r <= r_max):
         return False

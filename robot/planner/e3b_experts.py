@@ -82,6 +82,7 @@ class _Base:
         self._push_steps = 0
         self._reback_left = 0
         self._reback_used = 0
+        self._wall_push_steps = 0
 
     # -- shared pieces ------------------------------------------------------------------------------------------------
     def _look(self, st: E3aState) -> Subgoal | None:
@@ -339,7 +340,7 @@ class _Base:
     def _align(self, st: E3aState, goal_xy) -> Subgoal | None:
         """Walk round to the far side of the can (seen from goal_xy) first, so it is pushed straight at goal_xy.
         When straight behind is blocked by a wall or another can, try angled side-approach points (+-45 / +-70 deg)
-        that stay inside the table and clear of all cans so the robot can grab parallel to the wall and ARC inward."""
+        that stay inside the table, clear of all cans, and do not drive the can into a non-target side rail."""
         p = self.p
         if self._align_steps >= p.align_max_steps:
             return None
@@ -355,6 +356,7 @@ class _Base:
         cross = u[0] * r[1] - u[1] * r[0]
         sgn = 1.0 if cross >= 0.0 else -1.0
         behind = None
+        fallback = None
         for deg in (0.0, sgn * 45.0, -sgn * 45.0, sgn * 70.0, -sgn * 70.0):
             rad = math.radians(deg)
             ca, sa = math.cos(rad), math.sin(rad)
@@ -372,9 +374,21 @@ class _Base:
                 k != self.tc and self._obs_known(st, k) and math.hypot(*(cand - st.cans_world_xy[k])) < p.clear_m
                 for k in range(4)
             )
-            if not blocked:
+            if blocked:
+                continue
+            if fallback is None:
+                fallback = cand
+            # Avoid approaching from the table interior straight towards a non-target side rail (live vg2/vg3)
+            push_u = -v / max(dist_c, 1e-9)
+            proj_y = float(c[1] + 0.18 * push_u[1])
+            into_side_rail = (
+                (proj_y > 0.34 and g[1] < 0.18) or (proj_y < -0.34 and g[1] > -0.18)
+            )
+            if not into_side_rail:
                 behind = cand
                 break
+        if behind is None:
+            behind = fallback
         if behind is None:
             return None
         self.phase = "align_behind"
@@ -391,11 +405,26 @@ class _Base:
         d = self.p.pusher_offset_m
         return np.array([x + d * math.cos(th), y + d * math.sin(th)], float)
 
-
     def _push_needs_reback(self, st: E3aState, dst) -> bool:
-        """True only once per can when pushing stalls >45 steps without arrival (e.g. side-rail jam): back off briefly
-        so the robot can re-approach cleanly without ever looping capture <-> reback."""
-        return self._reback_used < 1 and self._push_steps >= 45
+        """Back off briefly (bounded at most twice per can) only if pushing presses squarely into a non-target side rail
+        (|sin(th)| > 0.65, |ty| > 0.38 m for 3 steps; live vg3 Run 3 was yaw=-94 deg, ty=-0.43 m) or opposite end wall,
+        or stalls >45 steps."""
+        if self._reback_used >= 2:
+            return False
+        x, y, th = st.pose_xy_yaw
+        dst_a = np.asarray(dst, float)
+        tx, ty = x + 0.18 * math.cos(th), y + 0.18 * math.sin(th)
+        dist_dst = math.hypot(tx - dst_a[0], ty - dst_a[1])
+        hit_side = (
+            (ty > 0.38 and math.sin(th) > 0.65 and (dst_a[1] < 0.18 or dist_dst > 0.25))
+            or (ty < -0.38 and math.sin(th) < -0.65 and (dst_a[1] > -0.18 or dist_dst > 0.25))
+        )
+        hit_wrong_end = (
+            (tx > 0.68 and math.cos(th) > 0.65 and dst_a[0] < 0.1)
+            or (tx < -0.68 and math.cos(th) < -0.65 and dst_a[0] > -0.1)
+        )
+        self._wall_push_steps = self._wall_push_steps + 1 if (hit_side or hit_wrong_end) else 0
+        return self._wall_push_steps >= 3 or self._push_steps >= 45
 
     def _step_reback(self) -> Subgoal | None:
         if self._reback_left > 0:
@@ -440,10 +469,14 @@ class SingleCanToGoal(_Base):
                 self._push_lost = 0
             else:
                 self._push_lost += 1
-            if self._captured(cs) and math.hypot(*(self._carried_xy(st) - g)) < self.p.push_tol_m:
-                self.phase, self.release_left, self._push_lost, self._push_steps = "release", self.p.release_steps, 0, 0
+            carried = self._carried_xy(st)
+            gdist = math.hypot(*(carried - g))
+            at_goal_wall = gdist < 0.16 and abs(carried[1]) < 0.14 and self._push_steps >= 28
+            if self._captured(cs) and (gdist < self.p.push_tol_m or at_goal_wall):
+                self.phase, self.release_left, self._push_lost, self._push_steps, self._wall_push_steps = (
+                    "release", self.p.release_steps, 0, 0, 0)
             elif self._push_lost >= self.p.push_lost_max:
-                self.phase, self._push_lost, self._push_steps, self.wp = "capture", 0, 0, None
+                self.phase, self._push_lost, self._push_steps, self._wall_push_steps, self.wp = "capture", 0, 0, 0, None
                 if not st.can_known[self.tc]:
                     self.phase = "search"
                     return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
@@ -451,8 +484,8 @@ class SingleCanToGoal(_Base):
             elif self._push_needs_reback(st, g):
                 self._reback_left = self.p.release_steps
                 self._reback_used += 1
-                self._push_steps, self._push_lost, self._align_steps, self.wp = 0, 0, 0, None
-                self.phase = "capture"
+                self._push_steps, self._push_lost, self._align_steps, self._wall_push_steps, self.wp = 0, 0, 0, 0, None
+                self.phase = "localize"
                 return self._step_reback()
             else:
                 self._push_steps += 1
@@ -504,8 +537,8 @@ class PushToPoint(_Base):
             if self._push_needs_reback(st, self.point):
                 self._reback_left = self.p.release_steps
                 self._reback_used += 1
-                self._push_steps, self._push_lost, self._align_steps, self.wp = 0, 0, 0, None
-                self.phase = "capture"
+                self._push_steps, self._push_lost, self._align_steps, self._wall_push_steps, self.wp = 0, 0, 0, 0, None
+                self.phase = "localize"
                 return self._step_reback()
             self._push_steps += 1
             others = [k for k in range(4) if k != self.tc]
@@ -563,7 +596,8 @@ class MultiCanToTargets(_Base):
             known, key=lambda k: math.hypot(*(st.cans_world_xy[k] - pos)))
         self.active_can = chosen
         self.tc = chosen
-        self.wp, self._path, self._align_steps, self._push_steps, self._reback_used = None, [], 0, 0, 0
+        self.wp, self._path, self._align_steps, self._push_steps, self._reback_used, self._wall_push_steps = (
+            None, [], 0, 0, 0, 0)
         return chosen
 
     def step(self, st: E3aState, cs: CaptureState) -> Subgoal:
@@ -582,7 +616,8 @@ class MultiCanToTargets(_Base):
             if self.active_can is not None:
                 self.finished.add(self.active_can)
                 self.active_can = None
-            self.wp, self._path, self._push_lost, self._align_steps, self._push_steps, self._reback_used = None, [], 0, 0, 0, 0
+            self.wp, self._path, self._push_lost, self._align_steps, self._push_steps, self._reback_used, self._wall_push_steps = (
+                None, [], 0, 0, 0, 0, 0)
             self.phase = "select"
         k = self._pick_can(st, cs)
         if self.done:
@@ -602,8 +637,8 @@ class MultiCanToTargets(_Base):
             if self._push_needs_reback(st, dst):
                 self._reback_left = self.p.release_steps
                 self._reback_used += 1
-                self._push_steps, self._push_lost, self._align_steps, self.wp = 0, 0, 0, None
-                self.phase = "capture"
+                self._push_steps, self._push_lost, self._align_steps, self._wall_push_steps, self.wp = 0, 0, 0, 0, None
+                self.phase = "select"
                 return self._step_reback()
             self._push_steps += 1
             others = [j for j in range(4) if j != k]
