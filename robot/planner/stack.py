@@ -63,6 +63,8 @@ class PlannerStack:
             self.pf.set_carried(int(self.expert.tc))
         st = self.state(pan, vis, pos)
         sg = self.expert.step(st, cs)
+        if sg.clear_can >= 0 and hasattr(self.pf, "clear_can"):
+            self.pf.clear_can(int(sg.clear_can))
         a0 = self.e2.step(sg, st)
         a, why = self.e1.filter(a0, sg, st, cs)
         self.last = (sg, a0, a, why)

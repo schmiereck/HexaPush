@@ -83,6 +83,7 @@ class _Base:
         self._reback_left = 0
         self._reback_used = 0
         self._wall_push_steps = 0
+        self._empty_cap_steps = 0
 
     # -- shared pieces ------------------------------------------------------------------------------------------------
     def _look(self, st: E3aState) -> Subgoal | None:
@@ -328,6 +329,22 @@ class _Base:
                        reverse_ok=(tag == "direct" and r <= 0.16 and self._home_recenter > 0),
                        phase_tag="home" if tag == "direct" else "home_detour")
 
+    def _check_empty_target(self, st: E3aState, cs: CaptureState) -> Subgoal | None:
+        """Live B3 / vg3 Run 4 fix: if we stand right on top of the mapped target (<0.18 m) for >=10 steps without
+        seeing or capturing it (during capture or align_behind), clear the phantom entry and switch to search."""
+        c = st.cans_world_xy[self.tc]
+        dist_c = math.hypot(*(c - np.asarray(st.pose_xy_yaw[:2], float)))
+        if not self._captured(cs) and dist_c < 0.18 and int(st.can_age_steps[self.tc]) >= 5:
+            self._empty_cap_steps += 1
+            if self._empty_cap_steps >= 10:
+                self._empty_cap_steps = 0
+                self.wp, self._path = None, []
+                self.phase = "search"
+                return Subgoal(np.zeros(2), look_target=LOOK_SCAN, clear_can=self.tc, phase_tag="search")
+        else:
+            self._empty_cap_steps = 0
+        return None
+
     def _capture(self, st: E3aState, cs: CaptureState) -> Subgoal:
         """Walk at the target until it rides in the pusher (released: the target only)."""
         others = [k for k in range(4) if k != self.tc]
@@ -457,6 +474,9 @@ class SingleCanToGoal(_Base):
                 self.phase = "search"
                 return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
             else:
+                sg_emp = self._check_empty_target(st, cs)
+                if sg_emp is not None:
+                    return sg_emp
                 if self.push_to_goal:
                     sg = self._align(st, st.goals_world_xy[self.tg])
                     if sg is not None:
@@ -550,6 +570,9 @@ class PushToPoint(_Base):
         if not st.can_known[self.tc]:
             self.phase = "search"
             return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
+        sg_emp = self._check_empty_target(st, cs)
+        if sg_emp is not None:
+            return sg_emp
         sg = self._align(st, self.point)
         if sg is not None:
             return sg
@@ -647,6 +670,9 @@ class MultiCanToTargets(_Base):
                            wand_schieben_ok=self.wand_schieben_ok, carrying=True, phase_tag="push_point")
         self._push_lost = 0
         self._push_steps = 0
+        sg_emp = self._check_empty_target(st, cs)
+        if sg_emp is not None:
+            return sg_emp
         sg = self._align(st, dst)
         if sg is not None:
             return sg

@@ -527,3 +527,23 @@ def test_push_side_rail_guard_goal_wall_arrival_and_close_clear_in_view():
     for _ in range(6):
         rp.observe(np.zeros((6, 2)), np.zeros(6), pan=0.0, tilt=-3.0)
     assert not bool(rp.cans_known()[0])
+
+
+def test_capture_clears_empty_phantom_spot_after_standing_on_it():
+    """Live B3 fix: standing within 0.18 m of a stale mapped target for 10 steps without sighting or capture clears
+    the phantom in RemotePose and switches to search instead of twitching for 100 steps."""
+    from robot.planner.e3a_remote import RemotePose
+    from robot.planner.e3b_experts import make_expert
+    from robot.planner.stack import PlannerStack
+    rp = RemotePose()
+    arr = {"pose_xy_yaw": np.array([-0.25, -0.15, math.radians(-150.0)]), "cov_pose": np.eye(3) * 1e-3,
+           "cans_world_xy": np.array([[0.5, 0.3], [-0.28, -0.20], [0.5, -0.3], [-0.5, 0.3]]),
+           "can_age_steps": np.array([5, 10, 5, 5])}
+    rp.update({"pose_valid": True}, arr)
+    stk = PlannerStack(make_expert("push_goal", task=3), rp)  # target can 1 at (-0.28, -0.20), dist = 5.8 cm!
+    for step in range(9):
+        stk.decide(0.0, CaptureState())
+        assert bool(rp.cans_known()[1])
+    stk.decide(0.0, CaptureState())
+    sg = stk.last[0]
+    assert sg.phase_tag == "search" and sg.clear_can == 1 and not bool(rp.cans_known()[1])

@@ -465,6 +465,9 @@ class _LocalE3a:
     def set_carried(self, k: int, offset_m: float = 0.135) -> None:
         self._rp.set_carried(k, offset_m)
 
+    def clear_can(self, k: int) -> None:
+        self._rp.clear_can(k)
+
 
 def _make_h1(yaw0: float, pan_max: float = 7.5, yaw_var_scale: float | None = None):
     """Instantiate NetResearch E3aH1 reusing the worker's cached frozen GRU weights."""

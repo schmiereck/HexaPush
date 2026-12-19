@@ -86,6 +86,13 @@ class RemotePose:
         self._cleared[k] = False
         self._local_can[k] = True
 
+    def clear_can(self, k: int) -> None:
+        """Clear a stale/moved phantom can entry (e.g. robot reached mapped spot without seeing or capturing it)."""
+        if 0 <= k < 4:
+            self._cleared[k] = True
+            self._local_can[k] = False
+            self._view_miss[k] = 0
+
     def observe(self, pos, vis, pan: float = 0.0, tilt: float = 0.0) -> None:
         # the stack's pan gate already dropped turned-head frames; a goal in view counts as a fix (as PoseFilter)
         if vis is None:

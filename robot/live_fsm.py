@@ -639,9 +639,12 @@ def main() -> None:
                                       learned_thr if learned_thr is not None else 1.0,
                                       args.capture_pixel_gate if (args.capture_learned and gate_on) else None,
                                       head_needs_pixel=args.capture_head_needs_pixel and gate_on)
+                tag0 = stack.last[0].phase_tag if stack.last is not None else ""
                 if exp_phase in ("push_goal", "push_point"):
-                    target_in_pusher = bool(cip or px_bit)
-                elif exp_phase in ("release", "home", "home_face", "done"):
+                    target_in_pusher = bool(cip)
+                elif (exp_phase in ("release", "reback", "home", "home_face", "done")
+                      or tag0 in ("release", "reback")
+                      or getattr(stack.expert, "_reback_left", 0) > 0):
                     cip_hist.clear()
                     px_hist.clear()
                     dist_hist.clear()
@@ -662,7 +665,6 @@ def main() -> None:
                     if votes < args.capture_votes and head_votes_fire(head_hist, args.capture_head_votes):
                         votes = args.capture_votes
                     target_in_pusher = votes >= args.capture_votes
-                tag0 = stack.last[0].phase_tag if stack.last is not None else ""
                 prop = stack.decide(pan_deg, CaptureState(pixel_target_in_pusher=target_in_pusher,
                                                           pixel_any_in_pusher=px_any))
                 cycles = 1.0
