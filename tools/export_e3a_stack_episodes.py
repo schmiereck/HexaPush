@@ -150,12 +150,9 @@ def record_full_trip_episode(
             tilt = float(sim.tilt)
             vis = np.array([1.0 if in_view(pos[k], pan_eff, tilt, *OBJ_Z[k]) else 0.0 for k in range(6)], np.float32)
             return pos, vis
-        import torch
-        from netresearch import hexa_percept as hp
         from robot.target_memory import with_range
         head = np.array([[o["head_pan_deg"], o["head_tilt_deg"]]], np.float32)
-        with torch.no_grad():
-            P, V, R = hp.rng_predict(reader.E, reader.Rg, o["fovea_rgb"][None], o["periph_rgb"][None], head)
+        P, V, R = reader.rng(o["fovea_rgb"][None], o["periph_rgb"][None], head)
         return with_range(P[0], R["dist_cls"][0]), V[0]
 
     fov_l, per_l, pan_l, tilt_l, act_l, cyc_l, ph_l = [], [], [], [], [], [], []

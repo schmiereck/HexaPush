@@ -76,8 +76,6 @@ def load_v17t(netresearch_root: Path, encoder: str = "v17t"):
 
 
 def eval_percept(reader, fov: np.ndarray, per: np.ndarray, pan: float, tilt: float) -> tuple[np.ndarray, np.ndarray]:
-    import torch
-    from netresearch import hexa_percept as hp
     from robot.target_memory import with_range
 
     o = {"fovea_rgb": np.ascontiguousarray(fov), "periph_rgb": np.ascontiguousarray(per),
@@ -85,7 +83,7 @@ def eval_percept(reader, fov: np.ndarray, per: np.ndarray, pan: float, tilt: flo
     pos, vis = reader.percept(o)
     if getattr(reader, "Rg", None) is not None:
         head = np.array([[pan, tilt]], np.float32)
-        _, _, R = hp.rng_predict(reader.E, reader.Rg, fov[None], per[None], head)
+        _, _, R = reader.rng(fov[None], per[None], head)
         pos = with_range(pos, R["dist_cls"][0])
     return np.asarray(pos, float), np.asarray(vis, float)
 

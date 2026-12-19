@@ -145,3 +145,11 @@ def test_stack_h1_player_name_parses_without_netresearch():
     assert not gt and ctl.variant == "_h1"
     gt2, ctl2 = _player("stackgt_b1")
     assert gt2 and ctl2.variant == "_b1"
+
+
+def test_push_goal_family_matches_full_trip_scenes():
+    assert "push_goal" in FULL_FAMILIES and "push_goal" in ALL_FAMILIES and "push_goal" not in FAMILIES
+    for e in range(8):
+        s_ft = make_scene("full_trip", 11, e)
+        s_pg = make_scene("push_goal", 11, e)
+        assert s_pg["robot"] == s_ft["robot"] and s_pg["cans"] == s_ft["cans"] and s_pg["task"] == s_ft["task"]

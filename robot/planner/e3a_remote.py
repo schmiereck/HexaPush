@@ -128,7 +128,8 @@ class RemotePose:
                             self._cans[k, 1] += alpha * (wy - self._cans[k, 1])
                         self._local_can[k] = True
                         self.can_age[k] = 0
-            elif self.clear_misses > 0 and not np.isnan(self._cans[k, 0]) and not self._cleared[k]:
+            elif (self.clear_misses > 0 and abs(float(pan)) < 7.5
+                  and not np.isnan(self._cans[k, 0]) and not self._cleared[k]):
                 rel = to_body(self.pose, self._cans[k])
                 if clear_in_view(rel, pos_a, vis_a, k, float(pan), float(tilt), vis_min=self.vis_min):
                     self._view_miss[k] += 1

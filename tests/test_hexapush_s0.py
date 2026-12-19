@@ -259,9 +259,16 @@ def test_hardware_bridge_continuous_gait_no_stutter() -> None:
     bridge.apply_action(ACTION_STOP)
     assert fake.cmds == ["forward", "forwardLeftArc", "DS", "left", "DS", "TS"]
 
-    # 5) Kopfschwenk unabhängig davon
+    # 5) Kopfschwenk im Stand
     bridge.apply_action(ACTION_LOOK_LEFT)
     assert fake.cmds[-2:] == ["lookLeft", "lookLeft"]
+
+    # 6) Kopfschwenk aus aktiver Bewegung heraus: Beine erst mit stop_all() anhalten
+    bridge.apply_action(ACTION_FORWARD)
+    n0 = len(fake.cmds)
+    bridge.apply_action(ACTION_LOOK_RIGHT)
+    assert fake.cmds[n0:] == ["DS", "TS", "lookRight", "lookRight"]
+    assert bridge.active_motion == ACTION_STOP
 
 
 def test_s0_can_to_can_push_mode(tmp_path: Path) -> None:

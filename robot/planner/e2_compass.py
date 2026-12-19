@@ -18,7 +18,8 @@ import math
 from dataclasses import dataclass
 
 from .contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, LOOK_GOAL_A, LOOK_GOAL_B, LOOK_HOME, LOOK_LEFT,
-                        LOOK_NONE, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, TURN_RIGHT, E3aState, Subgoal, to_body)
+                        LOOK_NONE, LOOK_PAN_LEFT, LOOK_PAN_RIGHT, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, TURN_RIGHT,
+                        E3aState, Subgoal, to_body)
 
 
 @dataclass
@@ -43,16 +44,29 @@ class Compass:
         if sg.hold_stop:
             return STOP
         pan = st.head_pan_deg
+        if sg.look_target in (LOOK_PAN_LEFT, LOOK_PAN_RIGHT):
+            if sg.look_target == LOOK_PAN_LEFT:
+                if pan < -1.0:
+                    return LOOK_HOME
+                if pan < p.pan_max_deg - p.pan_step_deg / 2:
+                    return LOOK_LEFT
+                return STOP
+            if pan > 1.0:
+                return LOOK_HOME
+            if pan > -p.pan_max_deg + p.pan_step_deg / 2:
+                return LOOK_RIGHT
+            return STOP
         if sg.look_target in (LOOK_GOAL_A, LOOK_GOAL_B, LOOK_SCAN):
             if sg.look_target == LOOK_SCAN:
                 return TURN_LEFT
             g = st.goals_world_xy[sg.look_target - LOOK_GOAL_A]
             gb = to_body(st.pose_xy_yaw, g)
             b = math.degrees(math.atan2(gb[1], gb[0]))
-            if p.look_head and abs(b) <= p.pan_max_deg + p.pan_step_deg / 2:
-                if b - pan > p.pan_step_deg / 2:
+            if p.look_head and (abs(b) <= p.pan_max_deg + p.pan_step_deg / 2 or sg.carrying):
+                tgt_pan = max(-p.pan_max_deg, min(p.pan_max_deg, b))
+                if tgt_pan - pan > p.pan_step_deg / 2:
                     return LOOK_LEFT
-                if b - pan < -p.pan_step_deg / 2:
+                if tgt_pan - pan < -p.pan_step_deg / 2:
                     return LOOK_RIGHT
                 return STOP                 # head on the goal: wait one frame for the fix
             return TURN_LEFT if b > 0 else TURN_RIGHT

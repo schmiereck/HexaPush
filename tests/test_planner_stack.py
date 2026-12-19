@@ -547,3 +547,62 @@ def test_capture_clears_empty_phantom_spot_after_standing_on_it():
     stk.decide(0.0, CaptureState())
     sg = stk.last[0]
     assert sg.phase_tag == "search" and sg.clear_can == 1 and not bool(rp.cans_known()[1])
+
+
+def test_e2_head_glance_clamps_pan_and_never_turns_body_while_carrying():
+    """v18c head glances stay within +-pan_max_deg, jump via LOOK_HOME when crossing 0, and never TURN while carrying."""
+    from robot.planner.contracts import LOOK_PAN_LEFT, LOOK_PAN_RIGHT, LOOK_RIGHT
+    e2 = Compass(CompassParams(look_head=True, pan_max_deg=45.0))
+    # Explicit LOOK_PAN_LEFT / RIGHT stops cleanly at +-45 deg and crosses 0 via LOOK_HOME
+    assert e2.step(Subgoal(np.zeros(2), look_target=LOOK_PAN_LEFT, carrying=True), _st(pan=0.0)) == LOOK_LEFT
+    assert e2.step(Subgoal(np.zeros(2), look_target=LOOK_PAN_LEFT, carrying=True), _st(pan=45.0)) == STOP
+    assert e2.step(Subgoal(np.zeros(2), look_target=LOOK_PAN_RIGHT, carrying=True), _st(pan=45.0)) == LOOK_HOME
+    assert e2.step(Subgoal(np.zeros(2), look_target=LOOK_PAN_RIGHT, carrying=True), _st(pan=0.0)) == LOOK_RIGHT
+    assert e2.step(Subgoal(np.zeros(2), look_target=LOOK_PAN_RIGHT, carrying=True), _st(pan=-45.0)) == STOP
+    # While carrying, even a goal at +70 deg pans the head (clamped at 45) instead of body-turning the can away
+    st70 = _st(pose=(0.0, 0.0, math.radians(-70)), pan=0.0)
+    assert e2.step(Subgoal(np.zeros(2), look_target=LOOK_GOAL_B, carrying=True), st70) == LOOK_LEFT
+    st70.head_pan_deg = 45.0
+    assert e2.step(Subgoal(np.zeros(2), look_target=LOOK_GOAL_B, carrying=True), st70) == STOP
+
+
+def test_mid_push_head_glance_aborts_on_fix_and_survives_blind_pusher_bit():
+    """v18c mid-push glance: triggers after push_look_after blind steps, aborts immediately on goal fix, and keeps
+    push_goal intact while the head returns LOOK_HOME (even though real BIT_CAN_IN_PUSHER is False at |pan|>=25)."""
+    from robot.planner.contracts import LOOK_PAN_LEFT, LOOK_PAN_RIGHT
+    from robot.planner.e3b_experts import ExpertParams, make_expert
+    ex = make_expert("push_goal", task=3, params=ExpertParams(push_look=True, push_look_after=12))
+    e2 = Compass(CompassParams(look_head=True))
+    ex.phase = "push_goal"
+    # Blind push with goal B at +35 deg -> triggers LOOK_PAN_LEFT (carrying=True)
+    st = _st(pose=(0.0, 0.0, math.radians(-35)), pan=0.0, since=12)
+    sg = ex.step(st, CaptureState(pixel_target_in_pusher=True))
+    assert sg.phase_tag == "look" and sg.look_target == LOOK_PAN_LEFT and sg.carrying
+    assert e2.step(sg, st) == LOOK_LEFT
+    # Suppose first side hits +45 without fix -> switches to LOOK_PAN_RIGHT (LOOK_HOME first)
+    st45 = _st(pose=(0.0, 0.0, math.radians(-35)), pan=45.0, since=15)
+    sg2 = ex.step(st45, CaptureState(pixel_target_in_pusher=False))
+    assert sg2.phase_tag == "look" and sg2.look_target == LOOK_PAN_RIGHT and e2.step(sg2, st45) == LOOK_HOME
+    # Goal fix arrives at pan=-30 deg -> glance aborts, push_goal stays alive despite pixel_target_in_pusher=False!
+    st_fix = _st(pose=(0.0, 0.0, math.radians(-35)), pan=-30.0, since=0)
+    sg3 = ex.step(st_fix, CaptureState(pixel_target_in_pusher=False))
+    assert sg3.phase_tag == "push_goal" and ex.phase == "push_goal" and ex._push_lost == 0
+    assert e2.step(sg3, st_fix) == LOOK_HOME
+
+
+def test_remote_pose_wide_pan_accepts_positive_fixes_but_gates_clear_in_view():
+    """With v18c pan_max=65, goal fixes & can updates work at pan=30 deg, while clear_in_view stays gated at |pan|<7.5."""
+    from robot.planner.e3a_remote import RemotePose
+    rp = RemotePose(pan_max=65.0, clear_misses=3)
+    arr = {"pose_xy_yaw": np.array([0.0, 0.0, 0.0]), "cov_pose": np.eye(3) * 1e-3,
+           "cans_world_xy": np.array([[0.35, 0.0], [0.5, 0.3], [-0.5, 0.3], [-0.5, -0.3]]),
+           "can_age_steps": np.array([5, 5, 5, 5])}
+    rp.update({"pose_valid": True}, arr)
+    pos, vis = np.zeros((6, 2)), np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.95])
+    pos[5] = (0.75, 0.0)
+    rp.observe(pos, vis, pan=30.0, tilt=-3.0)
+    assert rp.fixes == 1
+    # Unseen can at pan=30 deg must NOT be cleared by clear_in_view
+    for _ in range(5):
+        rp.observe(np.zeros((6, 2)), np.zeros(6), pan=30.0, tilt=-3.0)
+    assert bool(rp.cans_known()[0])

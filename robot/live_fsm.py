@@ -374,9 +374,12 @@ def main() -> None:
                          "collect_center (alle Dosen in Mitte), push_corners (alle Dosen in Ecken)")
     ap.add_argument("--expert-cans", type=str, default="0,1,2,3",
                     help="--full-stack Multi-Can-Experten (collect_center, push_corners): Dosen-IDs, z. B. '0,1,2,3'")
-    ap.add_argument("--stack-fix-pan", type=float, default=7.5,
+    ap.add_argument("--stack-fix-pan", type=float, default=None,
                     help="--home-stack/--full-stack: Bilder mit |Kopf-Pan| ab diesem Wert geben E3a keine Fixes "
-                         "(v17t peilt unter Pan kamerarelativ); Eigenbewegung laeuft weiter")
+                         "(Standard: 7.5 fuer v17t, 65.0 mit --stack-look-head fuer Kamerarahmen-Encoder ab v18c)")
+    ap.add_argument("--stack-look-head", action="store_true",
+                    help="--home-stack/--full-stack: Kopfschwenk-Blicke (Compass look_head=True + kurze "
+                         "Mittel-Schiebe-Blicke im Experten; fuer Kamerarahmen-Encoder ab v18c + E3aH)")
     ap.add_argument("--home-e3a", choices=["pf", "h1", "b1"], default="pf",
                     help="--home-stack/--full-stack: Posequelle. pf = HexaPush-PoseFilter (unverankert, Standard); "
                          "h1 / b1 = NetResearch E3aH1/H2 / E3aB1 im policy_server (Heimstart: Roboter steht in der "
@@ -481,22 +484,25 @@ def main() -> None:
     home_ovh = HomeOverhead(args.task % 2) if args.home_overhead else None
     stack = None
     if use_stack:
+        from robot.planner.e2_compass import Compass, CompassParams
         from robot.planner.e3b_experts import ExpertParams, SingleCanToGoal
         from robot.planner.stack import PlannerStack
         from robot.target_memory import MOTION_TRAIN, PoseFilter, PoseParams
+        fix_pan = float(args.stack_fix_pan) if args.stack_fix_pan is not None else (65.0 if args.stack_look_head else 7.5)
         # unanchored start (12 heading hypotheses near the midpoint), motion table calibrated on the train split
         if args.home_e3a == "pf":
             pose_src = PoseFilter(PoseParams(motion=MOTION_TRAIN))
         else:
             from robot.planner.e3a_remote import RemotePose
-            pose_src = RemotePose()
+            pose_src = RemotePose(pan_max=fix_pan)
+        exp_params = ExpertParams(release_steps=int(args.release_steps), push_look=bool(args.stack_look_head))
         if args.full_stack:
             exp_cans = tuple(int(t) for t in args.expert_cans.replace(",", " ").split())
-            exp_params = ExpertParams(release_steps=int(args.release_steps))
             expert = make_expert(args.expert, task=args.task, cans=exp_cans, params=exp_params)
         else:
-            expert = SingleCanToGoal(args.task)
-        stack = PlannerStack(expert, pose_src, fix_pan_max_deg=args.stack_fix_pan)
+            expert = SingleCanToGoal(args.task, params=exp_params)
+        compass = Compass(CompassParams(look_head=bool(args.stack_look_head)))
+        stack = PlannerStack(expert, pose_src, compass=compass, fix_pan_max_deg=fix_pan)
     prev_active_tc = int(stack.expert.tc) if (args.full_stack and stack is not None) else (args.task // 2)
     prev_cyc = 1.0
     stk_phase: list[str] = []

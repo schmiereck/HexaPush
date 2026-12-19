@@ -20,8 +20,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .contracts import (LOOK_GOAL_A, LOOK_NONE, LOOK_SCAN, MAUL_NONE, CaptureState, E3aState, Subgoal, to_body,
-                        wrap)
+from .contracts import (LOOK_GOAL_A, LOOK_NONE, LOOK_PAN_LEFT, LOOK_PAN_RIGHT, LOOK_SCAN, MAUL_NONE,
+                        CaptureState, E3aState, Subgoal, to_body, wrap)
 
 
 @dataclass
@@ -52,7 +52,11 @@ class ExpertParams:
     push_tol_m: float = 0.10
     pusher_offset_m: float = 0.135  # carried can centre ahead of robot body origin (FRONT 0.085 + PUSHER_DEPTH/2)
     push_lost_max: int = 3          # consecutive unconfirmed frames while pushing before re-acquiring (live flicker)
-    limit_x: float = 0.50          # stay inside E0 wall_near interior (table +-0.75 x +-0.40)
+    push_look: bool = False         # True (v18c + look_head): quick head-only glances while pushing blind (no leg turn)
+    push_look_after: int = 12       # blind push steps without any goal fix before triggering a head glance
+    push_look_cooldown: int = 14    # steps after a mid-push glance before the next one
+    push_look_max: int = 8          # max head steps per mid-push glance (<=3 pan steps per side + home, aborts on fix)
+    limit_x: float = 0.50           # stay inside E0 wall_near interior (table +-0.75 x +-0.40)
     limit_y: float = 0.22
     max_can_age: int = 60          # locked obstacle cans unseen for >60 steps are too stale to block routing (live vo1)
 
@@ -84,6 +88,11 @@ class _Base:
         self._reback_used = 0
         self._wall_push_steps = 0
         self._empty_cap_steps = 0
+        self._glance_dir = 1
+        self._glance_phase = 0
+        self._glance_left = 0
+        self._look_last_pan = 0.0
+        self._look_parked = 0
 
     # -- shared pieces ------------------------------------------------------------------------------------------------
     def _look(self, st: E3aState) -> Subgoal | None:
@@ -91,6 +100,40 @@ class _Base:
         if not st.pose_valid:
             return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="localize")
         self.cool = max(0, self.cool - 1)
+        if self.phase in ("push_goal", "push_point"):
+            self.looking = 0
+            self._look_parked = 0
+            if not p.push_look:
+                return None
+            if self._glance_left > 0 and st.steps_since_goal_fix == 0:
+                self._glance_left, self._glance_phase, self.cool = 0, 0, p.push_look_cooldown
+                return None
+            if self._glance_left == 0 and self.cool == 0 and st.steps_since_goal_fix >= p.push_look_after:
+                bs = [math.degrees(math.atan2(gb[1], gb[0]))
+                      for gb in (to_body(st.pose_xy_yaw, g) for g in st.goals_world_xy)]
+                b_near = min(bs, key=abs)
+                if 12.0 <= abs(b_near) <= 85.0:
+                    self._glance_dir = 1 if b_near > 0 else -1
+                else:
+                    self._glance_dir = -self._glance_dir
+                self._glance_phase = 1
+                self._glance_left = p.push_look_max
+            if self._glance_left > 0:
+                if self._glance_dir * st.head_pan_deg >= 40.0:
+                    if self._glance_phase == 1:
+                        self._glance_phase = 2
+                        self._glance_dir = -self._glance_dir
+                    else:
+                        self._glance_left, self._glance_phase, self.cool = 0, 0, p.push_look_cooldown
+                        return None
+                self._glance_left -= 1
+                if self._glance_left == 0:
+                    self._glance_phase, self.cool = 0, p.push_look_cooldown
+                lt = LOOK_PAN_LEFT if self._glance_dir > 0 else LOOK_PAN_RIGHT
+                return Subgoal(np.zeros(2), look_target=lt, maul_freigabe=self.tc, carrying=True, phase_tag="look")
+            return None
+        self._glance_left = 0
+        self._glance_phase = 0
         # while walking at a target in view the body-frame bearing steers, not the world pose: no look there
         # never while facing the goal at home (home_face): the look turns the body ~80 deg away (live vs2)
         no_look = ("capture", "detour", "search", "localize", "push_point", "push_goal") + (() if p.look_home_face else ("home_face",))
@@ -102,14 +145,28 @@ class _Base:
         if (world and self.looking == 0 and self.cool == 0 and uncertain
                 and st.steps_since_goal_fix >= p.look_after):
             self.looking = p.look_max
+            self._look_parked = 0
         if self.looking and st.steps_since_goal_fix == 0:
-            self.looking, self.cool = 0, p.look_cooldown
+            self.looking, self.cool, self._look_parked = 0, p.look_cooldown, 0
         if self.looking:
+            if p.push_look and abs(st.head_pan_deg) >= 15.0 and abs(st.head_pan_deg - self._look_last_pan) < 1.0:
+                self._look_parked += 1
+                if self._look_parked >= 2:
+                    self.looking, self.cool, self._look_parked = 0, p.look_cooldown, 0
+                    return None
+            else:
+                self._look_parked = 0
+            self._look_last_pan = float(st.head_pan_deg)
             self.looking -= 1
             if self.looking == 0:
-                self.cool = p.look_cooldown
-            x, y, _ = st.pose_xy_yaw
-            g = int(np.argmin([math.hypot(gx - x, gy - y) for gx, gy in st.goals_world_xy]))
+                self.cool, self._look_parked = p.look_cooldown, 0
+            if p.push_look:
+                bs = [abs(math.degrees(math.atan2(gb[1], gb[0])))
+                      for gb in (to_body(st.pose_xy_yaw, g) for g in st.goals_world_xy)]
+                g = int(np.argmin(bs))
+            else:
+                x, y, _ = st.pose_xy_yaw
+                g = int(np.argmin([math.hypot(gx - x, gy - y) for gx, gy in st.goals_world_xy]))
             return Subgoal(np.zeros(2), look_target=LOOK_GOAL_A + g, phase_tag="look")
         return None
 
@@ -485,6 +542,13 @@ class SingleCanToGoal(_Base):
                 return self._capture(st, cs)
         if self.phase == "push_goal":
             g = st.goals_world_xy[self.tg]
+            if abs(st.head_pan_deg) > 1.0:
+                # Head is returning home from a mid-push glance (real pusher pixel/cip bits are blind under pan):
+                # keep pushing phase intact so E2 emits LOOK_HOME before resuming locomotion.
+                others = [k for k in range(4) if k != self.tc]
+                pt, _ = self._route(st, g, others)
+                return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=self.tc,
+                               wand_schieben_ok=True, carrying=True, phase_tag="push_goal")
             if self._captured(cs):
                 self._push_lost = 0
             else:
@@ -547,6 +611,11 @@ class PushToPoint(_Base):
                 return Subgoal(np.array([-0.10, 0.0]), tol_pos_m=0.0, reverse_ok=True, phase_tag="release")
             self.done = True
             return Subgoal(np.zeros(2), hold_stop=True, phase_tag="done")
+        if self.phase == "push_point" and abs(st.head_pan_deg) > 1.0:
+            others = [k for k in range(4) if k != self.tc]
+            pt, _ = self._route(st, self.point, others)
+            return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=self.tc,
+                           carrying=True, phase_tag="push_point")
         pushing = self._captured(cs) or (self.phase == "push_point" and self._push_lost + 1 < self.p.push_lost_max)
         if pushing:
             self._push_lost = 0 if self._captured(cs) else self._push_lost + 1
@@ -649,6 +718,11 @@ class MultiCanToTargets(_Base):
             self.phase = "search"
             return Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search")
         dst = self.targets[k]
+        if self.phase == "push_point" and abs(st.head_pan_deg) > 1.0:
+            others = [j for j in range(4) if j != k]
+            pt, _ = self._route(st, dst, others)
+            return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=k,
+                           wand_schieben_ok=self.wand_schieben_ok, carrying=True, phase_tag="push_point")
         pushing = self._captured(cs) or (self.phase == "push_point" and self._push_lost + 1 < self.p.push_lost_max)
         if pushing:
             self._push_lost = 0 if self._captured(cs) else self._push_lost + 1

@@ -435,6 +435,10 @@ class RaspClawsHardwareBridge:
             return
 
         if act in self._HEAD_ACTIONS:
+            if self._active_motion != ACTION_STOP:
+                # Beine vor Kopfbewegung anhalten: verhindert unmodelliertes Weiterlaufen + Pi-Stromspitzen
+                self.robot.stop_all()
+                self._active_motion = ACTION_STOP
             if act == ACTION_LOOK_LEFT:
                 self.robot.look_left()
                 self.robot.look_left()

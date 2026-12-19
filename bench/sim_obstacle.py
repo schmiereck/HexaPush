@@ -72,7 +72,7 @@ BENCH_VERSION = "sim_obstacle_v1"
 FAMILIES = ("corridor", "leg", "rail", "home_b", "home_own", "home_scatter")
 CAPTURE_FAMILIES = ("corridor", "leg", "rail")
 HOME_FAMILIES = ("home_b", "home_own", "home_scatter")
-FULL_FAMILIES = ("full_trip",)
+FULL_FAMILIES = ("full_trip", "push_goal")
 ALL_FAMILIES = FAMILIES + FULL_FAMILIES
 STOP, FORWARD, BACKWARD = 0, 1, 2
 LOCOMOTION = range(1, 9)
@@ -155,13 +155,14 @@ def _fill_others(rng, sc, pose, target, placed):
 def make_scene(family: str, scene_seed: int, e: int) -> dict:
     """-> {"family", "scene_seed", "episode", "task", "robot": [x, y, yaw], "cans": {k: [x, y]}, "blockers": [k], ...}"""
     assert family in ALL_FAMILIES, family
-    rng = np.random.default_rng([scene_seed, ALL_FAMILIES.index(family), e])
+    fam_seed_idx = ALL_FAMILIES.index("full_trip") if family == "push_goal" else ALL_FAMILIES.index(family)
+    rng = np.random.default_rng([scene_seed, fam_seed_idx, e])
     task = e % 8
     tc, tg = task // 2, task % 2
     sb = 1.0 if tg == 0 else -1.0                    # x sign of goal B (the homing target faces it)
     for _ in range(5000):
         sc = {"family": family, "scene_seed": scene_seed, "episode": e, "task": task, "cans": {}, "blockers": []}
-        if family == "full_trip":
+        if family in ("full_trip", "push_goal"):
             # Native live-episode start: robot at home midpoint (0, 0) facing goal B, 4 scattered cans (>= 0.25 m clear)
             pose = (0.0, 0.0, 0.0 if tg == 0 else math.pi)
             placed = []
@@ -292,17 +293,27 @@ def setup(sim, sc):
 _W = {}
 
 
-def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_scale=None):
+def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_scale=None, spec="sim_s1_v5"):
+    import inspect
     import torch
     torch.set_num_threads(threads)
     if netresearch not in sys.path:
         sys.path.insert(0, netresearch)
     from netresearch.hexa_code import Reader
-    _W["reader"] = Reader(encoder, seed) if encoder else None
+    # Camera-frame encoders (v18c+): sim_s1_v7 already simulates the real ~0.64x head pan gain (V7_PAN_GAIN_RANGE),
+    # so it needs pan_map="live"; sim_s1_v4..v6 turn 1:1 and need pan_map="sim".
+    pan_map = "live" if spec == "sim_s1_v7" else "sim"
+    if encoder:
+        sig = inspect.signature(Reader.__init__).parameters
+        _W["reader"] = Reader(encoder, seed, pan_map=pan_map) if "pan_map" in sig else Reader(encoder, seed)
+    else:
+        _W["reader"] = None
     _W["encoder"] = encoder
+    _W["spec"] = spec
     _W["e3a_weights"] = e3a_weights
     _W["e3a_yaw_var_scale"] = None if e3a_yaw_var_scale is None else float(e3a_yaw_var_scale)
     _W["h1_net"] = None
+    _W["h1_pan_max"] = 7.5
     _W["netresearch"] = netresearch
 
 
@@ -469,7 +480,7 @@ class _LocalE3a:
         self._rp.clear_can(k)
 
 
-def _make_h1(yaw0: float, pan_max: float = 7.5, yaw_var_scale: float | None = None):
+def _make_h1(yaw0: float, pan_max: float | None = None, yaw_var_scale: float | None = None):
     """Instantiate NetResearch E3aH1 reusing the worker's cached frozen GRU weights."""
     import torch
     from netresearch.hexa_e3a import MOTION_B1, NOISE_B1, E3aB1, E3aH1, _EKF, default_weights, make_net
@@ -478,10 +489,13 @@ def _make_h1(yaw0: float, pan_max: float = 7.5, yaw_var_scale: float | None = No
     if net is None:
         w = _W.get("e3a_weights") or str(default_weights(_W.get("encoder") or "v17t"))
         sd = torch.load(w, map_location="cpu")
+        pm = sd.pop("pan_max", None)      # camera-frame E3aH weights carry their trained pan gate (e.g. 65 deg)
         net = make_net(sd["inp.0.weight"].shape[1])
         net.load_state_dict(sd)
         net.eval()
         _W["h1_net"] = net
+        _W["h1_pan_max"] = float(pm) if pm is not None else 7.5
+    pm_eff = float(_W.get("h1_pan_max", 7.5)) if pan_max is None else float(pan_max)
     yvs = _W.get("e3a_yaw_var_scale") if yaw_var_scale is None else yaw_var_scale
     if yvs is None:
         import inspect
@@ -492,11 +506,11 @@ def _make_h1(yaw0: float, pan_max: float = 7.5, yaw_var_scale: float | None = No
     h1 = E3aH1.__new__(E3aH1)
     h1.torch = torch
     h1.net = net
-    h1.b1 = E3aB1(start="home", yaw0=yaw0, pan_max=pan_max, vis_thr=0.5)
+    h1.b1 = E3aB1(start="home", yaw0=yaw0, pan_max=pm_eff, vis_thr=0.5)
     h1.map = _EKF((0.0, 0.0, yaw0), np.eye(3) * 1e-4, MOTION_B1, NOISE_B1)
     h1.map.gate = None
     h1.yaw_var_scale = yvs
-    h1.h, h1.yaw0, h1.pan_max, h1.vis_thr = None, float(yaw0), float(pan_max), 0.5
+    h1.h, h1.yaw0, h1.pan_max, h1.vis_thr = None, float(yaw0), pm_eff, 0.5
     return h1
 
 
@@ -511,7 +525,7 @@ class _Stack:
         self.variant = variant          # E3a: _h1 (E3aH1), _b1 (E3aB1), _b1u (E3aB1 unanchored); ablations: _nolook,
         # _noe1, _headlook, _lsh<cm>, _nohf, _tol<deg>
 
-    def reset(self, phase=None, home_start: bool = False):
+    def reset(self, phase=None, home_start: bool = False, push_to_goal: bool = False):
         from robot.planner.e1_veto import Veto, VetoParams
         from robot.planner.e2_compass import Compass, CompassParams
         from robot.planner.e3b_experts import ExpertParams, SingleCanToGoal
@@ -530,43 +544,51 @@ class _Stack:
             init = [x + rng.normal(0, 0.07), y + rng.normal(0, 0.07), th + math.radians(rng.normal(0, 10.0))]
             sd = (0.07, 10.0)
 
+        headlook = "_headlook" in self.variant
+        pan_override = float(self.variant.split("_pan")[1].split("_")[0]) if "_pan" in self.variant else None
+        rd = _W.get("reader")
+        cam_frame = bool(getattr(getattr(rd, "E", None), "cam_frame", False))
         use_h1 = "_h1" in self.variant
         use_b1u = "_b1u" in self.variant
         use_b1 = (not use_b1u) and ("_b1" in self.variant)
         if use_h1:
-            h1 = _make_h1(yaw_home, pan_max=7.5)
+            h1 = _make_h1(yaw_home, pan_max=pan_override)
+            pan_eff = h1.pan_max
             if not home_start:
                 h1.b1.h[0].x = np.array(init, float)
                 h1.b1.h[0].P = np.diag([sd[0] ** 2, sd[0] ** 2, math.radians(sd[1]) ** 2])
                 h1.b1.h[0].valid = True
-            pf = _LocalE3a(h1, pan_max=7.5)
+            pf = _LocalE3a(h1, pan_max=pan_eff)
         elif use_b1 or use_b1u:
             from netresearch.hexa_e3a import E3aB1
+            pan_eff = pan_override if pan_override is not None else (65.0 if (cam_frame or headlook) else 7.5)
             b1 = E3aB1(start="unanchored" if use_b1u else "home", yaw0=yaw_home if home_start else init[2],
-                       motion=motion, pan_max=7.5)
+                       motion=motion, pan_max=pan_eff)
             if not home_start and not use_b1u:
                 b1.h[0].x = np.array(init, float)
                 b1.h[0].P = np.diag([sd[0] ** 2, sd[0] ** 2, math.radians(sd[1]) ** 2])
                 b1.h[0].valid = True
-            pf = _LocalE3a(b1, pan_max=7.5)
+            pf = _LocalE3a(b1, pan_max=pan_eff)
         else:
+            pan_eff = pan_override if pan_override is not None else (65.0 if (cam_frame or headlook) else None)
             pf = PoseFilter(PoseParams(motion=motion), init=init, init_sd=sd)
             pf.anchored = True
 
         ep = ExpertParams(look_sigma=99.0, look_sigma_home=99.0) if "_nolook" in self.variant else ExpertParams()
+        ep.push_look = headlook and ("_nopushlook" not in self.variant)
         if "_lsh" in self.variant:                     # e.g. _lsh12: home look threshold in cm
             ep.look_sigma_home = float(self.variant.split("_lsh")[1].split("_")[0]) / 100.0
         if "_nohf" in self.variant:                    # no look while facing the goal at home
             ep.look_home_face = False
         if "_tol" in self.variant:                     # e.g. _tol8: home_face tolerance in degrees
             ep.home_tol_deg = float(self.variant.split("_tol")[1].split("_")[0])
-        ex = SingleCanToGoal(self.task, ep)
+        ex = SingleCanToGoal(self.task, ep, push_to_goal=push_to_goal)
         if phase:
             ex.phase = phase
         veto = Veto(VetoParams(leg_x=0, corr_x=0, sweep_m=0, sweep_front_m=0, stall_n=10**9)) \
             if "_noe1" in self.variant else None
-        compass = Compass(CompassParams(look_head="_headlook" in self.variant))
-        self.stack = PlannerStack(ex, pf, compass=compass, veto=veto)
+        compass = Compass(CompassParams(look_head=headlook))
+        self.stack = PlannerStack(ex, pf, compass=compass, veto=veto, fix_pan_max_deg=pan_eff)
 
     def act(self, pos, vis, obs):
         from robot.planner.contracts import CaptureState
@@ -625,12 +647,9 @@ def run_episode(job):
         """As live_fsm --range-head cls: bearing from the position head, distance from the range head (if any)."""
         if gt or getattr(reader, "Rg", None) is None:
             return percept(o)
-        import torch
-        from netresearch import hexa_percept as hp
         from robot.target_memory import with_range
         head = np.array([[o["head_pan_deg"], o["head_tilt_deg"]]], np.float32)
-        with torch.no_grad():
-            P, V, R = hp.rng_predict(reader.E, reader.Rg, o["fovea_rgb"][None], o["periph_rgb"][None], head)
+        P, V, R = reader.rng(o["fovea_rgb"][None], o["periph_rgb"][None], head)
         return with_range(P[0], R["dist_cls"][0]), V[0]
 
     row = {"family": family, "e": e, "task": sc["task"], "side": sc.get("side", "")}
@@ -669,16 +688,18 @@ def run_episode(job):
         row.update(hit=t_hit is not None, t_hit=t_hit if t_hit is not None else -1, touch_steps=int(touch),
                    wrong_capture=wrong, vis0=bool(vis0))
     elif family in FULL_FAMILIES:
-        # Native live-episode loop: start at home (0, 0, yaw0) -> capture -> release -> return home facing goal B.
+        # Native live-episode loop: start at home (0, 0, yaw0) -> capture [-> push_goal] -> release -> home facing goal B.
         gt, ctl = _player(home_p or cap_p)
-        assert isinstance(ctl, _Stack), f"full_trip requires a stack* player, got {home_p or cap_p}"
+        assert isinstance(ctl, _Stack), f"{family} requires a stack* player, got {home_p or cap_p}"
+        is_push = family == "push_goal"
         ctl.sim, ctl.task, ctl.spec, ctl.seed = sim, sc["task"], spec, seed * 100_000 + e
-        ctl.reset(home_start=True)
-        t_cap, wrong, own0, looks = None, False, None, 0
+        ctl.reset(home_start=True, push_to_goal=is_push)
+        t_cap, wrong, own0, looks, head_steps = None, False, None, 0, 0
         yaw_prev, turned = sim.robot_pose()[2], 0.0
         pose_errs, yaw_errs = [], []
         hold_done = 0
-        full_steps = int(job[10]) if len(job) > 10 else max(home_steps, 160)
+        default_budget = max(home_steps, 240 if is_push else 160)
+        full_steps = int(job[10]) if (len(job) > 10 and job[10] is not None) else default_budget
         for t in range(full_steps):
             pos, vis = percept_rng(obs)
             p = ctl.act(pos, vis, obs)
@@ -686,6 +707,7 @@ def run_episode(job):
             looks += int(sg.phase_tag == "look")
             x = apply_safety_shield_v1(p, obs["safety_bits"])
             blocked += x != p
+            head_steps += int(x in (9, 10, 11, 12))
             obs, done, _ = sim.step(x)
             ctl.move(x, 1.0 if x in LOCOMOTION else 0.0)
             rx, ry, ryaw = sim.robot_pose()
@@ -714,17 +736,23 @@ def run_episode(job):
         own_cm = 100 * float(np.hypot(*(sim.cans_xyz()[tc, :2] - own0))) if own0 is not None else 0.0
         ex, ey, eyaw = ctl.stack.pf.pose
         f = ctl.stack.e1.fired
+        goal_xy = sim.gt()["gt_goals_xy"][tg]
+        gdist_cm = 100.0 * float(np.hypot(*(sim.cans_xyz()[tc, :2] - goal_xy)))
+        delivered = gdist_cm <= 25.0
         row.update(
             captured=t_cap is not None, t_cap=t_cap if t_cap is not None else -1, wrong_capture=wrong,
-            ok=(t_cap is not None) and perr <= TOL_CM and yerr <= TOL_DEG,
+            ok=((delivered if is_push else (t_cap is not None)) and perr <= TOL_CM and yerr <= TOL_DEG),
             pos_cm=round(perr, 1), yaw_deg=round(yerr, 1), own_moved_cm=round(own_cm, 1),
             turn_rev=round(turned / (2 * math.pi), 2),
             e3a_pose_cm=round(100 * math.hypot(ex - rx, ey - ry), 1),
             e3a_pose_cm_ep=round(float(np.median(pose_errs)), 1) if pose_errs else 0.0,
             e3a_yaw_deg=round(abs(math.degrees(wrap(eyaw - ryaw))), 1),
             e3a_yaw_deg_ep=round(float(np.median(yaw_errs)), 1) if yaw_errs else 0.0,
-            e3a_looks=int(looks), e1_fires=int(sum(f.values())),
+            e3a_looks=int(looks), head_steps=int(head_steps), e1_fires=int(sum(f.values())),
         )
+        if is_push:
+            row.update(goal_dist_cm=round(gdist_cm, 1), delivered=bool(delivered),
+                       in_goal=bool(sim.in_goal()[tc, tg]))
     else:
         gt, ctl = _player(home_p)
         if isinstance(ctl, (_Oracle, _E3aHome)):
@@ -846,7 +874,14 @@ def summarize(family, rows):
             e3a_pose_cm_end_median=round(float(np.median([r["e3a_pose_cm"] for r in rows])), 1),
             e3a_yaw_deg_end_median=round(float(np.median([r["e3a_yaw_deg"] for r in rows])), 1),
             e3a_looks_mean=round(float(np.mean([r["e3a_looks"] for r in rows])), 1),
+            head_steps_mean=round(float(np.mean([r.get("head_steps", 0) for r in rows])), 1),
         )
+        if family == "push_goal":
+            out.update(
+                delivered_rate=round(float(np.mean([r["delivered"] for r in rows])), 3),
+                in_goal_rate=round(float(np.mean([r["in_goal"] for r in rows])), 3),
+                goal_dist_cm_median=round(float(np.median([r["goal_dist_cm"] for r in rows])), 1),
+            )
     else:
         T = np.array([r["turn_rev"] for r in rows])
         out.update(ok_rate=round(float(np.mean([r["ok"] for r in rows])), 3),
@@ -868,8 +903,8 @@ def evaluate(a):
     from multiprocessing import Pool
     res = []
     init = (a.encoder, a.seed, a.threads, a.netresearch, getattr(a, "e3a_weights", None),
-            getattr(a, "e3a_yaw_var_scale", None))
-    full_steps = getattr(a, "full_steps", 160)
+            getattr(a, "e3a_yaw_var_scale", None), a.spec)
+    full_steps = getattr(a, "full_steps", None)
     with Pool(a.procs, initializer=_init, initargs=init) as pool:
         for fam in a.families:
             players = a.players if fam in CAPTURE_FAMILIES else a.home_players
@@ -909,7 +944,8 @@ def main(argv=None):
     ap.add_argument("--episodes", type=int, default=80)
     ap.add_argument("--steps", type=int, default=40, help="capture budget in gait cycles")
     ap.add_argument("--home-steps", type=int, default=120)
-    ap.add_argument("--full-steps", type=int, default=160, help="full_trip budget (capture + release + home)")
+    ap.add_argument("--full-steps", type=int, default=None,
+                    help="full_trip / push_goal budget (default: 160 for full_trip, 240 for push_goal)")
     ap.add_argument("--scene-seed", type=int, default=7)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--procs", type=int, default=4)
