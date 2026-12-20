@@ -668,3 +668,27 @@ def test_vh6_head_look_hysteresis_and_cap_stop_30_45_pingpong():
     pans = [30.0, 45.0, 30.0, 45.0, 30.0]
     res = [ex._look(_st_sd(0.30, pose=(0.4, 0.0, math.pi), pan=p, since=20)) for p in pans]
     assert res[-1] is None and ex.looking == 0
+
+
+def test_remote_pose_gates_panned_can_updates_on_yaw_uncertainty():
+    """NetResearch vh6 finding: under head pan (|pan|>=7.5), goal fixes still count, but can sightings only update
+    the world map when yaw uncertainty sigma_yaw_deg <= 15 deg."""
+    from robot.planner.e3a_remote import RemotePose
+    rp = RemotePose(pan_max=65.0, pan_can_yaw_max_deg=15.0)
+    cans0 = np.array([[0.30, 0.0], [0.5, 0.3], [-0.5, 0.3], [-0.5, -0.3]])
+    # High yaw uncertainty (25 deg): goal fix counts, but panned can sighting at (0.60, 0.20) must NOT overwrite map
+    cov_hi = np.diag([0.05 ** 2, 0.05 ** 2, math.radians(25.0) ** 2])
+    rp.update({"pose_valid": True}, {"pose_xy_yaw": np.zeros(3), "cov_pose": cov_hi,
+                                     "cans_world_xy": cans0, "can_age_steps": np.array([2, 2, 2, 2])})
+    pos = np.zeros((6, 2))
+    pos[0] = (0.60, 0.20)
+    pos[5] = (0.75, 0.0)
+    vis = np.array([0.95, 0.0, 0.0, 0.0, 0.0, 0.95])
+    rp.observe(pos, vis, pan=30.0, tilt=-3.0)
+    assert rp.fixes == 1 and np.allclose(rp.cans_world()[0], [0.30, 0.0])
+    # Low yaw uncertainty (8 deg): panned can sighting DOES update the world map
+    cov_lo = np.diag([0.05 ** 2, 0.05 ** 2, math.radians(8.0) ** 2])
+    rp.update({"pose_valid": True}, {"pose_xy_yaw": np.zeros(3), "cov_pose": cov_lo,
+                                     "cans_world_xy": cans0, "can_age_steps": np.array([2, 2, 2, 2])})
+    rp.observe(pos, vis, pan=30.0, tilt=-3.0)
+    assert rp.fixes == 2 and np.allclose(rp.cans_world()[0], [0.60, 0.20])

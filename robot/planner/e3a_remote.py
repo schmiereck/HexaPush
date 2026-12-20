@@ -44,10 +44,14 @@ def clear_in_view(rel: np.ndarray, pos: np.ndarray | None, vis: np.ndarray | Non
 
 
 class RemotePose:
-    def __init__(self, vis_min: float = 0.5, pan_max: float = 7.5, clear_misses: int = 6):
+    def __init__(self, vis_min: float = 0.5, pan_max: float = 7.5, clear_misses: int = 6,
+                 pan_can_yaw_max_deg: float = 15.0):
         self.vis_min = float(vis_min)
         self.pan_max = float(pan_max)
         self.clear_misses = int(clear_misses)
+        # NetResearch vh6 offline finding: writing panned (|pan|>=7.5) can sightings while yaw uncertainty is high
+        # smears the world can map; gate panned can updates on sigma_yaw_deg <= pan_can_yaw_max_deg (goals stay open).
+        self.pan_can_yaw_max_deg = float(pan_can_yaw_max_deg)
         self.pose = np.zeros(3)
         self.cov = np.diag([0.15 ** 2, 0.15 ** 2, 0.5 ** 2])
         self.pose_valid = False
@@ -107,10 +111,12 @@ class RemotePose:
             return
         x, y, th = self.pose
         ca, sa = math.cos(th), math.sin(th)
+        sigma_yaw_deg = math.degrees(math.sqrt(max(float(self.cov[2, 2]), 0.0)))
+        can_update_ok = (abs(float(pan)) < 7.5) or (sigma_yaw_deg <= self.pan_can_yaw_max_deg)
         for k in range(4):
             if self._local_can[k] and self.can_age[k] < 10 ** 6:
                 self.can_age[k] += 1
-            if vis_a[k] > self.vis_min:
+            if vis_a[k] > self.vis_min and can_update_ok:
                 self._view_miss[k] = 0
                 self._cleared[k] = False
                 if pos_a is not None:
