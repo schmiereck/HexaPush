@@ -483,6 +483,7 @@ def main() -> None:
     can_guard = CanGuard() if args.can_guard and not (args.home_overhead or use_stack) else None
     home_ovh = HomeOverhead(args.task % 2) if args.home_overhead else None
     stack = None
+    fix_pan = 7.5
     if use_stack:
         from robot.planner.e2_compass import Compass, CompassParams
         from robot.planner.e3b_experts import ExpertParams, SingleCanToGoal
@@ -1010,7 +1011,8 @@ def main() -> None:
             stack_subgoal_body_xy=np.asarray(stk_sg, np.float32).reshape(n_st, 2),
             stack_e2_action=np.asarray(stk_prop, np.int16),
             stack_veto_reason=np.asarray(stk_veto),
-            stack_fix_pan_deg=np.asarray(float(args.stack_fix_pan), np.float32),
+            stack_fix_pan_deg=np.asarray(float(fix_pan), np.float32),
+            stack_look_head=np.asarray(bool(args.stack_look_head)),
             stack_e3a=np.asarray(args.home_e3a),
             stack_e1_fired=np.asarray(json.dumps(stack.e1.fired)),
         )
