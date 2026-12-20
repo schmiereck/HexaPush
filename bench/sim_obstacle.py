@@ -700,9 +700,9 @@ def run_episode(job):
         goal_look_p=0.0, env_preset="real_lab", camera_look=True, contact_slip=real_slip,
     ) if real_eval else Randomization(contact_slip=real_slip)
     sim = HexaPushSim(SimConfig(max_steps=100_000, spec=spec, rand=rand), seed=seed * 100_000 + 50_000 + e)
+    obs = setup(sim, sc)
     if real_capture:
         sim.tracker.target_can = sc["task"] // 2
-    obs = setup(sim, sc)
     reader = _W.get("reader")
     tc, tg = sc["task"] // 2, sc["task"] % 2
     others = [k for k in range(4) if k != tc]
