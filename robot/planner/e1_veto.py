@@ -116,11 +116,21 @@ class Veto:
             return FRONT - 0.02 < x < FRONT + p.pusher_x and abs(y) < p.pusher_y
 
         if a in (FORWARD, ARC_LEFT, ARC_RIGHT):
+            rel_ok = (released != MAUL_NONE and bool(known[released])
+                      and FRONT - 0.02 < rel[released][0] < 0.30 and abs(rel[released][1]) < 0.07)
             for k in range(4):
                 if not known[k] or carried(k):
                     continue
                 x, y = rel[k]
-                if FRONT < x < FRONT + p.leg_x and p.leg_y0 <= abs(y) < p.leg_y1:
+                # Tight-pair final capture (live vh6 L4): if target `released` is dead ahead inside 0.30 m and locked
+                # can k sits beside/behind it (<0.18 m from target, >=9.5 cm laterally, not in front of target), allow
+                # sliding into the target instead of bouncing forever in leg <-> sweep <-> escape.
+                leg_y1_eff = p.leg_y1
+                if (k != released and rel_ok and abs(y) >= 0.095
+                        and x >= rel[released][0] - 0.04
+                        and math.hypot(x - rel[released][0], y - rel[released][1]) < 0.18):
+                    leg_y1_eff = 0.095
+                if FRONT < x < FRONT + p.leg_x and p.leg_y0 <= abs(y) < leg_y1_eff:
                     self.fired["leg"] += 1
                     toward = TURN_LEFT if y > 0 else TURN_RIGHT
                     away = TURN_RIGHT if y > 0 else TURN_LEFT

@@ -64,9 +64,11 @@ class Compass:
             b = math.degrees(math.atan2(gb[1], gb[0]))
             if p.look_head and (abs(b) <= p.pan_max_deg + p.pan_step_deg / 2 or sg.carrying):
                 tgt_pan = max(-p.pan_max_deg, min(p.pan_max_deg, b))
-                if tgt_pan - pan > p.pan_step_deg / 2:
+                # Wider deadband once already panned prevents +-5 deg E3a yaw noise from ping-ponging 30<->45 deg (vh6 L2)
+                db = p.pan_step_deg * (0.65 if abs(pan) > 1.0 else 0.5)
+                if tgt_pan - pan > db:
                     return LOOK_LEFT
-                if tgt_pan - pan < -p.pan_step_deg / 2:
+                if tgt_pan - pan < -db:
                     return LOOK_RIGHT
                 return STOP                 # head on the goal: wait one frame for the fix
             return TURN_LEFT if b > 0 else TURN_RIGHT

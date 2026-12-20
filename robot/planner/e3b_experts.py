@@ -95,6 +95,9 @@ class _Base:
         self._glance_left = 0
         self._look_last_pan = 0.0
         self._look_parked = 0
+        self._head_look_steps = 0
+        self._detour_steps = 0
+        self._direct_cap_left = 0
 
     # -- shared pieces ------------------------------------------------------------------------------------------------
     def _look(self, st: E3aState) -> Subgoal | None:
@@ -152,20 +155,26 @@ class _Base:
                 and st.steps_since_goal_fix >= p.look_after):
             self.looking = p.look_max
             self._look_parked = 0
+            self._head_look_steps = 0
         if self.looking and st.steps_since_goal_fix == 0:
-            self.looking, self.cool, self._look_parked = 0, p.look_cooldown, 0
+            self.looking, self.cool, self._look_parked, self._head_look_steps = 0, p.look_cooldown, 0, 0
         if self.looking:
-            if p.push_look and abs(st.head_pan_deg) >= 15.0 and abs(st.head_pan_deg - self._look_last_pan) < 1.0:
-                self._look_parked += 1
-                if self._look_parked >= 2:
-                    self.looking, self.cool, self._look_parked = 0, p.look_cooldown, 0
+            if p.push_look and abs(st.head_pan_deg) >= 15.0:
+                self._head_look_steps += 1
+                if abs(st.head_pan_deg - self._look_last_pan) < 1.0:
+                    self._look_parked += 1
+                else:
+                    self._look_parked = 0
+                # Abort normal head-look if parked >=2 steps OR >=5 panned steps without any goal fix (vh6 L2 30<->45 loop)
+                if self._look_parked >= 2 or self._head_look_steps >= 5:
+                    self.looking, self.cool, self._look_parked, self._head_look_steps = 0, p.look_cooldown, 0, 0
                     return None
             else:
                 self._look_parked = 0
             self._look_last_pan = float(st.head_pan_deg)
             self.looking -= 1
             if self.looking == 0:
-                self.cool, self._look_parked = p.look_cooldown, 0
+                self.cool, self._look_parked, self._head_look_steps = p.look_cooldown, 0, 0
             if p.push_look:
                 bs = [abs(math.degrees(math.atan2(gb[1], gb[0])))
                       for gb in (to_body(st.pose_xy_yaw, g) for g in st.goals_world_xy)]
@@ -249,10 +258,21 @@ class _Base:
     def _blocked(self, st, a, b, locked, margin: float = 0.0) -> int:
         n = 0
         clr = self.p.clear_m + margin
+        a_a, b_a = np.asarray(a, float), np.asarray(b, float)
         for k in locked:
             if self._obs_known(st, k):
-                d, t = _seg_dist(st.cans_world_xy[k], a, b)
-                n += d < clr and 0.0 < t < 1.0 and math.hypot(*(st.cans_world_xy[k] - a)) > 0.08
+                ck = st.cans_world_xy[k]
+                if math.hypot(*(ck - a_a)) <= 0.08:
+                    continue
+                d, t = _seg_dist(ck, a_a, b_a)
+                if d < clr and 0.0 < t < 1.0:
+                    # Endpoint-neighbor rule (live vh6 L4: Red & Blue 12 cm apart at +y rail): if locked can k stands
+                    # right beside/behind destination b (dist(k, b) < clr), an open-side approach that stays at least
+                    # as far from k as dist(k, b) (and >= 9.5 cm) is NOT en-route blocked.
+                    d_end = math.hypot(*(ck - b_a))
+                    if d_end < clr and d >= max(0.095, d_end - 0.015):
+                        continue
+                    n += 1
         return n
 
     def _plan_astar(self, st: E3aState, pos: np.ndarray, tgt: np.ndarray, locked: list[int]) -> list[np.ndarray]:
@@ -412,8 +432,22 @@ class _Base:
         """Walk at the target until it rides in the pusher (released: the target only)."""
         others = [k for k in range(4) if k != self.tc]
         c = st.cans_world_xy[self.tc]
+        if self._direct_cap_left > 0:
+            self._direct_cap_left -= 1
+            return Subgoal(to_body(st.pose_xy_yaw, c), tol_pos_m=0.0, maul_freigabe=self.tc, phase_tag="capture")
         pt, tag = self._route(st, c, others)
         if tag == "direct":
+            self._detour_steps = 0
+            return Subgoal(to_body(st.pose_xy_yaw, c), tol_pos_m=0.0, maul_freigabe=self.tc, phase_tag="capture")
+        self._detour_steps += 1
+        pos = np.asarray(st.pose_xy_yaw[:2], float)
+        crowded = any(self._obs_known(st, k) and math.hypot(*(st.cans_world_xy[k] - c)) < self.p.clear_m + 0.04
+                      for k in others)
+        if crowded and self._detour_steps >= 16 and math.hypot(*(c - pos)) <= 0.45:
+            # Bounded detour escape for tight-pair cans (live vh6 L4): commit to direct capture for 16 steps
+            self._detour_steps = 0
+            self._direct_cap_left = 15
+            self.wp, self._path = None, []
             return Subgoal(to_body(st.pose_xy_yaw, c), tol_pos_m=0.0, maul_freigabe=self.tc, phase_tag="capture")
         return Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, maul_freigabe=MAUL_NONE, phase_tag="detour")
 

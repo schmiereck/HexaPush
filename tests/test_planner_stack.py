@@ -625,3 +625,46 @@ def test_remote_pose_wide_pan_accepts_positive_fixes_but_gates_clear_in_view():
     for _ in range(5):
         rp.observe(np.zeros((6, 2)), np.zeros(6), pan=30.0, tilt=-3.0)
     assert bool(rp.cans_known()[0])
+
+
+def test_vh6_tight_pair_open_side_capture_and_blocked_side_detour():
+    """Live vh6 L4 fix: when Red (-0.41,0.31) sits 12 cm beside target Blue (-0.53,0.33), approaching from the open
+    side enters capture directly while approaching through Red still detours; E1 allows final side-neighbor capture
+    but still blocks front corridor obstacles."""
+    from robot.planner.e3b_experts import make_expert
+    ex = make_expert("push_goal", task=5)  # target Blue (2) -> Goal B (+0.75, 0)
+    cans = [[-0.41, 0.31], [0.55, -0.05], [-0.53, 0.33], [0.30, -0.20]]
+    # Open-side approach south of Blue: Red is 12 cm off to the right -> NOT en-route blocked -> direct capture!
+    st_open = _st(pose=(-0.53, 0.05, math.pi / 2), cans=cans)
+    sg_open = ex._capture(st_open, CaptureState())
+    assert sg_open.phase_tag == "capture" and sg_open.maul_freigabe == 2
+    # Approaching through Red from the east: MUST still detour around Red!
+    st_thru = _st(pose=(-0.10, 0.31, math.pi), cans=cans)
+    sg_thru = ex._capture(st_thru, CaptureState())
+    assert sg_thru.phase_tag == "detour" and sg_thru.maul_freigabe == -1
+    # E1 allows final straight capture of dead-ahead Blue with Red 12 cm to its side, but still vetoes front blocker
+    v = Veto()
+    st_final = _st(pose=(-0.53, 0.12, math.pi / 2), cans=cans)  # Blue at (+0.21, 0.0), Red at (+0.19, -0.12)
+    a, why = v.filter(FORWARD, Subgoal(np.array([0.21, 0.0]), maul_freigabe=2), st_final, CaptureState())
+    assert why is None and a == FORWARD
+    cans_front = [[-0.53, 0.24], [0.55, -0.05], [-0.53, 0.36], [0.30, -0.20]]  # Red right in front of Blue!
+    st_front = _st(pose=(-0.53, 0.10, math.pi / 2), cans=cans_front)
+    a2, why2 = v.filter(FORWARD, Subgoal(np.array([0.26, 0.0]), maul_freigabe=2), st_front, CaptureState())
+    assert why2 == "corridor"
+
+
+def test_vh6_head_look_hysteresis_and_cap_stop_30_45_pingpong():
+    """Live vh6 L2 fix: Compass uses wider deadband once panned (no 30<->45 ping-pong on +-5 deg yaw wobble) and
+    normal _look aborts after 5 panned steps without a goal fix."""
+    from robot.planner.e3b_experts import ExpertParams
+    e2 = Compass(CompassParams(look_head=True, pan_max_deg=45.0))
+    # Goal B at +36 deg, head already at +45 deg: diff=-9 deg within 0.65*15=9.75 -> STOP (no flip back to 30!)
+    st36 = _st(pose=(0.0, 0.0, math.radians(-36)), pan=45.0)
+    assert e2.step(Subgoal(np.zeros(2), look_target=LOOK_GOAL_B), st36) == STOP
+    # Normal _look aborts after 5 panned steps even if pan alternates 30 <-> 45 without a fix
+    ex = SingleCanToGoal(task=0, params=ExpertParams(push_look=True))
+    ex.phase = "home"
+    ex.looking = 14
+    pans = [30.0, 45.0, 30.0, 45.0, 30.0]
+    res = [ex._look(_st_sd(0.30, pose=(0.4, 0.0, math.pi), pan=p, since=20)) for p in pans]
+    assert res[-1] is None and ex.looking == 0
