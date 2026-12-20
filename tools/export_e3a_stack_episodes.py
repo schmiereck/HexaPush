@@ -65,6 +65,12 @@ LIVE_SERIES = {
     "1797704831": "vb1", "1797705062": "vb1", "1797705245": "vb1", "1797705517": "vb1",
     "1797707370": "vb2", "1797707620": "vb2", "1797707842": "vb2", "1797709381": "vb2",
     "1797766700": "vh6", "1797766985": "vh6", "1797768332": "vh6", "1797768434": "vh6",
+    "1797788159": "vh7", "1797789045": "vh7",
+}
+# Invalid live episodes excluded from e3a_stack_live export (do not pollute E3a training with bad-init / cable-snag runs)
+EXCLUDE_STAMPS = {
+    "1797788466",  # vh7 L2: robot snagged on power cable + failed reset (30 cm off center)
+    "1797788742",  # vh7 L3: lost reset started 51 cm off center (violates home-start prior)
 }
 
 
@@ -291,6 +297,8 @@ def export_live_stack(src_dir: Path, dst_dir: Path) -> list[dict]:
         if "gt_valid" not in d.files or not bool(np.any(d["gt_valid"])):
             continue
         stamp = p.stem.split("_")[-1]
+        if stamp in EXCLUDE_STAMPS:
+            continue
         series = LIVE_SERIES.get(stamp, "unknown")
         gt = d["gt_robot_xy_yaw"]
         gv = d["gt_valid"]
