@@ -54,8 +54,10 @@ class ExpertParams:
     push_lost_max: int = 3          # consecutive unconfirmed frames while pushing before re-acquiring (live flicker)
     push_look: bool = False         # True (v18c + look_head): quick head-only glances while pushing blind (no leg turn)
     push_look_after: int = 12       # blind push steps without any goal fix before triggering a head glance
-    push_look_cooldown: int = 14    # steps after a mid-push glance before the next one
-    push_look_max: int = 8          # max head steps per mid-push glance (<=3 pan steps per side + home, aborts on fix)
+    push_look_cooldown: int = 18    # steps after a mid-push glance before the next one
+    push_look_max: int = 8          # max head steps per 2-side glance (<=3 pan steps per side + home, aborts on fix)
+    push_look_reach_deg: float = 70.0  # skip glance beyond this bearing only when E3a is confident (sigma small)
+    push_look_blind_max: int = 24   # fallback blind-push cap triggering a recovery sweep even when perpendicular
     limit_x: float = 0.50           # stay inside E0 wall_near interior (table +-0.75 x +-0.40)
     limit_y: float = 0.22
     max_can_age: int = 60          # locked obstacle cans unseen for >60 steps are too stale to block routing (live vo1)
@@ -112,12 +114,16 @@ class _Base:
                 bs = [math.degrees(math.atan2(gb[1], gb[0]))
                       for gb in (to_body(st.pose_xy_yaw, g) for g in st.goals_world_xy)]
                 b_near = min(bs, key=abs)
-                if 12.0 <= abs(b_near) <= 85.0:
-                    self._glance_dir = 1 if b_near > 0 else -1
-                else:
-                    self._glance_dir = -self._glance_dir
-                self._glance_phase = 1
-                self._glance_left = p.push_look_max
+                uncertain_push = (st.sigma_pos > 0.10 or st.sigma_yaw_deg > 18.0
+                                  or st.steps_since_goal_fix >= p.push_look_blind_max)
+                if abs(b_near) <= p.push_look_reach_deg or uncertain_push:
+                    # Start on the expected nearer-goal side, then flip to opposite side if missed (catches yaw drift)
+                    if 12.0 <= abs(b_near) <= 85.0:
+                        self._glance_dir = 1 if b_near > 0 else -1
+                    else:
+                        self._glance_dir = -self._glance_dir
+                    self._glance_phase = 1
+                    self._glance_left = p.push_look_max
             if self._glance_left > 0:
                 if self._glance_dir * st.head_pan_deg >= 40.0:
                     if self._glance_phase == 1:
@@ -555,7 +561,12 @@ class SingleCanToGoal(_Base):
                 self._push_lost += 1
             carried = self._carried_xy(st)
             gdist = math.hypot(*(carried - g))
-            at_goal_wall = gdist < 0.16 and abs(carried[1]) < 0.14 and self._push_steps >= 28
+            sx_goal = -1.0 if self.tg == 0 else 1.0
+            facing_goal = sx_goal * math.cos(float(st.pose_xy_yaw[2])) > 0.6
+            at_goal_wall = (
+                (gdist < 0.16 and abs(carried[1]) < 0.14 and self._push_steps >= 28)
+                or (facing_goal and gdist < 0.26 and abs(carried[1]) < 0.16 and self._push_steps >= 26)
+            )
             if self._captured(cs) and (gdist < self.p.push_tol_m or at_goal_wall):
                 self.phase, self.release_left, self._push_lost, self._push_steps, self._wall_push_steps = (
                     "release", self.p.release_steps, 0, 0, 0)

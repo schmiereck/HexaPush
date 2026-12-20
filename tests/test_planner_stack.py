@@ -567,27 +567,46 @@ def test_e2_head_glance_clamps_pan_and_never_turns_body_while_carrying():
 
 
 def test_mid_push_head_glance_aborts_on_fix_and_survives_blind_pusher_bit():
-    """v18c mid-push glance: triggers after push_look_after blind steps, aborts immediately on goal fix, and keeps
-    push_goal intact while the head returns LOOK_HOME (even though real BIT_CAN_IN_PUSHER is False at |pan|>=25)."""
+    """v18c mid-push glance: targeted 1-side glance when a goal is reachable (<=65 deg), skips confident perpendicular
+    poses (84 deg), does 2-side recovery when an ahead goal was missed (yaw drift), aborts immediately on goal fix,
+    and keeps push_goal intact while the head returns LOOK_HOME despite pixel_target_in_pusher=False."""
     from robot.planner.contracts import LOOK_PAN_LEFT, LOOK_PAN_RIGHT
     from robot.planner.e3b_experts import ExpertParams, make_expert
-    ex = make_expert("push_goal", task=3, params=ExpertParams(push_look=True, push_look_after=12))
     e2 = Compass(CompassParams(look_head=True))
-    ex.phase = "push_goal"
-    # Blind push with goal B at +35 deg -> triggers LOOK_PAN_LEFT (carrying=True)
-    st = _st(pose=(0.0, 0.0, math.radians(-35)), pan=0.0, since=12)
-    sg = ex.step(st, CaptureState(pixel_target_in_pusher=True))
+
+    # 1) Confident perpendicular pose (+84 deg to both goals, small sigma, sf=12 < 24): skips wasteful glance
+    ex0 = make_expert("push_goal", task=3, params=ExpertParams(push_look=True, push_look_after=12))
+    ex0.phase = "push_goal"
+    st_perp = _st(pose=(0.0, 0.0, math.radians(-84)), pan=0.0, since=12)
+    assert ex0.step(st_perp, CaptureState(pixel_target_in_pusher=True)).phase_tag == "push_goal"
+
+    # 2) Reachable goal at +35 deg -> starts left, flips to opposite side at +45 if missed (catches yaw drift)
+    ex1 = make_expert("push_goal", task=3, params=ExpertParams(push_look=True, push_look_after=12))
+    ex1.phase = "push_goal"
+    st35 = _st(pose=(0.0, 0.0, math.radians(-35)), pan=0.0, since=12)
+    sg = ex1.step(st35, CaptureState(pixel_target_in_pusher=True))
     assert sg.phase_tag == "look" and sg.look_target == LOOK_PAN_LEFT and sg.carrying
-    assert e2.step(sg, st) == LOOK_LEFT
-    # Suppose first side hits +45 without fix -> switches to LOOK_PAN_RIGHT (LOOK_HOME first)
+    assert e2.step(sg, st35) == LOOK_LEFT
     st45 = _st(pose=(0.0, 0.0, math.radians(-35)), pan=45.0, since=15)
-    sg2 = ex.step(st45, CaptureState(pixel_target_in_pusher=False))
-    assert sg2.phase_tag == "look" and sg2.look_target == LOOK_PAN_RIGHT and e2.step(sg2, st45) == LOOK_HOME
+    sg_flip = ex1.step(st45, CaptureState(pixel_target_in_pusher=False))
+    assert sg_flip.phase_tag == "look" and sg_flip.look_target == LOOK_PAN_RIGHT and e2.step(sg_flip, st45) == LOOK_HOME
+
+    # 3) Expected goal dead ahead (0 deg) missed for 12 steps (yaw drift) -> 2-side recovery sweep, aborts on fix
+    ex2 = make_expert("push_goal", task=3, params=ExpertParams(push_look=True, push_look_after=12))
+    ex2.phase = "push_goal"
+    st0 = _st(pose=(0.0, 0.0, 0.0), pan=0.0, since=12)
+    sg_a = ex2.step(st0, CaptureState(pixel_target_in_pusher=True))
+    assert sg_a.phase_tag == "look" and sg_a.look_target in (LOOK_PAN_LEFT, LOOK_PAN_RIGHT)
+    first_dir = 1 if sg_a.look_target == LOOK_PAN_LEFT else -1
+    st_lim = _st(pose=(0.0, 0.0, 0.0), pan=45.0 * first_dir, since=15)
+    sg_b = ex2.step(st_lim, CaptureState(pixel_target_in_pusher=False))
+    assert sg_b.phase_tag == "look" and sg_b.look_target == (LOOK_PAN_RIGHT if first_dir > 0 else LOOK_PAN_LEFT)
+    assert e2.step(sg_b, st_lim) == LOOK_HOME
     # Goal fix arrives at pan=-30 deg -> glance aborts, push_goal stays alive despite pixel_target_in_pusher=False!
-    st_fix = _st(pose=(0.0, 0.0, math.radians(-35)), pan=-30.0, since=0)
-    sg3 = ex.step(st_fix, CaptureState(pixel_target_in_pusher=False))
-    assert sg3.phase_tag == "push_goal" and ex.phase == "push_goal" and ex._push_lost == 0
-    assert e2.step(sg3, st_fix) == LOOK_HOME
+    st_fix = _st(pose=(0.0, 0.0, 0.0), pan=-30.0 * first_dir, since=0)
+    sg_fix = ex2.step(st_fix, CaptureState(pixel_target_in_pusher=False))
+    assert sg_fix.phase_tag == "push_goal" and ex2.phase == "push_goal" and ex2._push_lost == 0
+    assert e2.step(sg_fix, st_fix) == LOOK_HOME
 
 
 def test_remote_pose_wide_pan_accepts_positive_fixes_but_gates_clear_in_view():

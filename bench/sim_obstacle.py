@@ -639,6 +639,9 @@ class _Stack:
             exp_phase = self.stack.expert.phase
             tag0 = self.stack.last[0].phase_tag if self.stack.last is not None else ""
             if exp_phase in ("push_goal", "push_point"):
+                self._cip_hist.clear()
+                self._px_hist.clear()
+                self._head_hist.clear()
                 target_in_pusher = bool(cip)
             elif (exp_phase in ("release", "reback", "home", "home_face", "done")
                   or tag0 in ("release", "reback")
@@ -777,7 +780,7 @@ def run_episode(job):
             x = apply_safety_shield_v1(p, obs["safety_bits"])
             blocked += x != p
             head_steps += int(x in (9, 10, 11, 12))
-            obs, done, _ = sim.step(x)
+            obs, done, term_reason = sim.step(x)
             ctl.move(x, 1.0 if x in LOCOMOTION else 0.0)
             rx, ry, ryaw = sim.robot_pose()
             turned += abs(wrap(ryaw - yaw_prev))
@@ -797,7 +800,8 @@ def run_episode(job):
                     break
             else:
                 hold_done = 0
-            if done:
+            # In push_goal / push_cross, entering the goal zone ("success") must NOT abort before release + homing.
+            if done and not (is_push and term_reason == "success"):
                 break
         rx, ry, ryaw = sim.robot_pose()
         perr = 100 * math.hypot(rx, ry)

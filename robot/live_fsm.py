@@ -647,6 +647,10 @@ def main() -> None:
                                       head_needs_pixel=args.capture_head_needs_pixel and gate_on)
                 tag0 = stack.last[0].phase_tag if stack.last is not None else ""
                 if exp_phase in ("push_goal", "push_point"):
+                    cip_hist.clear()
+                    px_hist.clear()
+                    dist_hist.clear()
+                    head_hist.clear()
                     target_in_pusher = bool(cip)
                 elif (exp_phase in ("release", "reback", "home", "home_face", "done")
                       or tag0 in ("release", "reback")
