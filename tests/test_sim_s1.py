@@ -228,3 +228,41 @@ def test_v7_env_presets_random_yellow_corner_vs_real_lab():
     assert "lab_yellow_desk" in names_lab and "lab_wood_door" in names_lab
     assert not any(n.startswith("room_obj_") for n in geom_names)
     s_lab.close()
+
+
+def test_v7_contact_slip_stalls_at_rail_and_drags_arc_while_carrying():
+    """contact_slip=True reproduces real push/rail stalling (NetResearch 884c3c1) while contact_slip=False is unchanged."""
+    from sim.hexapush_sim import CAN_H, Randomization
+
+    # 1) Rail press: FORWARD pressing into +y rail stalls frequently (< 1.5 cm median step vs ~3.5 cm open)
+    s_slip = HexaPushSim(SimConfig(spec="sim_s1_v7", rand=Randomization(contact_slip=True)), seed=13)
+    s_slip.reset(task_id=0)
+    adv_rail = []
+    for _ in range(30):
+        s_slip.set_robot_pose(0.0, 0.28, math.pi / 2)
+        p0 = s_slip.robot_pose()
+        s_slip.step(1)  # FORWARD into +y rail
+        p1 = s_slip.robot_pose()
+        adv_rail.append(float(p1[1] - p0[1]))
+    assert float(np.median(adv_rail)) < 0.018
+    assert float(np.mean(np.array(adv_rail) < 0.01)) >= 0.30
+    s_slip.close()
+
+    # 2) Carrying a can in open space: ARC_LEFT advances significantly less with contact_slip=True than without
+    def _mean_arc_carry(slip_flag: bool) -> float:
+        sim = HexaPushSim(SimConfig(spec="sim_s1_v7", rand=Randomization(contact_slip=slip_flag)), seed=17)
+        sim.reset(task_id=0)
+        vals = []
+        for _ in range(25):
+            sim.set_robot_pose(0.0, 0.0, 0.0)
+            a = sim.can_adr[0]
+            sim.data.qpos[a:a + 7] = (0.13, 0.0, CAN_H / 2, 1, 0, 0, 0)
+            sim.data.qvel[:] = 0
+            p0 = sim.robot_pose()
+            sim.step(5)  # ARC_LEFT
+            p1 = sim.robot_pose()
+            vals.append(math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+        sim.close()
+        return float(np.mean(vals))
+
+    assert _mean_arc_carry(True) < _mean_arc_carry(False) * 0.75

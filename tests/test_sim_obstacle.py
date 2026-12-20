@@ -153,3 +153,14 @@ def test_push_goal_family_matches_full_trip_scenes():
         s_ft = make_scene("full_trip", 11, e)
         s_pg = make_scene("push_goal", 11, e)
         assert s_pg["robot"] == s_ft["robot"] and s_pg["cans"] == s_ft["cans"] and s_pg["task"] == s_ft["task"]
+
+
+def test_push_cross_places_target_in_opposite_table_half():
+    assert "push_cross" in FULL_FAMILIES and "push_cross" in ALL_FAMILIES
+    for e in range(16):
+        sc = make_scene("push_cross", 11, e)
+        tc, tg = sc["task"] // 2, sc["task"] % 2
+        gx = -0.75 if tg == 0 else 0.75
+        cx, cy = sc["cans"][tc]
+        assert math.hypot(cx - gx, cy) >= 0.90
+        assert sc["robot"][:2] == [0.0, 0.0]

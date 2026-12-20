@@ -67,7 +67,7 @@ LIVE_SERIES = {
 }
 
 
-def train_randomization() -> Randomization:
+def train_randomization(contact_slip: bool = False) -> Randomization:
     """Randomized training visuals for sim_s1_v7 (matches sim/generate.py --can-rubber --real-look; NO real_lab)."""
     return Randomization(
         can_bands_p=0.0,
@@ -80,6 +80,7 @@ def train_randomization() -> Randomization:
         real_look_p=0.9,
         yellow_corner_p=0.8,
         camera_look=True,
+        contact_slip=bool(contact_slip),
         env_preset="random",
     )
 
@@ -92,11 +93,11 @@ def map_phase(phase_tag: str) -> str:
     return "capture"
 
 
-def _init_worker(encoder: str, threads: int, netresearch: str) -> None:
+def _init_worker(encoder: str, encoder_seed: int, threads: int, netresearch: str, spec: str = "sim_s1_v7") -> None:
     if netresearch and netresearch not in sys.path:
         sys.path.insert(0, netresearch)
     if encoder:
-        _so._init(encoder, 0, threads, netresearch, None, None)
+        _so._init(encoder, encoder_seed, threads, netresearch, None, None, spec)
         _W["reader"] = _so._W["reader"]
     else:
         _W["reader"] = None
@@ -112,10 +113,12 @@ def record_full_trip_episode(
     jitter: bool = False,
     rand: Randomization | None = None,
     expert_name: str = "capture_home",
+    contact_slip: bool = False,
+    scene_family: str = "full_trip",
 ) -> tuple[dict, dict]:
-    """Run one `sim_s1_v7 full_trip` episode (with any exchangeable E3b expert) and return (npz_payload, summary)."""
+    """Run one `sim_s1_v7` episode (with any exchangeable E3b expert) and return (npz_payload, summary)."""
     assert scene_seed not in EVAL_SEEDS, f"scene_seed {scene_seed} is reserved for evaluation!"
-    sc = make_scene("full_trip", scene_seed, ep_idx)
+    sc = make_scene(scene_family, scene_seed, ep_idx)
     rng = np.random.default_rng([scene_seed, ep_idx, 9137])
     if jitter:
         # Realistic live_reset home-start scatter (stays inside hexa_e3a_learn home_start <10 cm / <25 deg)
@@ -127,16 +130,19 @@ def record_full_trip_episode(
         sc["robot"] = [round(x0, 4), round(y0, 4), round(th0, 4)]
 
     sim_seed = scene_seed * 100_000 + 50_000 + ep_idx
-    sim = HexaPushSim(SimConfig(max_steps=100_000, spec=spec, rand=rand or train_randomization()), seed=sim_seed)
+    sim = HexaPushSim(
+        SimConfig(max_steps=100_000, spec=spec, rand=rand or train_randomization(contact_slip=contact_slip)),
+        seed=sim_seed,
+    )
     obs = setup(sim, sc)
     tc, tg = sc["task"] // 2, sc["task"] % 2
     yaw_home = 0.0 if tg == 0 else math.pi
     gt_mode, ctl = _player(player_name)
     ctl.sim, ctl.task, ctl.spec, ctl.seed = sim, sc["task"], spec, scene_seed * 100_000 + ep_idx
-    ctl.reset(home_start=True)
+    ctl.reset(home_start=True, push_to_goal=(expert_name == "push_goal"))
     cans_pair = MULTI_CAN_PAIRS[(scene_seed + ep_idx) % len(MULTI_CAN_PAIRS)]
-    if expert_name != "capture_home":
-        ctl.stack.expert = make_expert(expert_name, task=sc["task"], cans=cans_pair)
+    if expert_name not in ("capture_home", "push_goal"):
+        ctl.stack.expert = make_expert(expert_name, task=sc["task"], cans=cans_pair, params=ctl.stack.expert.p)
     reader = _W.get("reader")
 
     def percept_rng(o):
@@ -155,7 +161,7 @@ def record_full_trip_episode(
         P, V, R = reader.rng(o["fovea_rgb"][None], o["periph_rgb"][None], head)
         return with_range(P[0], R["dist_cls"][0]), V[0]
 
-    fov_l, per_l, pan_l, tilt_l, act_l, cyc_l, ph_l = [], [], [], [], [], [], []
+    fov_l, per_l, pan_l, tilt_l, gt_pt_l, act_l, cyc_l, ph_l = [], [], [], [], [], [], [], []
     gt_rob_l, gt_can_l, sb_l, sph_l, spose_l = [], [], [], [], []
     t_cap, hold_done, blocked = None, 0, 0
     for t in range(max_steps):
@@ -164,6 +170,7 @@ def record_full_trip_episode(
         per_l.append(obs["periph_rgb"].copy())
         pan_l.append(float(obs["head_pan_deg"]))
         tilt_l.append(float(obs["head_tilt_deg"]))
+        gt_pt_l.append(sim.gt()["gt_head_pan_tilt_deg"].copy())
         sb_l.append(int(obs["safety_bits"]))
         gt_rob_l.append(sim.robot_pose().astype(np.float32))
         gt_can_l.append(sim.cans_xyz()[:, :2].astype(np.float32))
@@ -214,6 +221,7 @@ def record_full_trip_episode(
         "periph_rgb": np.stack(per_l).astype(np.uint8),
         "head_pan_deg": np.asarray(pan_l, np.float32),
         "head_tilt_deg": np.asarray(tilt_l, np.float32),
+        "gt_head_pan_tilt_deg": np.stack(gt_pt_l).astype(np.float32),
         "action_id": np.asarray(act_l, np.uint8),
         "amount_cycles": np.asarray(cyc_l, np.float32),
         "phase": np.asarray(ph_l),
@@ -251,14 +259,17 @@ def record_full_trip_episode(
         "pos_cm": round(perr, 1),
         "yaw_deg": round(yerr, 1),
         "blocked": int(blocked),
+        "panned_frames": int(sum(abs(p) >= 7.5 for p in pan_l)),
+        "contact_slip": bool(contact_slip),
     }
     return payload, summary
 
 
 def _run_job(job):
-    scene_seed, ep_idx, player_name, spec, max_steps, jitter, out_dir, expert_name = job
+    scene_seed, ep_idx, player_name, spec, max_steps, jitter, out_dir, expert_name, contact_slip, scene_family = job
     payload, summary = record_full_trip_episode(
-        scene_seed, ep_idx, player_name, spec, max_steps, jitter, expert_name=expert_name
+        scene_seed, ep_idx, player_name, spec, max_steps, jitter,
+        expert_name=expert_name, contact_slip=contact_slip, scene_family=scene_family,
     )
     tag = "" if expert_name == "capture_home" else f"_{expert_name}"
     fname = f"sim_stack_{player_name}{tag}_s{scene_seed}_e{ep_idx:03d}_t{summary['task_id']}.npz"
@@ -312,7 +323,12 @@ def main(argv=None) -> None:
     ap.add_argument("--per-seed", type=int, default=20, help="episodes per scene_seed")
     ap.add_argument("--spec", default="sim_s1_v7")
     ap.add_argument("--encoder", default="v17t")
+    ap.add_argument("--encoder-seed", type=int, default=0)
     ap.add_argument("--max-steps", type=int, default=160)
+    ap.add_argument("--contact-slip", action="store_true",
+                    help="enable calibrated push & rail contact slip (NetResearch 884c3c1)")
+    ap.add_argument("--family", default="full_trip", choices=["full_trip", "push_cross"],
+                    help="scene generator family (full_trip or cross-table push_cross)")
     ap.add_argument("--experts", nargs="+", default=["capture_home"], choices=list(EXPERT_NAMES),
                     help="E3b experts to cycle across exported sim episodes (e.g. push_goal collect_center push_corners)")
     ap.add_argument("--players", nargs="+", default=None,
@@ -347,30 +363,40 @@ def main(argv=None) -> None:
             pl = players_cycle[idx % len(players_cycle)]
             ex_name = experts_cycle[idx % len(experts_cycle)]
             jitter = (idx % 2) == 1
-            jobs.append((s, ep, pl, a.spec, a.max_steps, jitter, str(a.sim_out), ex_name))
+            jobs.append((s, ep, pl, a.spec, a.max_steps, jitter, str(a.sim_out), ex_name,
+                         bool(a.contact_slip), a.family))
             ep += 1
             if ep >= a.per_seed:
                 ep = 0
                 s += 1
 
         rows = []
-        with Pool(a.procs, initializer=_init_worker, initargs=(a.encoder, a.threads, a.netresearch)) as pool:
+        with Pool(a.procs, initializer=_init_worker,
+                  initargs=(a.encoder, a.encoder_seed, a.threads, a.netresearch, a.spec)) as pool:
             for i, row in enumerate(pool.imap_unordered(_run_job, jobs), 1):
                 rows.append(row)
                 if i % 25 == 0 or i == len(jobs):
                     cap_r = np.mean([r["captured"] for r in rows])
                     ok_r = np.mean([r["ok"] for r in rows])
-                    print(f"[sim] {i}/{len(jobs)} done | cap={cap_r:.2f} ok={ok_r:.2f} "
+                    pan_pct = 100.0 * sum(r["panned_frames"] for r in rows) / max(1, sum(r["steps"] for r in rows))
+                    print(f"[sim] {i}/{len(jobs)} done | cap={cap_r:.2f} ok={ok_r:.2f} pan={pan_pct:.1f}% "
                           f"mean_steps={np.mean([r['steps'] for r in rows]):.1f}", flush=True)
         rows.sort(key=lambda r: (r["scene_seed"], r["episode_idx"]))
+        total_frames = int(sum(r["steps"] for r in rows))
+        panned_frames = int(sum(r["panned_frames"] for r in rows))
         manifest = {
             "kind": "e3a_stack_sim_v7_v1",
             "spec": a.spec,
             "encoder": a.encoder,
+            "encoder_seed": int(a.encoder_seed),
+            "contact_slip": bool(a.contact_slip),
+            "scene_family": a.family,
             "real_lab": False,
             "eval_seeds_excluded": sorted(EVAL_SEEDS),
             "count": len(rows),
-            "total_frames": int(sum(r["steps"] for r in rows)),
+            "total_frames": total_frames,
+            "panned_frames": panned_frames,
+            "panned_share": round(panned_frames / max(1, total_frames), 4),
             "capture_rate": round(float(np.mean([r["captured"] for r in rows])), 3),
             "ok_rate": round(float(np.mean([r["ok"] for r in rows])), 3),
             "episodes": rows,

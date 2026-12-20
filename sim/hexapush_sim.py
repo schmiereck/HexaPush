@@ -173,6 +173,8 @@ class Randomization:
     env_preset: str = "random"           # "random" (Standard/Training) oder "real_lab" (reale Labor-Pruefumgebung)
     camera_look: bool = False            # je Bild: Bewegungsunschaerfe, Doppelbild, Defokus, Belichtung, Farbstich,
                                          # Vignette, Rauschen, JPEG (eigener Zufallsstrom, Dynamik unveraendert)
+    contact_slip: bool = False           # sim_s1_v7: realer Schiebe- und Banden-Schlupf (NetResearch 884c3c1
+                                         # hexa_push_motion.json: ARC mit Dose 25-51% Stall, Bande 50-98% Stall + Drift)
     friction: tuple[float, float] = (0.25, 0.7)
     can_mass: tuple[float, float] = (0.04, 0.20)
     slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
@@ -977,6 +979,8 @@ class HexaPushSim:
         fwd = mu[0] + bias[0] + float(v.normal(0.0, sd_fwd_in))
         left = mu[1] + bias[1] + ph * pend_y + float(v.normal(0.0, sd_y_in))
         yaw_deg = mu[2] + bias[2] + ph * pend_yaw + float(v.normal(0.0, sd_yaw_in))
+        if self.cfg.rand.contact_slip:
+            fwd, left, yaw_deg = self._apply_contact_slip(a, x, y, yaw, fwd, left, yaw_deg)
         c, s = math.cos(yaw), math.sin(yaw)
         goal = np.array([x + c * fwd - s * left, y + s * fwd + c * left, yaw + math.radians(yaw_deg)])
         ramp = int(n * 0.75)
@@ -998,6 +1002,86 @@ class HexaPushSim:
                 self._cam_roll_step = prev_roll + 1.4 * sway
                 on_substep(i + 1, n)
         self._cam_roll_step = prev_roll
+
+    def _apply_contact_slip(
+        self, a: int, x: float, y: float, yaw: float, fwd: float, left: float, yaw_deg: float
+    ) -> tuple[float, float, float]:
+        """Realer Schiebe- & Banden-Schlupf (kalibriert auf NetResearch 884c3c1 hexa_push_motion.json aus
+        vf1+vg1+vg2+vg3+vc1): simuliert das Durchrutschen der 6 Plastikbeine bei getragener Dose (ARC_L 51 %,
+        ARC_R 25 % Stall) und beim Anpressen an die Bande (FORWARD 50-64 %, ARC 64-98 % Stall + Wegdrehen)."""
+        v = self.v7_rng
+        cip = self.can_in_pusher()
+        carrying = bool(cip.any())
+        c, s = math.cos(yaw), math.sin(yaw)
+        tx, ty = x + 0.175 * c, y + 0.175 * s
+        near_y = (y > 0.24 and (s > 0.10 or ty > 0.35)) or (y < -0.24 and (s < -0.10 or ty < -0.35))
+        near_x = (x > 0.56 and (c > 0.10 or tx > 0.68)) or (x < -0.56 and (c < -0.10 or tx < -0.68))
+        can_at_rail = False
+        if carrying:
+            cans_xy = self.cans_xyz()[cip, :2]
+            can_at_rail = bool(
+                np.any(np.abs(cans_xy[:, 1]) > TABLE_Y - CAN_R - 0.03)
+                or np.any(np.abs(cans_xy[:, 0]) > TABLE_X - CAN_R - 0.03)
+            )
+        rail_press = near_y or near_x or can_at_rail
+        body_near_rail = abs(y) > 0.25 or abs(x) > 0.58
+
+        if a == 1:  # FORWARD
+            if rail_press:
+                if v.random() < 0.58:
+                    fwd *= float(v.uniform(0.0, 0.28))
+                    yaw_deg += float(v.normal(0.0, 3.8))
+                else:
+                    fwd *= float(v.uniform(0.45, 0.90))
+                    yaw_deg += float(v.normal(0.0, 2.0))
+            elif carrying:
+                if v.random() < 0.08:
+                    fwd *= float(v.uniform(0.15, 0.35))
+                else:
+                    fwd *= 0.92
+        elif a == 5:  # ARC_LEFT
+            if rail_press:
+                if v.random() < 0.78:
+                    fwd *= float(v.uniform(0.0, 0.25))
+                    yaw_deg = float(v.normal(0.3, 2.2))
+                else:
+                    fwd *= float(v.uniform(0.30, 0.65))
+                    yaw_deg *= float(v.uniform(0.25, 0.60))
+            elif carrying:
+                if v.random() < 0.51:
+                    fwd *= float(v.uniform(0.0, 0.35))
+                    yaw_deg = yaw_deg * float(v.uniform(0.10, 0.55)) + float(v.normal(0.0, 1.5))
+                else:
+                    fwd *= float(v.uniform(0.55, 0.95))
+                    yaw_deg *= float(v.uniform(0.55, 0.95))
+        elif a == 6:  # ARC_RIGHT
+            if rail_press:
+                if v.random() < 0.74:
+                    fwd *= float(v.uniform(0.0, 0.25))
+                    yaw_deg = float(v.normal(-1.0, 2.6))
+                else:
+                    fwd *= float(v.uniform(0.30, 0.65))
+                    yaw_deg *= float(v.uniform(0.25, 0.60))
+            elif carrying:
+                if v.random() < 0.25:
+                    fwd *= float(v.uniform(0.10, 0.40))
+                    yaw_deg *= float(v.uniform(0.35, 0.70))
+                else:
+                    fwd *= float(v.uniform(0.75, 0.95))
+                    yaw_deg *= float(v.uniform(0.75, 0.95))
+        elif a == 2:  # BACKWARD
+            if body_near_rail:
+                if v.random() < 0.20:
+                    fwd *= float(v.uniform(0.15, 0.45))
+                    yaw_deg += float(v.normal(0.0, 2.5))
+            elif carrying and v.random() < 0.15:
+                fwd *= float(v.uniform(0.25, 0.55))
+        elif a in (3, 4, 7, 8):  # TURN / STRAFE
+            if body_near_rail:
+                yaw_deg *= float(v.uniform(0.68, 0.92))
+            elif carrying:
+                yaw_deg *= float(v.uniform(0.82, 0.98))
+        return fwd, left, yaw_deg
 
     def _termination(self):
         ig = self.in_goal()

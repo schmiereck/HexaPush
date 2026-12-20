@@ -72,7 +72,7 @@ BENCH_VERSION = "sim_obstacle_v1"
 FAMILIES = ("corridor", "leg", "rail", "home_b", "home_own", "home_scatter")
 CAPTURE_FAMILIES = ("corridor", "leg", "rail")
 HOME_FAMILIES = ("home_b", "home_own", "home_scatter")
-FULL_FAMILIES = ("full_trip", "push_goal")
+FULL_FAMILIES = ("full_trip", "push_goal", "push_cross")
 ALL_FAMILIES = FAMILIES + FULL_FAMILIES
 STOP, FORWARD, BACKWARD = 0, 1, 2
 LOCOMOTION = range(1, 9)
@@ -162,11 +162,25 @@ def make_scene(family: str, scene_seed: int, e: int) -> dict:
     sb = 1.0 if tg == 0 else -1.0                    # x sign of goal B (the homing target faces it)
     for _ in range(5000):
         sc = {"family": family, "scene_seed": scene_seed, "episode": e, "task": task, "cans": {}, "blockers": []}
-        if family in ("full_trip", "push_goal"):
+        if family in ("full_trip", "push_goal", "push_cross"):
             # Native live-episode start: robot at home midpoint (0, 0) facing goal B, 4 scattered cans (>= 0.25 m clear)
             pose = (0.0, 0.0, 0.0 if tg == 0 else math.pi)
             placed = []
+            if family == "push_cross":
+                # Hard cross-table layout (live va1/vb1/vb2): target can in the opposite table half from target goal
+                # (0.93-1.32 m push across table, often near a side rail), 3 other cans scattered across table.
+                sx_goal = -1.0 if tg == 0 else 1.0
+                for _ in range(2000):
+                    q = (-sx_goal * rng.uniform(0.18, 0.56), rng.choice([-1.0, 1.0]) * rng.uniform(0.05, 0.29))
+                    if math.hypot(*q) >= 0.25 and not in_goal_zone(q) and clear_of_robot(pose, q):
+                        sc["cans"][tc] = [round(q[0], 4), round(q[1], 4)]
+                        placed.append(q)
+                        break
+                if tc not in sc["cans"]:
+                    continue
             for k in range(4):
+                if k in sc["cans"]:
+                    continue
                 for _ in range(2000):
                     q = (rng.uniform(-0.55, 0.55), rng.uniform(-0.25, 0.25))
                     if (math.hypot(*q) >= 0.25 and not in_goal_zone(q) and clear_of_robot(pose, q)
@@ -524,6 +538,11 @@ class _Stack:
         self.tg, self.spec, self.seed, self.sim, self.task = 0, "sim_s1_v6", 0, None, 0
         self.variant = variant          # E3a: _h1 (E3aH1), _b1 (E3aB1), _b1u (E3aB1 unanchored); ablations: _nolook,
         # _noe1, _headlook, _lsh<cm>, _nohf, _tol<deg>
+        self.real_capture = False
+        self._cip_hist: list[bool] = []
+        self._px_hist: list[bool] = []
+        self._head_hist: list[bool] = []
+        self._prev_tc: int = -1
 
     def reset(self, phase=None, home_start: bool = False, push_to_goal: bool = False):
         from robot.planner.e1_veto import Veto, VetoParams
@@ -589,12 +608,57 @@ class _Stack:
             if "_noe1" in self.variant else None
         compass = Compass(CompassParams(look_head=headlook))
         self.stack = PlannerStack(ex, pf, compass=compass, veto=veto, fix_pan_max_deg=pan_eff)
+        self._cip_hist.clear()
+        self._px_hist.clear()
+        self._head_hist.clear()
+        self._prev_tc = int(getattr(ex, "tc", self.task // 2))
+        if self.real_capture and self.sim is not None:
+            self.sim.tracker.target_can = self._prev_tc
 
     def act(self, pos, vis, obs):
         from robot.planner.contracts import CaptureState
-        cip = self.sim.can_in_pusher()
         tc = int(getattr(self.stack.expert, "tc", self.task // 2))
-        cs = CaptureState(pixel_target_in_pusher=bool(cip[tc]), pixel_any_in_pusher=bool(cip.any()))
+        if self.real_capture:
+            from robot.live_fsm import capture_vote, head_votes_fire
+            from sim.safety_detector import BIT_CAN_IN_PUSHER
+            if tc != self._prev_tc:
+                self._cip_hist.clear()
+                self._px_hist.clear()
+                self._head_hist.clear()
+                self._prev_tc = tc
+            self.sim.tracker.target_can = tc
+            sb = int(obs["safety_bits"])
+            px_bit = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
+            rd = _W.get("reader")
+            learned_p = rd.cip(obs) if (rd is not None and getattr(rd, "C", None) is not None) else None
+            learned_thr = float(rd.cip_thr) if (learned_p is not None and rd.cip_thr is not None) else 1.0
+            gate_on = (tc == 3)  # yellow pixel gate as live_fsm --capture-pixel-gate-colors 3
+            cip, _ = capture_vote(px_bit, learned_p, tc, learned_thr,
+                                  0.2 if (learned_p is not None and gate_on) else None,
+                                  head_needs_pixel=gate_on)
+            exp_phase = self.stack.expert.phase
+            tag0 = self.stack.last[0].phase_tag if self.stack.last is not None else ""
+            if exp_phase in ("push_goal", "push_point"):
+                target_in_pusher = bool(cip)
+            elif (exp_phase in ("release", "reback", "home", "home_face", "done")
+                  or tag0 in ("release", "reback")
+                  or getattr(self.stack.expert, "_reback_left", 0) > 0):
+                self._cip_hist.clear()
+                self._px_hist.clear()
+                self._head_hist.clear()
+                target_in_pusher = False
+            else:
+                self._cip_hist = (self._cip_hist + [cip])[-8:]
+                votes = sum(self._cip_hist)
+                self._px_hist = (self._px_hist + [px_bit])[-8:]
+                self._head_hist = (self._head_hist + [bool(learned_p is not None and float(learned_p[tc]) >= learned_thr)])[-8:]
+                if votes < 3 and head_votes_fire(self._head_hist, 4):
+                    votes = 3
+                target_in_pusher = votes >= 3
+            cs = CaptureState(pixel_target_in_pusher=target_in_pusher, pixel_any_in_pusher=px_bit)
+        else:
+            cip = self.sim.can_in_pusher()
+            cs = CaptureState(pixel_target_in_pusher=bool(cip[tc]), pixel_any_in_pusher=bool(cip.any()))
         return self.stack.step(pos, vis, float(obs["head_pan_deg"]), cs, float(obs["head_tilt_deg"]))
 
     def move(self, a, cycles):
@@ -628,12 +692,16 @@ def run_episode(job):
     family, seed, e, cap_p, home_p, steps, home_steps, spec = job[:8]
     use_guard = len(job) > 8 and bool(job[8])
     real_eval = len(job) > 9 and bool(job[9])
+    real_slip = len(job) > 11 and bool(job[11])
+    real_capture = len(job) > 12 and bool(job[12])
     sc = make_scene(family, seed, e)
     rand = Randomization(
         can_bands_p=0.0, can_rubber_p=1.0, can_real_rgb_p=1.0, can_light_lid_p=0.0, can_rim_p=0.9,
-        goal_look_p=0.0, env_preset="real_lab", camera_look=True,
-    ) if real_eval else Randomization()
+        goal_look_p=0.0, env_preset="real_lab", camera_look=True, contact_slip=real_slip,
+    ) if real_eval else Randomization(contact_slip=real_slip)
     sim = HexaPushSim(SimConfig(max_steps=100_000, spec=spec, rand=rand), seed=seed * 100_000 + 50_000 + e)
+    if real_capture:
+        sim.tracker.target_can = sc["task"] // 2
     obs = setup(sim, sc)
     reader = _W.get("reader")
     tc, tg = sc["task"] // 2, sc["task"] % 2
@@ -691,8 +759,9 @@ def run_episode(job):
         # Native live-episode loop: start at home (0, 0, yaw0) -> capture [-> push_goal] -> release -> home facing goal B.
         gt, ctl = _player(home_p or cap_p)
         assert isinstance(ctl, _Stack), f"{family} requires a stack* player, got {home_p or cap_p}"
-        is_push = family == "push_goal"
+        is_push = family in ("push_goal", "push_cross")
         ctl.sim, ctl.task, ctl.spec, ctl.seed = sim, sc["task"], spec, seed * 100_000 + e
+        ctl.real_capture = real_capture
         ctl.reset(home_start=True, push_to_goal=is_push)
         t_cap, wrong, own0, looks, head_steps = None, False, None, 0, 0
         yaw_prev, turned = sim.robot_pose()[2], 0.0
@@ -876,7 +945,7 @@ def summarize(family, rows):
             e3a_looks_mean=round(float(np.mean([r["e3a_looks"] for r in rows])), 1),
             head_steps_mean=round(float(np.mean([r.get("head_steps", 0) for r in rows])), 1),
         )
-        if family == "push_goal":
+        if family in ("push_goal", "push_cross"):
             out.update(
                 delivered_rate=round(float(np.mean([r["delivered"] for r in rows])), 3),
                 in_goal_rate=round(float(np.mean([r["in_goal"] for r in rows])), 3),
@@ -905,6 +974,8 @@ def evaluate(a):
     init = (a.encoder, a.seed, a.threads, a.netresearch, getattr(a, "e3a_weights", None),
             getattr(a, "e3a_yaw_var_scale", None), a.spec)
     full_steps = getattr(a, "full_steps", None)
+    real_slip = bool(getattr(a, "real_slip", False))
+    real_capture = bool(getattr(a, "real_capture", False))
     with Pool(a.procs, initializer=_init, initargs=init) as pool:
         for fam in a.families:
             players = a.players if fam in CAPTURE_FAMILIES else a.home_players
@@ -912,7 +983,7 @@ def evaluate(a):
                 cap = pl if fam in CAPTURE_FAMILIES else None
                 home = pl if fam in (HOME_FAMILIES + FULL_FAMILIES) else None
                 jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard, a.real_eval,
-                         full_steps)
+                         full_steps, real_slip, real_capture)
                         for e in range(a.episodes)]
                 rows = pool.map(run_episode, jobs)
                 s = summarize(fam, rows)
@@ -952,6 +1023,10 @@ def main(argv=None):
     ap.add_argument("--spec", default="sim_s1_v5", choices=list(SIM_SPECS))
     ap.add_argument("--real-eval", action="store_true",
                     help="realistic lab evaluation visuals (env_preset=real_lab, real can colors/rubber/rim, camera_look)")
+    ap.add_argument("--real-slip", action="store_true",
+                    help="sim_s1_v7 calibrated push & rail contact slip (NetResearch 884c3c1 hexa_push_motion.json)")
+    ap.add_argument("--real-capture", action="store_true",
+                    help="use live_fsm SafetyTrackerV2 + reader.cip + capture_vote/cip_hist instead of sim.can_in_pusher GT")
     ap.add_argument("--netresearch", default=os.environ.get("NETRESEARCH_ROOT", str(HEXAPUSH.parent / "NetResearch")))
     ap.add_argument("--can-guard", action="store_true", help="homing players behind robot.can_guard")
     ap.add_argument("--out", default=None, help="append one JSON row per family and player (with per-episode rows)")
