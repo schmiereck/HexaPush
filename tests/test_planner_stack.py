@@ -470,9 +470,15 @@ def test_e2_carrying_uses_arc_instead_of_turn():
     from robot.planner.contracts import ARC_LEFT, ARC_RIGHT
     c = Compass()
     st = _st(pose=(0.0, 0.0, 0.0))
-    assert c.step(Subgoal(np.array([0.1, 0.3]), tol_pos_m=0.0, carrying=True), st) == ARC_LEFT
-    assert c.step(Subgoal(np.array([0.1, -0.3]), tol_pos_m=0.0, carrying=True), st) == ARC_RIGHT
+    # Moderate angles stay on smooth ARC; larger errors (>32 deg left / >42 deg right) pivot with crisp TURN (vh7 L1)
+    assert c.step(Subgoal(np.array([0.3, 0.12]), tol_pos_m=0.0, carrying=True), st) == ARC_LEFT
+    assert c.step(Subgoal(np.array([0.3, -0.15]), tol_pos_m=0.0, carrying=True), st) == ARC_RIGHT
+    assert c.step(Subgoal(np.array([0.1, 0.3]), tol_pos_m=0.0, carrying=True), st) == TURN_LEFT
+    assert c.step(Subgoal(np.array([0.1, -0.3]), tol_pos_m=0.0, carrying=True), st) == TURN_RIGHT
     assert c.step(Subgoal(np.array([0.3, 0.0]), tol_pos_m=0.0, carrying=True), st) == FORWARD
+    # Heading into +y rail at y=+0.28: counter-steer away with TURN already at b=+25 deg instead of sliding along rail
+    st_rail = _st(pose=(0.0, 0.28, math.radians(150.0)))
+    assert c.step(Subgoal(np.array([0.30, 0.14]), tol_pos_m=0.0, carrying=True), st_rail) == TURN_LEFT
 
 
 def test_remote_pose_tracks_carried_and_moved_cans():

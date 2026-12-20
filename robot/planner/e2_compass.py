@@ -30,6 +30,12 @@ class CompassParams:
     # if a close target requires tighter curvature than ARC can achieve, turn on the spot instead of orbiting past it.
     arc_radius_left_m: float = 0.35
     arc_radius_right_m: float = 0.22
+    # Real carrying asymmetry (NetResearch 884c3c1, live vh7 L1): ARC_L with can stalls 51% (+1.95 deg) and ARC_R
+    # stalls 25% (-5.45 deg); against a side rail ARC stalls 64-98%. Switch to crisp TURN earlier so pushed cans
+    # steer back toward the goal centre instead of sliding along the rail.
+    carry_turn_left_deg: float = 32.0
+    carry_turn_right_deg: float = 42.0
+    carry_rail_turn_deg: float = 18.0
     pan_max_deg: float = 45.0      # look by panning only this far; beyond, turn the body
     pan_step_deg: float = 15.0
     look_head: bool = False        # True: pan the head (v17t bearings are camera-relative under pan: off by default)
@@ -89,7 +95,11 @@ class Compass:
         if sg.carrying:
             if abs(b) <= p.arc_deg:
                 return FORWARD
-            if abs(b) <= 75.0:
+            y, th = float(st.pose_xy_yaw[1]), float(st.pose_xy_yaw[2])
+            # Pushing into a side rail (|y| > 0.20, heading toward rail): counter-steer back into table with TURN
+            into_rail = (y > 0.20 and math.sin(th) > 0.15) or (y < -0.20 and math.sin(th) < -0.15)
+            lim = p.carry_rail_turn_deg if into_rail else (p.carry_turn_left_deg if b > 0 else p.carry_turn_right_deg)
+            if abs(b) <= lim:
                 return ARC_LEFT if b > 0 else ARC_RIGHT
             return TURN_LEFT if b > 0 else TURN_RIGHT
         if abs(b) > p.turn_deg:
