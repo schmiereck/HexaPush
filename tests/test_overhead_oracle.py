@@ -599,3 +599,25 @@ def test_head_marker_with_cable_over_its_corner_is_found():
     r = _detect_aruco_robot(g.warp_bev(cv2.imread(str(f))), g)
     assert r is not None and 2 in r["marker_ids"]
     assert abs(r["head_pose"][0] - 0.33) < 0.03 and abs(r["head_pose"][1] - 0.07) < 0.03
+
+
+def test_can_split_by_thin_cable_is_bridged() -> None:
+    """Live 2026-12-21: das Versorgungskabel des Roboters liegt quer ueber dem roten Deckel und zerteilt ihn in
+    Teilflaechen < 3000 mm^2 -> Rot fehlte dauerhaft. Die Kabel-Bruecke (7x7-Closing, nur wenn die Farbe sonst
+    keinen Kandidaten hat) fuegt die Teile wieder zu einer Dose zusammen; ein duenner roter Streifen bleibt verworfen."""
+    calib = OverheadCalib(camera_height_m=100.0)
+    geom = TableGeometry(calib)
+    bev = np.full((BEV_H, BEV_W, 3), (110, 145, 175), dtype=np.uint8)
+    u_c, v_c = geom.world_to_bev_px(0.40, -0.16, height_m=CAN_H_M)
+    c = (int(round(u_c)), int(round(v_c)))
+    cv2.circle(bev, c, 40, (40, 50, 200), -1)
+    # dunkles Kabel (8 mm) diagonal durch den Deckel, dazu ein zweites quer -> 4 Teilflaechen je < 3000 mm^2
+    cv2.line(bev, (c[0] - 60, c[1] - 50), (c[0] + 60, c[1] + 50), (60, 60, 60), 8)
+    cv2.line(bev, (c[0] - 60, c[1] + 50), (c[0] + 60, c[1] - 50), (60, 60, 60), 8)
+    # duenner roter Streifen (Werkzeug/Kabel) weit weg: darf nicht als Dose erscheinen
+    u_s, v_s = geom.world_to_bev_px(-0.40, 0.20, height_m=CAN_H_M)
+    cv2.line(bev, (int(u_s) - 120, int(v_s)), (int(u_s) + 120, int(v_s)), (40, 50, 200), 6)
+
+    reds = detect_can_candidates_bev(bev, geom)["red"]
+    assert len(reds) == 1
+    assert math.hypot(reds[0]["x_m"] - 0.40, reds[0]["y_m"] + 0.16) < 0.03

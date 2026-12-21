@@ -481,6 +481,14 @@ def _find_can_candidates(
         clean_pocket = cv2.morphologyEx(clean_pocket, cv2.MORPH_CLOSE, k_close3)
         cnts_pocket, _ = cv2.findContours(clean_pocket, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cands.extend(_collect(cnts_pocket, pocket_only=True))
+    if not any(not d.get("in_pusher_pocket") for d in cands):
+        # Kabel-Bruecke: ein duennes Kabel quer ueber dem Deckel zerteilt die Dose in 2..3 Teilflaechen < 3000 mm^2.
+        # Ein 7x7-Closing (14 mm) fuegt sie wieder zusammen; danach gelten dieselben Formkriterien wie oben.
+        k_close7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        clean_bridge = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close7)
+        clean_bridge = cv2.morphologyEx(clean_bridge, cv2.MORPH_OPEN, k_open5)
+        cnts_bridge, _ = cv2.findContours(clean_bridge, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cands.extend(d for d in _collect(cnts_bridge, pocket_only=False) if not d["in_pusher_pocket"])
 
     cands.sort(key=lambda d: d["conf"], reverse=True)
 
