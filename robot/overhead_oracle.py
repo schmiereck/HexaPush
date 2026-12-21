@@ -600,6 +600,11 @@ def detect_can_candidates_bev(
             )
             | ((L >= 175) & (a <= 113) & (b >= 140) & (H >= 28) & (H <= 54) & (S >= 36) & (g_minus_r >= 12))
             | ((L >= 210) & (a <= 120) & (b >= 152) & (H >= 27) & (H <= 54) & (S >= 42) & (g_minus_r >= -3))
+            # Blasser Gelb-Deckel im Fensterlicht (2026-12-21): H springt von Bild zu Bild 49..72 (Gelbgruen), bleibt
+            # aber bei a = 106..112, S = 43..64, G-R = +28..+39. Der Mintgruen-Deckel liegt bei a = 84..90, S >= 100,
+            # G-R >= 80; Holz/Bande haben G-R < 12 -> a >= 104, S <= 85 und G-R 18..55 trennen sicher.
+            | ((L >= 150) & (a >= 104) & (b >= 132) & (H >= 28) & (H <= 76) & (S >= 36) & (S <= 85)
+               & (g_minus_r >= 18) & (g_minus_r <= 55))
         )
     ).astype(np.uint8) * 255
 
@@ -650,13 +655,24 @@ def detect_can_candidates_bev(
     res["yellow"] = _find_can_candidates(mask_yellow, scale, geom, pusher_pose=pusher_pose, robot_footprint=eff_footprint)
     res["green"] = _find_can_candidates(green_core, scale, geom, pusher_pose=pusher_pose, robot_footprint=eff_footprint)
 
-    # Symmetrische Gelb/Gruen-Entflechtung nach Flaeche (verhindert, dass ein kleiner Rand-Saum die echte Dose ausstanzt)
+    # Symmetrische Gelb/Gruen-Entflechtung: ueberlappen sich ein Gelb- und ein Gruen-Kandidat (< 45 mm), entscheidet die
+    # Farbe der Dose (Median a* um den Mittelpunkt des groesseren Flecks: Mintgruen-Deckel a = 84..90, Gelb a >= 104).
+    # Die reine Flaechenregel liess den blassen Gelb-Deckel im Fensterlicht (H 55..72) jedes 2. Bild an Gruen verlieren
+    # (2026-12-21); ein kleiner Rand-Saum der anderen Farbe stanzt die echte Dose weiterhin nicht aus.
+    def _can_is_yellow(cy: dict[str, Any], cg: dict[str, Any]) -> bool:
+        big = cy if cy["area_mm2"] >= cg["area_mm2"] else cg
+        u_s, v_s = int(round(big["u_mm"] / scale)), int(round(big["v_mm"] / scale))
+        r_s = 8
+        patch = a[max(0, v_s - r_s): v_s + r_s + 1, max(0, u_s - r_s): u_s + r_s + 1]
+        if patch.size == 0:
+            return cy["area_mm2"] >= cg["area_mm2"]
+        return float(np.median(patch)) >= 101.0
+
     if res["yellow"] and res["green"]:
         keep_y: list[dict[str, Any]] = []
         for cy in res["yellow"]:
             dominated_by_green = any(
-                math.hypot(cy["u_mm"] - cg["u_mm"], cy["v_mm"] - cg["v_mm"]) < 45.0
-                and cg["area_mm2"] > cy["area_mm2"]
+                math.hypot(cy["u_mm"] - cg["u_mm"], cy["v_mm"] - cg["v_mm"]) < 45.0 and not _can_is_yellow(cy, cg)
                 for cg in res["green"]
             )
             if not dominated_by_green:
@@ -664,8 +680,7 @@ def detect_can_candidates_bev(
         keep_g: list[dict[str, Any]] = []
         for cg in res["green"]:
             dominated_by_yellow = any(
-                math.hypot(cg["u_mm"] - cy["u_mm"], cg["v_mm"] - cy["v_mm"]) < 45.0
-                and cy["area_mm2"] >= cg["area_mm2"]
+                math.hypot(cg["u_mm"] - cy["u_mm"], cg["v_mm"] - cy["v_mm"]) < 45.0 and _can_is_yellow(cy, cg)
                 for cy in keep_y
             )
             if not dominated_by_yellow:
@@ -1290,6 +1305,7 @@ class OracleTracker:
         confirm_frames: int = 2,
         can_gate_m: float = 0.08,
         can_track_timeout_s: float = 4.0,
+        can_hold_s: float = 0.5,
     ):
         self.target_can_id = int(target_can_id)
         self.bump_thresh_m = float(bump_thresh_m)
@@ -1297,10 +1313,12 @@ class OracleTracker:
         self.confirm_frames = max(1, int(confirm_frames))
         self.can_gate_m = float(can_gate_m)
         self.can_track_timeout_s = float(can_track_timeout_s)
+        self.can_hold_s = float(can_hold_s)
         self.prev_cans: dict[str, tuple[float, float]] = {}
         self.ref_cans: dict[str, tuple[float, float]] = {}
         self.can_tracks: dict[str, tuple[float, float, float]] = {}
         self.can_rel_tracks: dict[str, tuple[float, float]] = {}
+        self.can_last_cand: dict[str, dict[str, Any]] = {}
         self.bump_streaks: dict[str, int] = {}
         self.prev_robot: tuple[float, float] | None = None
         self.last_valid_body: dict[str, Any] | None = None
@@ -1312,6 +1330,7 @@ class OracleTracker:
         self.ref_cans.clear()
         self.can_tracks.clear()
         self.can_rel_tracks.clear()
+        self.can_last_cand.clear()
         self.bump_streaks.clear()
         self.prev_robot = None
         self.last_valid_body = None
@@ -1327,12 +1346,31 @@ class OracleTracker:
     ) -> None:
         wx, wy = float(cand["x_m"]), float(cand["y_m"])
         self.can_tracks[name] = (wx, wy, ts)
+        self.can_last_cand[name] = cand
         if body_pose is not None:
             rx, ry = to_robot_frame((wx, wy), body_pose[0], body_pose[1])
             if (0.090 <= rx <= 0.24) and (abs(ry) <= 0.10):
                 self.can_rel_tracks[name] = (rx, ry)
             elif rx < 0.06 or rx > 0.28 or abs(ry) > 0.14:
                 self.can_rel_tracks.pop(name, None)
+
+    def _held_can(
+        self,
+        name: str,
+        ts: float,
+        body_pose: tuple[tuple[float, float], float] | None,
+    ) -> dict[str, Any] | None:
+        track = self.can_tracks.get(name)
+        if track is None or self.can_hold_s <= 0.0 or not (0.0 <= ts - track[2] <= self.can_hold_s):
+            return None
+        hx, hy = float(track[0]), float(track[1])
+        rel_prev = self.can_rel_tracks.get(name)
+        if rel_prev is not None and body_pose is not None:
+            hx, hy = from_robot_frame(rel_prev, body_pose[0], body_pose[1])
+        held = dict(self.can_last_cand.get(name) or {})
+        held.update({"x_m": float(hx), "y_m": float(hy), "held": True})
+        held.setdefault("conf", 0.0)
+        return held
 
     def select_gated_cans(
         self,
@@ -1365,7 +1403,10 @@ class OracleTracker:
             else:
                 cands = raw_cands
             if not cands:
-                selected[name] = None
+                # Kurzes Farb-Flackern (2026-12-21, Gelb im Fensterlicht jedes 2. Bild weg): ohne jeden Kandidaten bleibt
+                # die Dose bis `can_hold_s` nach der letzten echten Sichtung an ihrem Track-Punkt (bzw. mitgedreht im
+                # Schieber) stehen. Mehrdeutigkeit und Gate-Verletzungen melden weiterhin sofort `None`.
+                selected[name] = self._held_can(name, ts, body_pose)
                 continue
             track = self.can_tracks.get(name)
             rel_prev = self.can_rel_tracks.get(name)

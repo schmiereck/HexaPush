@@ -621,3 +621,42 @@ def test_can_split_by_thin_cable_is_bridged() -> None:
     reds = detect_can_candidates_bev(bev, geom)["red"]
     assert len(reds) == 1
     assert math.hypot(reds[0]["x_m"] - 0.40, reds[0]["y_m"] + 0.16) < 0.03
+
+
+def test_pale_yellow_lid_in_window_light_is_yellow_not_green() -> None:
+    """Live 2026-12-21: im Fensterlicht liest der Gelb-Deckel jedes 2. Bild H ~ 63..67 (Gelbgruen, a ~ 108), fiel aus der
+    Gelb-Maske und wurde als zweite gruene Dose gezaehlt. Gelb muss ihn behalten, die echte Mintgruen-Dose bleibt Gruen."""
+    calib = OverheadCalib(camera_height_m=100.0)
+    geom = TableGeometry(calib)
+    bev = np.full((BEV_H, BEV_W, 3), (110, 145, 175), dtype=np.uint8)
+    u_y, v_y = geom.world_to_bev_px(0.35, 0.25, height_m=CAN_H_M)
+    cv2.circle(bev, (int(round(u_y)), int(round(v_y))), 38, (150, 181, 140), -1)   # Lab a 108, HSV H 67 S 58
+    u_g, v_g = geom.world_to_bev_px(-0.37, -0.23, height_m=CAN_H_M)
+    cv2.circle(bev, (int(round(u_g)), int(round(v_g))), 38, (110, 200, 100), -1)   # Mintgruen: a 80, S 127
+
+    res = detect_can_candidates_bev(bev, geom)
+    assert len(res["yellow"]) == 1
+    assert math.hypot(res["yellow"][0]["x_m"] - 0.35, res["yellow"][0]["y_m"] - 0.25) < 0.03
+    assert len(res["green"]) == 1
+    assert math.hypot(res["green"][0]["x_m"] + 0.37, res["green"][0]["y_m"] + 0.23) < 0.03
+
+
+def test_can_flicker_is_held_briefly_then_dropped() -> None:
+    """Fehlt eine Farbe fuer einzelne Bilder ganz, bleibt die Dose bis `can_hold_s` an ihrem letzten Punkt; danach None.
+    Mehrdeutigkeit wird dagegen nicht ueberbrueckt."""
+    tracker = OracleTracker(target_can_id=0, can_hold_s=0.5)
+    cand = {"x_m": 0.35, "y_m": 0.25, "conf": 0.9, "area_mm2": 5000.0, "u_mm": 0.0, "v_mm": 0.0}
+    sel = tracker.select_gated_cans({"yellow": [cand]}, timestamp=10.0)
+    assert sel["yellow"] is not None and not sel["yellow"].get("held")
+    sel = tracker.select_gated_cans({"yellow": []}, timestamp=10.25)
+    assert sel["yellow"] is not None and sel["yellow"]["held"]
+    assert (sel["yellow"]["x_m"], sel["yellow"]["y_m"]) == (0.35, 0.25)
+    sel = tracker.select_gated_cans({"yellow": []}, timestamp=10.45)
+    assert sel["yellow"] is not None
+    sel = tracker.select_gated_cans({"yellow": []}, timestamp=10.6)
+    assert sel["yellow"] is None
+    # Wiedererfassung nach der Haltezeit, dann zwei gleich starke Kandidaten im Gate -> sofort None (kein Halten)
+    tracker.select_gated_cans({"yellow": [cand]}, timestamp=11.0)
+    left, right = dict(cand, x_m=0.33), dict(cand, x_m=0.37)
+    sel = tracker.select_gated_cans({"yellow": [left, right]}, timestamp=11.1)
+    assert sel["yellow"] is None
