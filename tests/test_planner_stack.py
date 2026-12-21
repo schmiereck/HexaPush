@@ -698,3 +698,61 @@ def test_remote_pose_gates_panned_can_updates_on_yaw_uncertainty():
                                      "cans_world_xy": cans0, "can_age_steps": np.array([2, 2, 2, 2])})
     rp.observe(pos, vis, pan=30.0, tilt=-3.0)
     assert rp.fixes == 2 and np.allclose(rp.cans_world()[0], [0.60, 0.20])
+
+
+def test_vh8_remote_pose_blocks_fov_impossible_chassis_blend_and_color_swap_ghosts():
+    """Live vh8 L1/L3 fix: RemotePose rejects out-of-FOV (+92/-146 deg) and panned close (<0.22 m) hallucinations,
+    replaces directly on big jumps (>0.22 m) instead of alpha-blending through the robot chassis, clears overlapping
+    ghosts on set_carried, and prevents color-swap flickers from stacking an immortal ghost on top of a seen can."""
+    from robot.planner.e3a_remote import RemotePose
+    rp = RemotePose(pan_max=65.0, clear_misses=6)
+    cov_ok = np.diag([0.04 ** 2, 0.04 ** 2, math.radians(8.0) ** 2])
+    rp.update({"pose_valid": True}, {"pose_xy_yaw": np.zeros(3), "cov_pose": cov_ok,
+                                     "cans_world_xy": np.full((4, 2), np.nan), "can_age_steps": np.full(4, 10 ** 6)})
+
+    # 1) Reject out-of-FOV side/rear hallucinations (vh8 L3 t=32: +92 deg; L1 t=107: -146 deg) and panned close (<0.22 m)
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[2], vis[2] = (0.0, 0.13), 0.70            # +90 deg side hallucination at pan=0
+    rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    assert not bool(rp.cans_known()[2])
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[3], vis[3] = (0.10, -0.05), 0.65          # close pusher hallucination while panned +15 deg (vh8 L3 t=46)
+    rp.observe(pos, vis, pan=15.0, tilt=-3.0)
+    assert not bool(rp.cans_known()[3])
+
+    # 2) Big jump (>0.22 m) replaces directly instead of alpha-blending through the robot chassis (vh8 L3 t=55)
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[2], vis[2] = (0.25, 0.02), 0.95
+    rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    assert np.allclose(rp.cans_world()[2], [0.25, 0.02])
+    rp.pose = np.array([0.43, 0.0, 0.0])          # old c2 is now behind robot at (-0.18, +0.02)
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[2], vis[2] = (0.14, 0.05), 0.95           # new sighting at (+0.14, +0.05) -> jump=0.32 m > 0.22 m
+    rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    assert np.allclose(rp.cans_world()[2], [0.57, 0.05])    # jumped cleanly, NOT blended into chassis (+0.45, +0.04)!
+
+    # 3) Color-swap flicker onto a freshly seen can (vh8 L1 t=53..54) is blocked; genuine 3-frame swap still succeeds
+    rp.pose = np.zeros(3)
+    rp.clear_can(2)
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[3], vis[3] = (0.22, -0.03), 0.95
+    rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    for _ in range(2):                            # 2-frame color-swap flicker of c1 onto c3 (dist 3 cm < 7.5 cm)
+        pos, vis = np.zeros((6, 2)), np.zeros(6)
+        pos[1], vis[1] = (0.23, -0.01), 0.95
+        rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    assert bool(rp.cans_known()[3]) and not bool(rp.cans_known()[1])
+    # A 3rd consecutive sighting of c1 at the same spot clears the stale c3 and writes c1 cleanly
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[1], vis[1] = (0.23, -0.01), 0.95
+    rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    assert not bool(rp.cans_known()[3]) and bool(rp.cans_known()[1])
+
+    # 4) set_carried(k) clears overlapping foreign ghosts (<9 cm) while keeping real neighbor cans (>=12 cm, vh6 L4)
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[0], vis[0] = (0.16, 0.04), 0.95           # overlapping ghost 4.7 cm from carried pusher (+0.135, 0)
+    pos[2], vis[2] = (0.14, 0.12), 0.95           # real side neighbor 12 cm from carried pusher
+    rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    rp.set_carried(3)
+    assert bool(rp.cans_known()[3]) and not bool(rp.cans_known()[0]) and bool(rp.cans_known()[2])
+
