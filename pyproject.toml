@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hexapush"
+version = "0.3.0"
+description = "RaspClaws HexaPush arena simulation, planner stack, and fast State-RL environment"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "mujoco",
+]
+
+[tool.setuptools.packages.find]
+include = ["sim*", "robot*", "bench*", "tools*"]

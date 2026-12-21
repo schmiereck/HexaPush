@@ -196,6 +196,7 @@ class SimConfig:
     goal_depth: float = 0.07             # Torzone: Dosenmitte <= so weit vor der Torbande ...
     width: int = 640
     height: int = 480
+    render: bool = True                  # False: pure MuJoCo physics without Renderer/retina (fast state-only RL)
 
 
 def goal_geoms(look=None, tint=(1.0, 1.0, 1.0)) -> str:
@@ -722,7 +723,9 @@ class HexaPushSim:
         self.data = mujoco.MjData(self.model)
         if self.renderer is not None:
             self.renderer.close()
-        self.renderer = mujoco.Renderer(self.model, self.cfg.height, self.cfg.width)
+            self.renderer = None
+        if self.cfg.render:
+            self.renderer = mujoco.Renderer(self.model, self.cfg.height, self.cfg.width)
         m = self.model
         self.cam = m.camera("eye").id
         self.j = {n: m.joint(n).qposadr[0] for n in ("rx", "ry", "ryaw")}
@@ -885,6 +888,31 @@ class HexaPushSim:
 
     def _observe(self, prev_action: int) -> dict:
         self._last_a = int(prev_action)
+        if not self.cfg.render:
+            from .safety_detector import BIT_CAN_IN_PUSHER, BIT_WALL_NEAR
+            x, y, yaw = self.robot_pose()
+            c, s = math.cos(yaw), math.sin(yaw)
+            # Ray distance along body +x axis to table walls (x=+-TABLE_X, y=+-TABLE_Y)
+            ts = []
+            if abs(c) > 1e-6:
+                t = ((TABLE_X if c > 0 else -TABLE_X) - x) / c
+                if t >= 0:
+                    ts.append(t)
+            if abs(s) > 1e-6:
+                t = ((TABLE_Y if s > 0 else -TABLE_Y) - y) / s
+                if t >= 0:
+                    ts.append(t)
+            front_d = min(ts) if ts else 1.5
+            cip_any = bool(self.can_in_pusher().any())
+            bits = 0
+            if cip_any:
+                bits |= (1 << BIT_CAN_IN_PUSHER)
+            # Mirrors safety_v2 wall_near: fires close to a wall when no can occupies the pusher pocket
+            if front_d < 0.20 and not cip_any:
+                bits |= (1 << BIT_WALL_NEAR)
+            return {"fovea_rgb": None, "periph_rgb": None, "head_pan_deg": np.float32(self.pan),
+                    "head_tilt_deg": np.float32(self.tilt), "task_id": self.task_id, "safety_bits": bits,
+                    "safety_diag": {"front_wall_dist_m": front_d}, "safety_raw": bits, "timestamp_sec": self.time_sec}
         img = self.render_rgb()
         if self.cfg.rand.stale_p > 0 and self.rng.random() < self.cfg.rand.stale_p:
             img = np.zeros_like(img)

@@ -307,7 +307,8 @@ def setup(sim, sc):
 _W = {}
 
 
-def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_scale=None, spec="sim_s1_v5"):
+def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_scale=None, spec="sim_s1_v5",
+          rl_weights=None):
     import inspect
     import torch
     torch.set_num_threads(threads)
@@ -328,6 +329,8 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_sca
     _W["e3a_yaw_var_scale"] = None if e3a_yaw_var_scale is None else float(e3a_yaw_var_scale)
     _W["h1_net"] = None
     _W["h1_pan_max"] = 7.5
+    _W["rl_weights"] = rl_weights
+    _W["rl_net"] = None
     _W["netresearch"] = netresearch
 
 
@@ -601,13 +604,24 @@ class _Stack:
             ep.look_home_face = False
         if "_tol" in self.variant:                     # e.g. _tol8: home_face tolerance in degrees
             ep.home_tol_deg = float(self.variant.split("_tol")[1].split("_")[0])
-        ex = SingleCanToGoal(self.task, ep, push_to_goal=push_to_goal)
-        if phase:
-            ex.phase = phase
-        veto = Veto(VetoParams(leg_x=0, corr_x=0, sweep_m=0, sweep_front_m=0, stall_n=10**9)) \
-            if "_noe1" in self.variant else None
-        compass = Compass(CompassParams(look_head=headlook))
-        self.stack = PlannerStack(ex, pf, compass=compass, veto=veto, fix_pan_max_deg=pan_eff)
+        if "_rl" in self.variant:
+            from robot.planner.rl_push import RLPushStack, load_rl_checkpoint
+            rl_net = _W.get("rl_net")
+            if rl_net is None:
+                rw = _W.get("rl_weights")
+                assert rw, "stack*_rl player requires --rl-weights <path.pt>"
+                rl_net, _ = load_rl_checkpoint(rw)
+                _W["rl_net"] = rl_net
+            self.stack = RLPushStack(rl_net, self.task, pf, fix_pan_max_deg=pan_eff, look_head=headlook)
+            ex = self.stack.expert
+        else:
+            ex = SingleCanToGoal(self.task, ep, push_to_goal=push_to_goal)
+            if phase:
+                ex.phase = phase
+            veto = Veto(VetoParams(leg_x=0, corr_x=0, sweep_m=0, sweep_front_m=0, stall_n=10**9)) \
+                if "_noe1" in self.variant else None
+            compass = Compass(CompassParams(look_head=headlook))
+            self.stack = PlannerStack(ex, pf, compass=compass, veto=veto, fix_pan_max_deg=pan_eff)
         self._cip_hist.clear()
         self._px_hist.clear()
         self._head_hist.clear()
@@ -662,6 +676,10 @@ class _Stack:
         else:
             cip = self.sim.can_in_pusher()
             cs = CaptureState(pixel_target_in_pusher=bool(cip[tc]), pixel_any_in_pusher=bool(cip.any()))
+        from robot.planner.rl_push import RLPushStack
+        if isinstance(self.stack, RLPushStack):
+            return self.stack.step(pos, vis, float(obs["head_pan_deg"]), cs, float(obs["head_tilt_deg"]),
+                                   safety_bits=int(obs["safety_bits"]))
         return self.stack.step(pos, vis, float(obs["head_pan_deg"]), cs, float(obs["head_tilt_deg"]))
 
     def move(self, a, cycles):
@@ -976,7 +994,7 @@ def evaluate(a):
     from multiprocessing import Pool
     res = []
     init = (a.encoder, a.seed, a.threads, a.netresearch, getattr(a, "e3a_weights", None),
-            getattr(a, "e3a_yaw_var_scale", None), a.spec)
+            getattr(a, "e3a_yaw_var_scale", None), a.spec, getattr(a, "rl_weights", None))
     full_steps = getattr(a, "full_steps", None)
     real_slip = bool(getattr(a, "real_slip", False))
     real_capture = bool(getattr(a, "real_capture", False))
@@ -1013,6 +1031,7 @@ def main(argv=None):
                     help="homing/full_trip players (h0 or stack[gt][_h1|_b1|_b1u])")
     ap.add_argument("--encoder", default="v8live")
     ap.add_argument("--e3a-weights", default=None, help="optional path to E3aH1 weights (.pt) for stack_h1")
+    ap.add_argument("--rl-weights", default=None, help="optional path to RL Push-Skill weights (.pt) for stack*_rl")
     ap.add_argument("--e3a-yaw-var-scale", type=float, default=None,
                     help="optional yaw variance scale for E3aH1/H2 (None = NetResearch default)")
     ap.add_argument("--seed", type=int, default=0)

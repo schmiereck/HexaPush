@@ -10,6 +10,7 @@ Die eigentlichen Forschungs- und Algorithmus-Kerne bleiben sauber getrennt in:
 
 | Ordner | Eigentümer / Ausführung | Zweck |
 | :--- | :--- | :--- |
+| [STAND.md](file:///C:/Users/thomas/Projekte/HexaPush/STAND.md) | Gemeinsam | Aktueller Projektstand, Benchmark-Baseline & nächste Ausbaustufe (`RL-Push-Skill`) |
 | [spec/](file:///C:/Users/thomas/Projekte/HexaPush/spec/SPEC.md) | Gemeinsam (Abstimmung per ACC) | Versionierte Spiel-, Maß-, Retina-, Aktions-, Port- und Daten-Spezifikation (`SPEC.md`) |
 | [sim/](file:///C:/Users/thomas/Projekte/HexaPush/sim/README.md) | Gemeinsam (ausdrücklich vom Nutzer freigegeben) | Neutrale MuJoCo-Szene + identische `48×48`-Fovea & `16×16`-Peripherie |
 | [robot/](file:///C:/Users/thomas/Projekte/HexaPush/robot/README.md) | ProveNet | Adeept RaspClaws Hardware-Anbindung (`TCP 10223` + `ZMQ 5555`), S0-Teleop/Datenlogger & Live-Runner |

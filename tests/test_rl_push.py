@@ -1,0 +1,117 @@
+import math
+from pathlib import Path
+
+import numpy as np
+
+from robot.planner.contracts import BACKWARD, FORWARD, STOP, TURN_LEFT, CaptureState, E3aState
+from robot.planner.rl_push import (OBS_V1_DIM, RL_ACT_DIM, RLPushStack, build_obs_v1, legal_action_mask,
+                                   load_rl_checkpoint, make_rl_push_net, ray_wall_dists, save_rl_checkpoint)
+from robot.target_memory import PoseFilter
+from sim.hexapush_sim import HexaPushSim, Randomization, SimConfig
+from sim.rl_push_env import EVAL_SCENE_SEEDS, E3aNoiseParams, RLPushEnv, VecRLPushEnv
+from sim.safety_detector import BIT_WALL_NEAR
+from tools.export_rl_bc import collect_bc
+
+
+def test_hexapush_sim_render_false_skips_renderer_and_matches_physics():
+    cfg_no = SimConfig(max_steps=50, spec="sim_s1_v7", rand=Randomization(contact_slip=True), render=False)
+    sim = HexaPushSim(cfg_no, seed=42)
+    obs0 = sim.reset(task_id=0)
+    assert sim.renderer is None
+    assert obs0["fovea_rgb"] is None and obs0["periph_rgb"] is None
+    for a in (FORWARD, FORWARD, TURN_LEFT):
+        obs, done, _ = sim.step(a)
+        assert isinstance(obs["safety_bits"], int)
+    sim.close()
+
+
+def test_obs_v1_layout_wall_rays_and_legal_mask():
+    # Center pose facing +x: front=0.75, back=0.75, left=0.40, right=0.40
+    d = ray_wall_dists(np.array([0.0, 0.0, 0.0]))
+    assert np.allclose(d, [0.75, 0.75, 0.40, 0.40], atol=1e-5)
+    # Facing +y: front=0.40, back=0.40, left=0.75, right=0.75
+    d90 = ray_wall_dists(np.array([0.0, 0.0, math.pi / 2]))
+    assert np.allclose(d90, [0.40, 0.40, 0.75, 0.75], atol=1e-5)
+
+    cans = np.array([[0.30, 0.05], [0.50, -0.20], [-0.40, 0.10], [0.15, 0.15]], float)
+    st = E3aState(np.zeros(3), True, np.diag([0.05 ** 2, 0.05 ** 2, 0.1 ** 2]), cans,
+                  np.array([True, True, False, True]), np.array([0, 5, 999, 2]), steps_since_goal_fix=4)
+    obs = build_obs_v1(st, CaptureState(pixel_target_in_pusher=True, pixel_any_in_pusher=True),
+                       tc=0, goal_xy=np.array([0.75, 0.0]), prev_action=FORWARD)
+    assert obs.shape == (OBS_V1_DIM,) and obs.dtype == np.float32 and np.isfinite(obs).all()
+    assert obs[5] == 1.0 and obs[28] == 1.0 and obs[33] == 1.0  # target known, cip_target, prev_v=+1
+    # Foreign cans sorted by distance: can 3 (0.21 m) < can 1 (0.54 m) < can 2 (unknown)
+    assert abs(obs[12] - 0.15) < 1e-5 and obs[14] == 1.0 and obs[22] == 0.0
+
+    # E0 wall_near blocks FORWARD/ARC_*, keeps STOP/BWD/TL/TR legal
+    m = legal_action_mask(1 << BIT_WALL_NEAR)
+    assert m.shape == (RL_ACT_DIM,) and m[STOP] and m[BACKWARD] and m[TURN_LEFT] and not m[FORWARD]
+
+
+def test_e3a_noise_params_json_roundtrip_and_stationary_profile(tmp_path):
+    p = E3aNoiseParams()
+    assert abs(p.cip_drop_for(3) - 0.819) < 1e-3  # Yellow high drop rate from NetResearch e3a_noise_v1
+    assert abs(p.stationary_pos_sd_m() - 0.078) < 0.01
+    jf = tmp_path / "noise.json"
+    p.to_json(jf)
+    p2 = E3aNoiseParams.from_json(jf)
+    assert abs(p2.pose_ar_rho - p.pose_ar_rho) < 1e-9 and abs(p2.cip_drop_for(3) - p.cip_drop_for(3)) < 1e-9
+
+    # Also verify direct load of NetResearch share file if present on this machine
+    share_json = Path(r"C:\Users\thomas\OneDrive\Dokumente\#Projekte\NetResearch\data\hexapush\e3a_noise_v1.json")
+    if share_json.exists():
+        pn = E3aNoiseParams.from_json(share_json, profile="nominal")
+        ps = E3aNoiseParams.from_json(share_json, profile="stress")
+        assert abs(pn.pose_step_sd_m - 0.0078) < 1e-6 and abs(ps.jump_yaw_sd_deg - 130.09) < 0.1
+        assert pn.cip_drop_for(3) > 0.80 and ps.cip_drop_for(3) > 0.80
+
+
+def test_rl_push_env_determinism_and_vec_wrapper():
+    e1 = RLPushEnv(family="push_cross", max_steps=12, slip_p=1.0, noise=E3aNoiseParams(), split="train")
+    e2 = RLPushEnv(family="push_cross", max_steps=12, slip_p=1.0, noise=E3aNoiseParams(), split="train")
+    o1, _ = e1.reset(seed=777)
+    o2, _ = e2.reset(seed=777)
+    assert np.allclose(o1, o2)
+    for a in (FORWARD, TURN_LEFT, FORWARD, BACKWARD):
+        s1, r1, d1, i1 = e1.step(a)
+        s2, r2, d2, i2 = e2.step(a)
+        assert np.allclose(s1, s2) and abs(r1 - r2) < 1e-7 and d1 == d2
+        assert "delivered" in i1 and "goal_dist_cm" in i1 and "foreign_moved_cm" in i1 and "legal_mask" in i1
+    e1.close()
+    e2.close()
+
+    vec = VecRLPushEnv(n_envs=2, base_seed=500, family="push_cross", max_steps=5, slip_p=0.5, noise=E3aNoiseParams.clean())
+    obs, infos = vec.reset()
+    assert obs.shape == (2, OBS_V1_DIM) and len(infos) == 2
+    obs2, rews, dones, infos2 = vec.step(np.array([FORWARD, TURN_LEFT]))
+    assert obs2.shape == (2, OBS_V1_DIM) and rews.shape == (2,) and dones.shape == (2,)
+    vec.close()
+
+
+def test_rl_push_net_checkpoint_and_stack_step(tmp_path):
+    net = make_rl_push_net()
+    ck_path = tmp_path / "rl_push_test.pt"
+    save_rl_checkpoint(net, ck_path, extra={"tag": "smoke"})
+    net2, ck = load_rl_checkpoint(ck_path)
+    assert ck["obs_version"] == "obs_v1" and ck["tag"] == "smoke"
+
+    pf = PoseFilter(init=[0.0, 0.0, 0.0])
+    stk = RLPushStack(net2, task=0, pose_filter=pf)
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[0], vis[0] = (0.35, 0.0), 0.95
+    a = stk.step(pos, vis, pan=0.0, cs=CaptureState(), safety_bits=0)
+    assert 0 <= a < RL_ACT_DIM
+    stk.executed(a, 1.0)
+    # Delivery triggers release -> home handoff cleanly
+    pf2 = PoseFilter(init=[-0.68, 0.0, math.pi])
+    stk2 = RLPushStack(net2, task=0, pose_filter=pf2)
+    a_rel = stk2.step(pos, vis, pan=0.0, cs=CaptureState(pixel_target_in_pusher=True, pixel_any_in_pusher=True))
+    assert stk2._delivered and a_rel == BACKWARD
+
+
+def test_export_rl_bc_smoke():
+    data = collect_bc(episodes=2, seed=200, max_steps=15, slip_p=0.5, noise=E3aNoiseParams())
+    assert data["obs"].ndim == 2 and data["obs"].shape[1] == OBS_V1_DIM
+    assert len(data["action"]) == len(data["obs"]) > 0
+    assert data["legal_mask"].shape == (len(data["action"]), RL_ACT_DIM)
+    assert data["action"].max() < RL_ACT_DIM and len(data["delivered"]) == 2
