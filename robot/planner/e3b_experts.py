@@ -505,6 +505,9 @@ class _Base:
             behind = fallback
         if behind is None:
             return None
+        # Exit align_behind once we actually reach the chosen staging point (fixes 55-step stalls when cand_ang > 70 deg)
+        if math.hypot(*(pos - behind)) <= p.wp_tol_m:
+            return None
         self.phase = "align_behind"
         self._align_steps += 1
         pt, _ = self._route(st, behind, list(range(4)))

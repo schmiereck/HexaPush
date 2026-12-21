@@ -756,3 +756,18 @@ def test_vh8_remote_pose_blocks_fov_impossible_chassis_blend_and_color_swap_ghos
     rp.set_carried(3)
     assert bool(rp.cans_known()[3]) and not bool(rp.cans_known()[0]) and bool(rp.cans_known()[2])
 
+
+def test_vh9s_l3_align_behind_arrival_exit():
+    """Live vh9s L3 fix: _align exits immediately once the robot physically arrives within wp_tol_m of a clipped
+    staging point instead of stalling for all 55 steps when cand_ang > behind_ok_deg (70 deg)."""
+    from robot.planner.e3b_experts import make_expert
+    ex = make_expert("push_goal", task=3)
+    cans_rail = [[0.5, 0.3], [-0.31, -0.34], [0.5, -0.3], [-0.5, 0.3]]
+    st_mid = _st(pose=(-0.10, -0.11, math.radians(-144.0)), cans=cans_rail)
+    sg_r = ex._align(st_mid, np.array([0.75, 0.0]))
+    assert sg_r is not None and sg_r.phase_tag == "align_behind"
+    # Standing within wp_tol_m (0.08 m) of clipped staging spot (-0.50, -0.22): exits cleanly!
+    st_arr = _st(pose=(-0.48, -0.20, 0.0), cans=cans_rail)
+    assert ex._align(st_arr, np.array([0.75, 0.0])) is None
+
+

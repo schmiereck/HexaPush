@@ -66,11 +66,14 @@ LIVE_SERIES = {
     "1797707370": "vb2", "1797707620": "vb2", "1797707842": "vb2", "1797709381": "vb2",
     "1797766700": "vh6", "1797766985": "vh6", "1797768332": "vh6", "1797768434": "vh6",
     "1797788159": "vh7", "1797789045": "vh7",
+    "1797840622": "vh8", "1797840900": "vh8", "1797841150": "vh8", "1797841417": "vh8",
+    "1797852121": "vh9s", "1797852370": "vh9s", "1797852616": "vh9s", "1797852892": "vh9s",
 }
 # Invalid live episodes excluded from e3a_stack_live export (do not pollute E3a training with bad-init / cable-snag runs)
 EXCLUDE_STAMPS = {
     "1797788466",  # vh7 L2: robot snagged on power cable + failed reset (30 cm off center)
     "1797788742",  # vh7 L3: lost reset started 51 cm off center (violates home-start prior)
+    "1797851474",  # vh9r L1: Pi WiFi drop / reboot right after, dyaw med 46 deg
 }
 
 
