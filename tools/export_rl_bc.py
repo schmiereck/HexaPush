@@ -37,7 +37,7 @@ def collect_bc(
     episodes: int = 200,
     seed: int = 100,
     family: str = "push_cross",
-    max_steps: int = 200,
+    max_steps: int = 240,
     slip_p: float = 0.7,
     noise: E3aNoiseParams | None = None,
     only_delivered: bool = False,
@@ -111,7 +111,7 @@ def main(argv=None):
     ap.add_argument("--episodes", type=int, default=400)
     ap.add_argument("--seed", type=int, default=100)
     ap.add_argument("--family", default="push_cross")
-    ap.add_argument("--max-steps", type=int, default=200)
+    ap.add_argument("--max-steps", type=int, default=240)
     ap.add_argument("--slip-p", type=float, default=0.7)
     ap.add_argument("--noise-json", default=None, help="Optional e3a_noise_v1.json path")
     ap.add_argument("--noise-profile", default="nominal", choices=["nominal", "stress", "clean"])

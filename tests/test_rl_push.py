@@ -57,12 +57,13 @@ def test_e3a_noise_params_json_roundtrip_and_stationary_profile(tmp_path):
     p2 = E3aNoiseParams.from_json(jf)
     assert abs(p2.pose_ar_rho - p.pose_ar_rho) < 1e-9 and abs(p2.cip_drop_for(3) - p.cip_drop_for(3)) < 1e-9
 
-    # Also verify direct load of NetResearch share file if present on this machine
-    share_json = Path(r"C:\Users\thomas\OneDrive\Dokumente\#Projekte\NetResearch\data\hexapush\e3a_noise_v1.json")
+    # Also verify direct load of NetResearch share v2 file if present on this machine
+    share_json = Path(r"C:\Users\thomas\OneDrive\Dokumente\#Projekte\NetResearch\data\hexapush\e3a_noise_v2.json")
     if share_json.exists():
         pn = E3aNoiseParams.from_json(share_json, profile="nominal")
         ps = E3aNoiseParams.from_json(share_json, profile="stress")
         assert abs(pn.pose_step_sd_m - 0.0078) < 1e-6 and abs(ps.jump_yaw_sd_deg - 130.09) < 0.1
+        assert abs(pn.can_meas_range_sd_m - 0.0338) < 1e-4 and abs(pn.can_meas_bearing_sd_deg - 7.35) < 0.1
         assert pn.cip_drop_for(3) > 0.80 and ps.cip_drop_for(3) > 0.80
 
 

@@ -34,15 +34,15 @@ _CAN_NAMES = ("R", "G", "B", "Y")
 
 @dataclass
 class E3aNoiseParams:
-    """Realistic E3a state-error model matching NetResearch `e3a_noise_v1.json` (317ba21, fitted on 69 live eps).
-    Defaults equal the `nominal` profile (`v18c@1 + H8all-s1` on `vh8 + vh9s`)."""
+    """Realistic E3a state-error model matching NetResearch `e3a_noise_v2.json` (fitted on 69 live eps).
+    Defaults equal the v2 `nominal` profile (`v18c@1 + H8all-s1` on `vh8 + vh9s`)."""
 
     # Slow-drifting AR(1) pose & yaw error (stationary initialized so rho=0.995 does not start artificially clean)
     pose_ar_rho: float = 0.995
     pose_step_sd_m: float = 0.0078       # stationary sd ~ 0.078 m/axis (live med 7.9 cm, p90 17.8 cm)
     yaw_ar_rho: float = 0.9363
     yaw_step_sd_deg: float = 4.109       # live med 8.0 deg, p90 23.0 deg
-    # Rare heavy-tail jumps (separate pos & yaw jump rates from e3a_noise_v1.json)
+    # Rare heavy-tail jumps (separate pos & yaw jump rates from e3a_noise_v2.json)
     jump_p_per_step: float = 0.0014
     jump_pos_p_per_step: float = 0.0
     jump_pos_sd_m: float = 0.0
@@ -53,12 +53,19 @@ class E3aNoiseParams:
     push_arc_scale_sd: float = 0.312
     free_arc_scale_mean: float = 0.778
     free_arc_scale_sd: float = 0.292
-    # Goal-fix anchor pull: 0.0 by default because e3a_noise_v1.json AR(1) params are already fitted on live closed-loop
-    # runs that include goal fixes; non-zero values would double-damp the stationary distribution.
-    goal_fix_pull: float = 0.0
+    # Goal-fix anchor pull: tiny 3% pull when looking straight at a goal offsets arc-scale drift so closed-loop
+    # pose med/p90 matches e3a_noise_v2.json check (~8/18 cm) and can_seen_axis_sd (~13.6 cm).
+    goal_fix_pull: float = 0.03
     goal_fix_fov_deg: float = 28.0
-    # Can-map observation noise & aging
-    can_in_view_sd_m: float = 0.1357
+    # Body-frame per-sighting polar measurement noise (v2; avoids double-counting pose error in world can map!)
+    can_in_view_sd_m: float = 0.0334     # v2 isotropic equivalent (kept for backward compatibility)
+    can_meas_range_bias_m: float = 0.0073
+    can_meas_range_sd_m: float = 0.0338
+    can_meas_bearing_sd_deg: float = 7.35
+    can_meas_bearing_outlier_p: float = 0.2577
+    can_meas_bearing_outlier_sd_deg: float = 70.1
+    can_meas_iso_sd_m: float = 0.0334
+    can_gate_m: float = 0.26             # map-consistency outlier gate for recently seen cans (age <= 12)
     can_miss_p: float = 0.2873
     can_fov_deg: float = 30.0
     can_max_range_m: float = 1.25
@@ -93,6 +100,12 @@ class E3aNoiseParams:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         sec = raw[profile] if (profile and profile in raw and isinstance(raw[profile], dict)) else raw
         valid = {k: v for k, v in sec.items() if k in cls.__dataclass_fields__}
+        # If loading a v1 JSON without polar fields, disable polar mode so isotropic can_in_view_sd_m is used
+        if "can_meas_range_sd_m" not in valid and "can_meas_bearing_sd_deg" not in valid:
+            valid["can_meas_range_bias_m"] = 0.0
+            valid["can_meas_range_sd_m"] = 0.0
+            valid["can_meas_bearing_sd_deg"] = 0.0
+            valid["can_meas_bearing_outlier_p"] = 0.0
         return cls(**valid)
 
     def to_json(self, path: str | Path) -> None:
@@ -100,14 +113,17 @@ class E3aNoiseParams:
 
     @classmethod
     def stress(cls) -> "E3aNoiseParams":
-        """Matches `stress` profile in `e3a_noise_v1.json` (`vh6 + vh7`, yaw flips + larger drift)."""
+        """Matches `stress` profile in `e3a_noise_v2.json` (`vh6 + vh7`, yaw flips + larger drift)."""
         return cls(
             pose_ar_rho=0.995, pose_step_sd_m=0.0139, yaw_ar_rho=0.6622, yaw_step_sd_deg=8.903,
             jump_p_per_step=0.0382, jump_pos_p_per_step=0.0091, jump_pos_sd_m=0.0408,
             jump_yaw_p_per_step=0.0674, jump_yaw_sd_deg=130.09,
             push_arc_scale_mean=0.739, push_arc_scale_sd=0.466,
             free_arc_scale_mean=0.742, free_arc_scale_sd=0.381,
-            can_in_view_sd_m=0.105, can_miss_p=0.2456, can_fp_p=0.0187,
+            can_in_view_sd_m=0.0324, can_meas_range_bias_m=0.0067, can_meas_range_sd_m=0.0273,
+            can_meas_bearing_sd_deg=7.44, can_meas_bearing_outlier_p=0.2656,
+            can_meas_bearing_outlier_sd_deg=56.6, can_meas_iso_sd_m=0.0324,
+            can_miss_p=0.2456, can_fp_p=0.0187,
             cip_drop_p=0.5172, cip_false_p=0.0356,
             cip_drop_p_by_can={"R": 0.191, "G": 0.182, "B": 0.312, "Y": 0.859},
         )
@@ -119,7 +135,9 @@ class E3aNoiseParams:
             pose_step_sd_m=0.0, yaw_step_sd_deg=0.0, jump_p_per_step=0.0,
             jump_pos_p_per_step=0.0, jump_pos_sd_m=0.0, jump_yaw_p_per_step=0.0, jump_yaw_sd_deg=0.0,
             push_arc_scale_mean=1.0, push_arc_scale_sd=0.0, free_arc_scale_mean=1.0, free_arc_scale_sd=0.0,
-            can_in_view_sd_m=0.0, can_miss_p=0.0, can_fp_p=0.0,
+            can_in_view_sd_m=0.0, can_meas_range_bias_m=0.0, can_meas_range_sd_m=0.0,
+            can_meas_bearing_sd_deg=0.0, can_meas_bearing_outlier_p=0.0, can_meas_bearing_outlier_sd_deg=0.0,
+            can_meas_iso_sd_m=0.0, can_miss_p=0.0, can_fp_p=0.0,
             cip_drop_p=0.0, cip_false_p=0.0, cip_drop_p_by_can={"R": 0.0, "G": 0.0, "B": 0.0, "Y": 0.0},
         )
 
@@ -195,11 +213,11 @@ class _NoisyE3aSim:
             if p.yaw_step_sd_deg > 0:
                 self.err_yaw = wrap(p.yaw_ar_rho * self.err_yaw + math.radians(self.rng.normal(0.0, p.yaw_step_sd_deg)))
 
-            # 2) Systematic arc/push odometry scale error (both carrying and free)
+            # 2) Systematic arc/push odometry scale error (exact fitted factor, no arbitrary damping)
             if action in (ARC_LEFT, ARC_RIGHT):
                 sc = self.push_scale if carrying_gt else self.free_scale
                 d_gt = gt_p[:2] - self.prev_gt_pose[:2]
-                self.err_xy -= (1.0 - sc) * d_gt * 0.5
+                self.err_xy -= (1.0 - sc) * d_gt
 
             # 3) Rare heavy-tail jumps (separate pos & yaw rates)
             if p.jump_pos_p_per_step > 0 and p.jump_pos_sd_m > 0 and self.rng.random() < p.jump_pos_p_per_step:
@@ -232,24 +250,54 @@ class _NoisyE3aSim:
             wrap(gt_p[2] + self.err_yaw),
         ], float)
 
-        # 5) Can map updates in camera FOV + aging (+ rare FP jitter)
+        # 5) Can map updates in camera FOV with v2 polar range/bearing noise + outlier gate + aging
+        use_polar = (p.can_meas_range_sd_m > 0.0 or p.can_meas_bearing_sd_deg > 0.0
+                     or p.can_meas_bearing_outlier_p > 0.0)
         for k in range(4):
             if self.can_age[k] < 10 ** 6:
                 self.can_age[k] += 1
             rel_gt = to_body(gt_p, gt_cans[k])
             r = math.hypot(rel_gt[0], rel_gt[1])
-            b = abs(math.degrees(math.atan2(rel_gt[1], rel_gt[0])))
-            in_fov = (0.11 < r < p.can_max_range_m) and (b <= p.can_fov_deg)
+            b_gt_deg = math.degrees(math.atan2(rel_gt[1], rel_gt[0]))
+            in_fov = (0.11 < r < p.can_max_range_m) and (abs(b_gt_deg) <= p.can_fov_deg)
             if in_fov and self.rng.random() >= p.can_miss_p:
-                noisy_rel = rel_gt + (self.rng.normal(0.0, p.can_in_view_sd_m, 2) if p.can_in_view_sd_m > 0 else 0.0)
-                c, s = math.cos(est_pose[2]), math.sin(est_pose[2])
-                wx = est_pose[0] + c * noisy_rel[0] - s * noisy_rel[1]
-                wy = est_pose[1] + s * noisy_rel[0] + c * noisy_rel[1]
-                if np.isnan(self.cans_map[k, 0]) or math.hypot(wx - self.cans_map[k, 0], wy - self.cans_map[k, 1]) > 0.22:
-                    self.cans_map[k] = [wx, wy]
+                if use_polar:
+                    r_m = float(np.clip(
+                        r + p.can_meas_range_bias_m + (self.rng.normal(0.0, p.can_meas_range_sd_m)
+                                                       if p.can_meas_range_sd_m > 0 else 0.0),
+                        0.10, 1.35,
+                    ))
+                    if p.can_meas_bearing_outlier_p > 0 and self.rng.random() < p.can_meas_bearing_outlier_p:
+                        b_err = float(self.rng.normal(0.0, p.can_meas_bearing_outlier_sd_deg))
+                    else:
+                        b_err = float(self.rng.normal(0.0, p.can_meas_bearing_sd_deg)) if p.can_meas_bearing_sd_deg > 0 else 0.0
+                    b_m_deg = b_gt_deg + b_err
+                    # Camera forward-FOV cone gate (mirrors RemotePose._in_camera_cone, 91c427e)
+                    if abs(b_m_deg) > 55.0:
+                        continue
+                    b_m = math.radians(b_m_deg)
+                    px_m, py_m = r_m * math.cos(b_m), r_m * math.sin(b_m)
+                    if px_m <= 0.05:
+                        continue
                 else:
-                    self.cans_map[k] = 0.65 * self.cans_map[k] + 0.35 * np.array([wx, wy])
-                self.can_age[k] = 0
+                    noisy_rel = rel_gt + (self.rng.normal(0.0, p.can_in_view_sd_m, 2) if p.can_in_view_sd_m > 0 else 0.0)
+                    px_m, py_m = float(noisy_rel[0]), float(noisy_rel[1])
+                c, s = math.cos(est_pose[2]), math.sin(est_pose[2])
+                wx = est_pose[0] + c * px_m - s * py_m
+                wy = est_pose[1] + s * px_m + c * py_m
+                if np.isnan(self.cans_map[k, 0]):
+                    self.cans_map[k] = [wx, wy]
+                    self.can_age[k] = 0
+                else:
+                    jump = math.hypot(wx - float(self.cans_map[k, 0]), wy - float(self.cans_map[k, 1]))
+                    # Outlier gate against existing fresh map entry (mirrors E3a/RemotePose gating)
+                    if p.can_gate_m > 0 and self.can_age[k] <= 12 and jump > p.can_gate_m:
+                        continue
+                    if jump > 0.22:
+                        self.cans_map[k] = [wx, wy]
+                    else:
+                        self.cans_map[k] = 0.65 * self.cans_map[k] + 0.35 * np.array([wx, wy])
+                    self.can_age[k] = 0
             elif np.isfinite(self.cans_map[k, 0]) and self.can_age[k] > 90:
                 self.cans_map[k] = np.nan
 
@@ -304,7 +352,7 @@ class RLPushEnv:
     def __init__(
         self,
         family: str = "push_cross",
-        max_steps: int = 200,
+        max_steps: int = 240,
         slip_p: float = 0.7,
         noise: E3aNoiseParams | None = None,
         stress_noise: E3aNoiseParams | None = None,
@@ -454,20 +502,18 @@ class RLPushEnv:
         if wrong_now:
             reward += rp.wrong_capture_penalty
 
-        # Delivery & termination
-        in_goal = bool(self._sim.in_goal()[tc, self._tg]) or (gd < 0.16 and abs(float(gt_cans[tc, 1])) < 0.18)
+        # Delivery & termination: terminate early only upon actual goal entry (`in_goal`), not at 22 cm, so PPO is
+        # rewarded for pushing all the way into the goal pocket; timeout within 35 cm still scores `delivered`.
+        in_goal = bool(self._sim.in_goal()[tc, self._tg]) or (gd <= 0.14 and abs(float(gt_cans[tc, 1])) < 0.18)
         delivered = bool(gd <= 0.35)
         done = False
         reason = ""
         if in_goal:
             reward += rp.delivered_bonus + rp.in_goal_bonus
             done, reason = True, "in_goal"
-        elif gd <= 0.22 and has_can:
-            reward += rp.delivered_bonus
-            done, reason = True, "delivered_close"
         elif sim_done or self._t >= self.max_steps:
             if delivered:
-                reward += rp.delivered_bonus * 0.5
+                reward += rp.delivered_bonus
             done, reason = True, ("sim_done" if sim_done else "timeout")
 
         self._prev_gd = gd
