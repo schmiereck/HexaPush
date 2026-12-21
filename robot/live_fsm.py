@@ -388,8 +388,12 @@ def main() -> None:
                     help="--home-e3a h1: optionaler Pfad auf E3aH1/H2-Gewichte (.pt) fuer hexa_load e3a_weights")
     ap.add_argument("--home-e3a-yaw-var-scale", type=float, default=None,
                     help="--home-e3a h1: optionaler Gier-Varianzfaktor fuer hexa_load e3a_yaw_var_scale (None = Server-Standard)")
+    ap.add_argument("--rl-weights", default=None,
+                    help="--full-stack: Pfad zu trainiertem RL-Push-Skill (.pt, obs_v1); ersetzt E3b_push+E2+E1 ueber E0")
     args = ap.parse_args()
     use_stack = bool(args.home_stack or args.full_stack)
+    if args.rl_weights and not args.full_stack:
+        ap.error("--rl-weights braucht --full-stack")
     if args.home_e3a != "pf" and not use_stack:
         ap.error("--home-e3a braucht --home-stack oder --full-stack")
     if use_stack and args.home_overhead:
@@ -496,14 +500,23 @@ def main() -> None:
         else:
             from robot.planner.e3a_remote import RemotePose
             pose_src = RemotePose(pan_max=fix_pan)
-        exp_params = ExpertParams(release_steps=int(args.release_steps), push_look=bool(args.stack_look_head))
-        if args.full_stack:
-            exp_cans = tuple(int(t) for t in args.expert_cans.replace(",", " ").split())
-            expert = make_expert(args.expert, task=args.task, cans=exp_cans, params=exp_params)
+        if args.rl_weights:
+            from robot.planner.rl_push import RLPushStack, load_rl_checkpoint
+            rl_net, rl_meta = load_rl_checkpoint(args.rl_weights)
+            stack = RLPushStack(
+                rl_net, args.task, pose_src, fix_pan_max_deg=fix_pan,
+                look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
+            )
+            print(f"[live_fsm] RL-Push-Skill geladen: {args.rl_weights} ({rl_meta.get('obs_version', 'obs_v1')})", flush=True)
         else:
-            expert = SingleCanToGoal(args.task, params=exp_params)
-        compass = Compass(CompassParams(look_head=bool(args.stack_look_head)))
-        stack = PlannerStack(expert, pose_src, compass=compass, fix_pan_max_deg=fix_pan)
+            exp_params = ExpertParams(release_steps=int(args.release_steps), push_look=bool(args.stack_look_head))
+            if args.full_stack:
+                exp_cans = tuple(int(t) for t in args.expert_cans.replace(",", " ").split())
+                expert = make_expert(args.expert, task=args.task, cans=exp_cans, params=exp_params)
+            else:
+                expert = SingleCanToGoal(args.task, params=exp_params)
+            compass = Compass(CompassParams(look_head=bool(args.stack_look_head)))
+            stack = PlannerStack(expert, pose_src, compass=compass, fix_pan_max_deg=fix_pan)
     prev_active_tc = int(stack.expert.tc) if (args.full_stack and stack is not None) else (args.task // 2)
     prev_cyc = 1.0
     stk_phase: list[str] = []
@@ -676,8 +689,11 @@ def main() -> None:
                     if votes < args.capture_votes and head_votes_fire(head_hist, args.capture_head_votes):
                         votes = args.capture_votes
                     target_in_pusher = votes >= args.capture_votes
-                prop = stack.decide(pan_deg, CaptureState(pixel_target_in_pusher=target_in_pusher,
-                                                          pixel_any_in_pusher=px_any))
+                cs_live = CaptureState(pixel_target_in_pusher=target_in_pusher, pixel_any_in_pusher=px_any)
+                if args.rl_weights:
+                    prop = stack.decide(pan_deg, cs_live, safety_bits=sb)
+                else:
+                    prop = stack.decide(pan_deg, cs_live)
                 cycles = 1.0
                 sg, stk_p0, _, why = stack.last
                 stk_why = why or ""
@@ -1015,6 +1031,7 @@ def main() -> None:
             stack_look_head=np.asarray(bool(args.stack_look_head)),
             stack_e3a=np.asarray(args.home_e3a),
             stack_e1_fired=np.asarray(json.dumps(stack.e1.fired)),
+            rl_weights=np.asarray(str(args.rl_weights or "")),
         )
     snaps = gt.finish() if gt is not None else []
     if overhead is not None and snaps:

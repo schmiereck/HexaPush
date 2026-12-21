@@ -223,7 +223,7 @@ class RLPushStack:
     while delegating only active head glances (`LOOK_*`) and post-delivery `release -> home` cleanly."""
 
     def __init__(self, net, task: int, pose_filter, fix_pan_max_deg: float | None = 65.0,
-                 push_tol_m: float = 0.14, look_head: bool = True):
+                 push_tol_m: float = 0.10, look_head: bool = True, release_steps: int = 3):
         from .e1_veto import Veto
         from .e2_compass import Compass, CompassParams
         from .e3b_experts import ExpertParams, SingleCanToGoal
@@ -238,7 +238,7 @@ class RLPushStack:
         # Reuses SingleCanToGoal ONLY for release -> home (after RL delivers) and mid-push head glances
         self.expert = SingleCanToGoal(
             self.task,
-            params=ExpertParams(push_look=look_head, look_home_face=False),
+            params=ExpertParams(push_look=look_head, look_home_face=False, release_steps=int(release_steps)),
             push_to_goal=True,
         )
         self.e2 = Compass(CompassParams(look_head=look_head))
@@ -272,11 +272,11 @@ class RLPushStack:
         self._seen = (pos, vis)
         return True
 
-    def step(self, pos, vis, pan: float, cs: CaptureState, tilt: float = 0.0, safety_bits: int = 0) -> int:
-        self.observe(pos, vis, pan, tilt)
+    def decide(self, pan: float, cs: CaptureState, safety_bits: int = 0) -> int:
+        pos, vis = self._seen
         if cs.pixel_target_in_pusher and hasattr(self.pf, "set_carried"):
             self.pf.set_carried(self.tc)
-        st = self.state(pan, vis, self._seen[0])
+        st = self.state(pan, vis, pos)
         g = st.goals_world_xy[self.tg]
 
         # Post-delivery: delegate cleanly to release -> home
@@ -287,7 +287,7 @@ class RLPushStack:
             self.last = (sg, a0, a, why)
             return a
 
-        # Delivery detection while carrying
+        # Delivery detection while carrying (matches SingleCanToGoal / sim.in_goal <= 10.3 cm so RL pushes all the way in)
         if cs.pixel_target_in_pusher:
             self._push_steps += 1
             x, y, th = st.pose_xy_yaw
@@ -295,7 +295,7 @@ class RLPushStack:
             gdist = math.hypot(cx - g[0], cy - g[1])
             sx_goal = -1.0 if self.tg == 0 else 1.0
             facing_goal = sx_goal * math.cos(float(th)) > 0.6
-            if gdist < self.push_tol_m or (facing_goal and gdist < 0.24 and abs(cy) < 0.16 and self._push_steps >= 22):
+            if gdist < self.push_tol_m or (facing_goal and gdist < 0.18 and abs(cy) < 0.15 and self._push_steps >= 28):
                 self._delivered = True
                 self.expert.phase = "release"
                 self.expert.release_left = self.expert.p.release_steps
@@ -341,6 +341,10 @@ class RLPushStack:
         self.expert.phase = "push_goal" if cs.pixel_target_in_pusher else "capture"
         self.last = (sg, a, a, None)
         return a
+
+    def step(self, pos, vis, pan: float, cs: CaptureState, tilt: float = 0.0, safety_bits: int = 0) -> int:
+        self.observe(pos, vis, pan, tilt)
+        return self.decide(pan, cs, safety_bits=safety_bits)
 
     def executed(self, a: int, cycles: float = 1.0) -> None:
         if 0 <= int(a) < RL_ACT_DIM:

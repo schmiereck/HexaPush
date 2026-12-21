@@ -103,8 +103,13 @@ def test_rl_push_net_checkpoint_and_stack_step(tmp_path):
     a = stk.step(pos, vis, pan=0.0, cs=CaptureState(), safety_bits=0)
     assert 0 <= a < RL_ACT_DIM
     stk.executed(a, 1.0)
-    # Delivery triggers release -> home handoff cleanly
-    pf2 = PoseFilter(init=[-0.68, 0.0, math.pi])
+    # Delivery triggers release -> home handoff cleanly only inside tight push_tol_m (0.10 m)
+    pf_mid = PoseFilter(init=[-0.50, 0.0, math.pi])  # carried can at (-0.635, 0) -> 11.5 cm from Goal A: keep pushing!
+    stk_mid = RLPushStack(net2, task=0, pose_filter=pf_mid)
+    stk_mid.observe(pos, vis, pan=0.0)
+    a_mid = stk_mid.decide(pan=0.0, cs=CaptureState(pixel_target_in_pusher=True, pixel_any_in_pusher=True))
+    assert not stk_mid._delivered and 0 <= a_mid < RL_ACT_DIM
+    pf2 = PoseFilter(init=[-0.54, 0.0, math.pi])     # carried can at (-0.675, 0) -> 7.5 cm from Goal A: release!
     stk2 = RLPushStack(net2, task=0, pose_filter=pf2)
     a_rel = stk2.step(pos, vis, pan=0.0, cs=CaptureState(pixel_target_in_pusher=True, pixel_any_in_pusher=True))
     assert stk2._delivered and a_rel == BACKWARD

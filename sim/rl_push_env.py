@@ -151,9 +151,9 @@ class RewardParams:
     capture_bonus: float = 0.5          # bonus on acquiring target can in pusher (once per drop)
     drop_penalty: float = -0.3          # penalty when losing target can outside goal zone
     delivered_bonus: float = 6.0        # terminal bonus for delivering within 0.35 m of goal
-    in_goal_bonus: float = 4.0          # extra bonus when target can enters the goal zone (<0.18 m, |y|<0.18)
-    foreign_move_penalty: float = -4.0  # per meter of foreign can displacement (> 2 cm)
-    wrong_capture_penalty: float = -0.5 # per step carrying a non-target can
+    in_goal_bonus: float = 4.0          # extra bonus when target can enters the goal zone (sim.in_goal / <=11 cm)
+    foreign_move_penalty: float = -15.0 # PPO C: strong foreign-can protection (20 cm shove = -3.0, favors clean detours)
+    wrong_capture_penalty: float = -1.5 # PPO C: strong penalty per step carrying a non-target can (curbs corridor wc)
     e0_block_penalty: float = -0.05     # when E0 safety shield overrides the proposed action
     step_penalty: float = -0.015        # encourages crisp trajectories
     stop_penalty: float = -0.02         # discourages idling
@@ -502,9 +502,9 @@ class RLPushEnv:
         if wrong_now:
             reward += rp.wrong_capture_penalty
 
-        # Delivery & termination: terminate early only upon actual goal entry (`in_goal`), not at 22 cm, so PPO is
-        # rewarded for pushing all the way into the goal pocket; timeout within 35 cm still scores `delivered`.
-        in_goal = bool(self._sim.in_goal()[tc, self._tg]) or (gd <= 0.14 and abs(float(gt_cans[tc, 1])) < 0.18)
+        # Delivery & termination: terminate early only upon actual goal entry (`in_goal`), aligned with sim.in_goal()
+        # (<= 10.3 cm from goal wall), so PPO pushes all the way into the goal pocket; timeout <= 35 cm scores delivered.
+        in_goal = bool(self._sim.in_goal()[tc, self._tg]) or (gd <= 0.11 and abs(float(gt_cans[tc, 1])) < 0.16)
         delivered = bool(gd <= 0.35)
         done = False
         reason = ""
