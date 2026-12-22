@@ -164,3 +164,23 @@ def test_push_cross_places_target_in_opposite_table_half():
         cx, cy = sc["cans"][tc]
         assert math.hypot(cx - gx, cy) >= 0.90
         assert sc["robot"][:2] == [0.0, 0.0]
+
+
+def test_worker_init_failure_reaches_parent_instead_of_respawning_forever():
+    """A raising Pool initializer makes Pool respawn the worker endlessly and pool.map() hang (a sim eval ran for four
+    days and ignored Ctrl+C). _init_worker stores the error; _run_job raises it so evaluate() fails fast."""
+    from multiprocessing import Pool
+
+    from bench.sim_obstacle import _init_worker, _pool_map, _run_job
+    bad = (None, 0, "not-an-int", "/nonexistent")  # torch.set_num_threads("not-an-int") raises (or torch is missing)
+    with Pool(1, initializer=_init_worker, initargs=bad) as pool:
+        with pytest.raises(RuntimeError, match="worker init failed"):
+            _pool_map(pool, _run_job, [None])
+
+
+def test_pool_map_polls_and_keeps_order():
+    from multiprocessing import Pool
+
+    from bench.sim_obstacle import _pool_map
+    with Pool(2) as pool:
+        assert _pool_map(pool, abs, [-3, 1, -2], poll_s=0.05) == [3, 1, 2]

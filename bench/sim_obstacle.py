@@ -334,6 +334,37 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_sca
     _W["netresearch"] = netresearch
 
 
+def _init_worker(*initargs):
+    """Pool initializer: workers ignore Ctrl+C (only the parent handles it and terminates the pool), and an init
+    failure is stored instead of raised. A raising initializer kills the worker, Pool silently respawns it, and the
+    respawn fails again: pool.map() then hangs forever. The stored error is raised by _run_job instead."""
+    import signal
+    import traceback
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        _init(*initargs)
+    except BaseException:  # noqa: BLE001 - report everything (incl. a KeyboardInterrupt during import) to the parent
+        _W["init_error"] = traceback.format_exc()
+
+
+def _run_job(job):
+    err = _W.get("init_error")
+    if err:
+        raise RuntimeError("sim_obstacle worker init failed:\n" + err)
+    return run_episode(job)
+
+
+def _pool_map(pool, fn, jobs, poll_s=0.5):
+    """pool.map() whose wait the parent can interrupt with Ctrl+C (an untimed get() is not interruptible on Windows)."""
+    from multiprocessing import TimeoutError as MpTimeout
+    r = pool.map_async(fn, jobs)
+    while True:
+        try:
+            return r.get(poll_s)
+        except MpTimeout:
+            continue
+
+
 class _Oracle:
     """Upper bound for homing: netresearch.hexa_home.oracle (go-to-pose with the simulation's true pose)."""
     cycles = 1
@@ -998,7 +1029,8 @@ def evaluate(a):
     full_steps = getattr(a, "full_steps", None)
     real_slip = bool(getattr(a, "real_slip", False))
     real_capture = bool(getattr(a, "real_capture", False))
-    with Pool(a.procs, initializer=_init, initargs=init) as pool:
+    # Ctrl+C reaches the parent in _pool_map; leaving the with-block then terminates the workers.
+    with Pool(a.procs, initializer=_init_worker, initargs=init) as pool:
         for fam in a.families:
             players = a.players if fam in CAPTURE_FAMILIES else a.home_players
             for pl in players:
@@ -1007,7 +1039,7 @@ def evaluate(a):
                 jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard, a.real_eval,
                          full_steps, real_slip, real_capture)
                         for e in range(a.episodes)]
-                rows = pool.map(run_episode, jobs)
+                rows = _pool_map(pool, _run_job, jobs)
                 s = summarize(fam, rows)
                 print(fam, pl, "can_guard" if a.can_guard else "", json.dumps(s), flush=True)
                 res.append({"kind": "sim_obstacle_eval", "bench": BENCH_VERSION, "family": fam, "player": pl,
