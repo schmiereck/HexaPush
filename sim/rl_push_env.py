@@ -71,6 +71,12 @@ class E3aNoiseParams:
     can_max_range_m: float = 1.25
     can_fp_p: float = 0.026
     can_age_drift_m_per_step: float = 0.0
+    # Correlated per-can map bias (v4; all disabled at 0 so v2 remains bit-identical!)
+    can_bias_sd_m: float = 0.0           # stationary per-axis SD (m) of persistent world-map offset per can
+    can_bias_ar_rho: float = 0.90        # AR(1) persistence while the can stays seen
+    can_bias_redraw_after: int = 8       # redraw bias fresh on re-acquisition when can_age >= this
+    can_bias_redraw_p: float = 0.0       # optional per-sighting probability to redraw bias (e.g. swap/jump)
+    can_clear_misses: int = 0            # if > 0, clear mapped can after this many consecutive in-FOV misses (RemotePose=6)
     # Pusher-capture (`cip`) sensor noise (per-can drop rate: Yellow 82% drop in v17s!)
     cip_drop_p: float = 0.4929
     cip_false_p: float = 0.0323
@@ -138,6 +144,7 @@ class E3aNoiseParams:
             can_in_view_sd_m=0.0, can_meas_range_bias_m=0.0, can_meas_range_sd_m=0.0,
             can_meas_bearing_sd_deg=0.0, can_meas_bearing_outlier_p=0.0, can_meas_bearing_outlier_sd_deg=0.0,
             can_meas_iso_sd_m=0.0, can_miss_p=0.0, can_fp_p=0.0,
+            can_bias_sd_m=0.0, can_bias_redraw_p=0.0, can_clear_misses=0,
             cip_drop_p=0.0, cip_false_p=0.0, cip_drop_p_by_can={"R": 0.0, "G": 0.0, "B": 0.0, "Y": 0.0},
         )
 
@@ -171,6 +178,8 @@ class _NoisyE3aSim:
         self.prev_gt_pose = np.zeros(3, float)
         self.cans_map = np.full((4, 2), np.nan, float)
         self.can_age = np.full(4, 10 ** 6, int)
+        self.can_bias = np.zeros((4, 2), float)
+        self.can_view_miss = np.zeros(4, int)
         self.since_fix = 0
         self.push_scale = 1.0
 
@@ -183,6 +192,8 @@ class _NoisyE3aSim:
         self.prev_gt_pose = np.asarray(gt_pose, float).copy()
         self.cans_map[:] = np.nan
         self.can_age[:] = 10 ** 6
+        self.can_bias[:] = 0.0
+        self.can_view_miss[:] = 0
         self.since_fix = 0
         self.push_scale = float(np.clip(
             self.rng.normal(self.p.push_arc_scale_mean, self.p.push_arc_scale_sd), 0.20, 1.30
@@ -250,16 +261,20 @@ class _NoisyE3aSim:
             wrap(gt_p[2] + self.err_yaw),
         ], float)
 
-        # 5) Can map updates in camera FOV with v2 polar range/bearing noise + outlier gate + aging
+        # 5) Can map updates in camera FOV with v2 polar range/bearing noise + optional v4 correlated bias + gating
         use_polar = (p.can_meas_range_sd_m > 0.0 or p.can_meas_bearing_sd_deg > 0.0
                      or p.can_meas_bearing_outlier_p > 0.0)
+        bias_step_sd = (p.can_bias_sd_m * math.sqrt(max(0.0, 1.0 - p.can_bias_ar_rho ** 2))
+                        if p.can_bias_sd_m > 0.0 else 0.0)
         for k in range(4):
+            prev_age = int(self.can_age[k])
             if self.can_age[k] < 10 ** 6:
                 self.can_age[k] += 1
             rel_gt = to_body(gt_p, gt_cans[k])
             r = math.hypot(rel_gt[0], rel_gt[1])
             b_gt_deg = math.degrees(math.atan2(rel_gt[1], rel_gt[0]))
             in_fov = (0.11 < r < p.can_max_range_m) and (abs(b_gt_deg) <= p.can_fov_deg)
+            seen_ok = False
             if in_fov and self.rng.random() >= p.can_miss_p:
                 if use_polar:
                     r_m = float(np.clip(
@@ -285,9 +300,23 @@ class _NoisyE3aSim:
                 c, s = math.cos(est_pose[2]), math.sin(est_pose[2])
                 wx = est_pose[0] + c * px_m - s * py_m
                 wy = est_pose[1] + s * px_m + c * py_m
+                # Correlated per-can map bias (v4; only draws RNG when can_bias_sd_m > 0)
+                if p.can_bias_sd_m > 0.0:
+                    reacquire = np.isnan(self.cans_map[k, 0]) or (prev_age >= max(1, int(p.can_bias_redraw_after)))
+                    redraw_jump = (p.can_bias_redraw_p > 0.0 and self.rng.random() < p.can_bias_redraw_p)
+                    if reacquire or redraw_jump:
+                        self.can_bias[k] = np.clip(self.rng.normal(0.0, p.can_bias_sd_m, 2), -0.55, 0.55)
+                    elif bias_step_sd > 0.0:
+                        self.can_bias[k] = np.clip(
+                            p.can_bias_ar_rho * self.can_bias[k] + self.rng.normal(0.0, bias_step_sd, 2),
+                            -0.55, 0.55,
+                        )
+                    wx = float(np.clip(wx + self.can_bias[k, 0], -0.78, 0.78))
+                    wy = float(np.clip(wy + self.can_bias[k, 1], -0.43, 0.43))
                 if np.isnan(self.cans_map[k, 0]):
                     self.cans_map[k] = [wx, wy]
                     self.can_age[k] = 0
+                    seen_ok = True
                 else:
                     jump = math.hypot(wx - float(self.cans_map[k, 0]), wy - float(self.cans_map[k, 1]))
                     # Outlier gate against existing fresh map entry (mirrors E3a/RemotePose gating)
@@ -298,8 +327,23 @@ class _NoisyE3aSim:
                     else:
                         self.cans_map[k] = 0.65 * self.cans_map[k] + 0.35 * np.array([wx, wy])
                     self.can_age[k] = 0
+                    seen_ok = True
+                self.can_view_miss[k] = 0
             elif np.isfinite(self.cans_map[k, 0]) and self.can_age[k] > 90:
                 self.cans_map[k] = np.nan
+                self.can_view_miss[k] = 0
+            # Optional RemotePose-style clear-in-view on repeated misses (v4; off when can_clear_misses <= 0)
+            if p.can_clear_misses > 0 and not seen_ok and np.isfinite(self.cans_map[k, 0]):
+                rel_map = to_body(est_pose, self.cans_map[k])
+                r_map = math.hypot(rel_map[0], rel_map[1])
+                b_map = abs(math.degrees(math.atan2(rel_map[1], rel_map[0])))
+                if 0.22 <= r_map <= 0.90 and b_map <= max(10.0, p.can_fov_deg - 5.0):
+                    self.can_view_miss[k] += 1
+                    if self.can_view_miss[k] >= p.can_clear_misses:
+                        self.cans_map[k] = np.nan
+                        self.can_view_miss[k] = 0
+                else:
+                    self.can_view_miss[k] = 0
 
         # 6) Pusher sensor (`cip`) with per-can drop rate (e.g. Yellow 82% drop in v17s!)
         drop_tc = p.cip_drop_for(tc)

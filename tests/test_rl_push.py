@@ -195,6 +195,60 @@ def test_rl_push_stack_glance_no_loop_on_cip_drop():
     assert head_acts <= 9 and rl_acts >= 14 and pan == 0.0
 
 
+def test_rl_push_env_v4_correlated_can_bias_and_clear(tmp_path):
+    from sim.rl_push_env import _NoisyE3aSim
+
+    # 1) JSON roundtrip of new v4 fields (defaults remain 0 for full v2 backward compatibility)
+    v2_def = E3aNoiseParams()
+    assert v2_def.can_bias_sd_m == 0.0 and v2_def.can_bias_redraw_p == 0.0 and v2_def.can_clear_misses == 0
+    p_v4 = E3aNoiseParams(
+        pose_step_sd_m=0.0, yaw_step_sd_deg=0.0, jump_pos_p_per_step=0.0, jump_yaw_p_per_step=0.0,
+        can_in_view_sd_m=0.0, can_meas_range_bias_m=0.0, can_meas_range_sd_m=0.0,
+        can_meas_bearing_sd_deg=0.0, can_meas_bearing_outlier_p=0.0, can_miss_p=0.0,
+        can_bias_sd_m=0.12, can_bias_ar_rho=0.95, can_bias_redraw_after=4, can_clear_misses=3,
+    )
+    jp = tmp_path / "e3a_noise_v4_test.json"
+    p_v4.to_json(jp)
+    loaded = E3aNoiseParams.from_json(jp)
+    assert loaded.can_bias_sd_m == 0.12 and loaded.can_bias_ar_rho == 0.95
+    assert loaded.can_bias_redraw_after == 4 and loaded.can_clear_misses == 3
+
+    # 2) Correlated bias persists smoothly while seen, and redraws on re-acquisition after redraw_after
+    ns = _NoisyE3aSim(loaded, np.random.default_rng(123))
+    gt_pose = np.array([0.0, 0.0, 0.0])
+    gt_cans = np.array([[0.45, 0.0], [-0.45, 0.2], [-0.45, -0.2], [0.45, 0.35]])
+    ns.reset(gt_pose, gt_cans)
+    b0 = ns.can_bias[0].copy()
+    assert np.linalg.norm(b0) > 1e-4 and np.isfinite(ns.cans_map[0, 0])
+    # Next step still in FOV: AR(1) stays correlated with b0
+    ns.step(gt_pose, gt_cans, np.zeros(4, bool), STOP, tc=0)
+    b1 = ns.can_bias[0].copy()
+    assert np.linalg.norm(b1 - b0) < 0.12
+    # Look away for 5 steps (>= redraw_after=4), then look back -> bias redraws fresh
+    away_pose = np.array([0.0, 0.0, math.pi])
+    for _ in range(5):
+        ns.step(away_pose, gt_cans, np.zeros(4, bool), STOP, tc=0)
+    assert ns.can_age[0] >= 4
+    b_before = ns.can_bias[0].copy()
+    ns.step(gt_pose, gt_cans, np.zeros(4, bool), STOP, tc=0)
+    assert not np.allclose(ns.can_bias[0], b_before)
+
+    # 3) Clear-in-view removes stale mapped can after can_clear_misses consecutive in-FOV misses
+    p_clr = E3aNoiseParams(
+        pose_step_sd_m=0.0, yaw_step_sd_deg=0.0, jump_pos_p_per_step=0.0, jump_yaw_p_per_step=0.0,
+        can_in_view_sd_m=0.0, can_meas_range_bias_m=0.0, can_meas_range_sd_m=0.0,
+        can_meas_bearing_sd_deg=0.0, can_meas_bearing_outlier_p=0.0, can_miss_p=1.0,
+        can_clear_misses=3,
+    )
+    ns2 = _NoisyE3aSim(p_clr, np.random.default_rng(7))
+    ns2.reset(gt_pose, gt_cans)
+    ns2.cans_map[0] = [0.45, 0.0]
+    ns2.can_age[0] = 5
+    for _ in range(3):
+        ns2.step(gt_pose, gt_cans, np.zeros(4, bool), STOP, tc=0)
+    assert np.isnan(ns2.cans_map[0, 0])
+
+
 def test_export_rl_bc_smoke():
     data = collect_bc(episodes=2, seed=200, max_steps=15, slip_p=0.5, noise=E3aNoiseParams())
     assert data["obs"].ndim == 2 and data["obs"].shape[1] == OBS_V1_DIM
