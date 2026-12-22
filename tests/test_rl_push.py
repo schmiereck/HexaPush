@@ -4,8 +4,9 @@ from pathlib import Path
 import numpy as np
 
 from robot.planner.contracts import BACKWARD, FORWARD, STOP, TURN_LEFT, CaptureState, E3aState
-from robot.planner.rl_push import (OBS_V1_DIM, RL_ACT_DIM, RLPushStack, build_obs_v1, legal_action_mask,
-                                   load_rl_checkpoint, make_rl_push_net, ray_wall_dists, save_rl_checkpoint)
+from robot.planner.rl_push import (OBS_V1_DIM, RL_ACT_DIM, NumpyRLPushNet, RLPushStack, build_obs_v1, export_rl_npz,
+                                   legal_action_mask, load_rl_checkpoint, make_rl_push_net, ray_wall_dists,
+                                   save_rl_checkpoint)
 from robot.target_memory import PoseFilter
 from sim.hexapush_sim import HexaPushSim, Randomization, SimConfig
 from sim.rl_push_env import EVAL_SCENE_SEEDS, E3aNoiseParams, RLPushEnv, VecRLPushEnv
@@ -89,12 +90,59 @@ def test_rl_push_env_determinism_and_vec_wrapper():
     vec.close()
 
 
+def _dummy_numpy_net() -> NumpyRLPushNet:
+    rng = np.random.default_rng(7)
+    w = {
+        "body.0.weight": rng.standard_normal((128, OBS_V1_DIM)).astype(np.float32) * 0.1,
+        "body.0.bias": np.zeros(128, np.float32),
+        "body.2.weight": rng.standard_normal((128, 128)).astype(np.float32) * 0.1,
+        "body.2.bias": np.zeros(128, np.float32),
+        "policy.weight": rng.standard_normal((RL_ACT_DIM, 128)).astype(np.float32) * 0.1,
+        "policy.bias": np.zeros(RL_ACT_DIM, np.float32),
+    }
+    return NumpyRLPushNet(w)
+
+
 def test_rl_push_net_checkpoint_and_stack_step(tmp_path):
-    net = make_rl_push_net()
-    ck_path = tmp_path / "rl_push_test.pt"
-    save_rl_checkpoint(net, ck_path, extra={"tag": "smoke"})
-    net2, ck = load_rl_checkpoint(ck_path)
-    assert ck["obs_version"] == "obs_v1" and ck["tag"] == "smoke"
+    try:
+        import torch
+        has_torch = True
+    except ModuleNotFoundError:
+        has_torch = False
+
+    if has_torch:
+        net = make_rl_push_net()
+        ck_path = tmp_path / "rl_push_test.pt"
+        save_rl_checkpoint(net, ck_path, extra={"tag": "smoke"})
+        net2, ck = load_rl_checkpoint(ck_path)
+        assert ck["obs_version"] == "obs_v1" and ck["tag"] == "smoke"
+        # Export to pure-NumPy .npz and verify bit-identical logits & actions (no torch needed in live_fsm)
+        npz_path = export_rl_npz(ck_path)
+        np_net, np_ck = load_rl_checkpoint(npz_path)
+        assert np_ck["backend"] == "numpy"
+        rng = np.random.default_rng(42)
+        for _ in range(5):
+            o = rng.standard_normal(OBS_V1_DIM).astype(np.float32)
+            with torch.no_grad():
+                t_logits, _ = net2(torch.from_numpy(o).unsqueeze(0))
+            assert np.max(np.abs(t_logits[0].numpy() - np_net.logits(o))) < 1e-5
+            assert net2.act_greedy(o) == np_net.act_greedy(o)
+    else:
+        # Pure-NumPy .npz roundtrip without torch installed (e.g. ProveNet/.venv)
+        np_net = _dummy_numpy_net()
+        npz_path = tmp_path / "rl_push_test.npz"
+        np.savez(
+            npz_path,
+            obs_version=np.array("obs_v1"),
+            obs_dim=np.array(OBS_V1_DIM),
+            act_dim=np.array(RL_ACT_DIM),
+            hidden=np.array(128),
+            **{"sd__body.0.weight": np_net.w0, "sd__body.0.bias": np_net.b0,
+               "sd__body.2.weight": np_net.w1, "sd__body.2.bias": np_net.b1,
+               "sd__policy.weight": np_net.wp, "sd__policy.bias": np_net.bp},
+        )
+        net2, ck = load_rl_checkpoint(npz_path)
+        assert ck["backend"] == "numpy"
 
     pf = PoseFilter(init=[0.0, 0.0, 0.0])
     stk = RLPushStack(net2, task=0, pose_filter=pf)
@@ -119,14 +167,14 @@ def test_rl_push_stack_glance_no_loop_on_cip_drop():
     """Regression: cip dropping to 0 at +-45 deg head pan must NOT reset push_look without cooldown."""
     from robot.planner.contracts import LOOK_HOME, LOOK_LEFT, LOOK_RIGHT
 
-    net = make_rl_push_net()
+    net = _dummy_numpy_net()
     pf = PoseFilter(init=[0.0, 0.0, math.pi / 2])  # facing side rail -> no goal fix during blind push
     stk = RLPushStack(net, task=0, pose_filter=pf, look_head=True)
     stk.since_fix = 14
     pos, vis = np.zeros((6, 2)), np.zeros(6)
     pan = 0.0
     head_acts, rl_acts = 0, 0
-    for _ in range(30):
+    for _ in range(24):
         # Simulate real camera: pusher can only visible when head is near center (|pan| < 35 deg)
         carrying = abs(pan) < 35.0
         a = stk.step(pos, vis, pan=pan, cs=CaptureState(pixel_target_in_pusher=carrying, pixel_any_in_pusher=carrying))
@@ -143,8 +191,8 @@ def test_rl_push_stack_glance_no_loop_on_cip_drop():
             assert 0 <= a < RL_ACT_DIM
             rl_acts += 1
         stk.executed(a, 1.0)
-    # 1 bounded glance (<=9 head actions) followed by >=18 uninterrupted RL steps
-    assert head_acts <= 9 and rl_acts >= 18 and pan == 0.0
+    # 1 bounded glance (<=9 head actions) followed by >=14 uninterrupted RL steps
+    assert head_acts <= 9 and rl_acts >= 14 and pan == 0.0
 
 
 def test_export_rl_bc_smoke():

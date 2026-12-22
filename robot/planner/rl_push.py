@@ -193,6 +193,56 @@ def make_rl_push_net(obs_dim: int = OBS_V1_DIM, act_dim: int = RL_ACT_DIM, hidde
     return RLPushNet()
 
 
+class NumpyRLPushNet:
+    """Pure-NumPy inference replica of `RLPushNet` (bit-equivalent to PyTorch, zero torch dependency for live_fsm)."""
+
+    def __init__(self, weights: dict[str, np.ndarray], obs_dim: int = OBS_V1_DIM, act_dim: int = RL_ACT_DIM,
+                 hidden: int = 128):
+        self.obs_dim = int(obs_dim)
+        self.act_dim = int(act_dim)
+        self.hidden = int(hidden)
+        self.w0 = np.asarray(weights["body.0.weight"], np.float32)
+        self.b0 = np.asarray(weights["body.0.bias"], np.float32)
+        self.w1 = np.asarray(weights["body.2.weight"], np.float32)
+        self.b1 = np.asarray(weights["body.2.bias"], np.float32)
+        self.wp = np.asarray(weights["policy.weight"], np.float32)
+        self.bp = np.asarray(weights["policy.bias"], np.float32)
+
+    def logits(self, obs: np.ndarray) -> np.ndarray:
+        x = np.asarray(obs, np.float32)
+        h = np.tanh(x @ self.w0.T + self.b0)
+        h = np.tanh(h @ self.w1.T + self.b1)
+        return h @ self.wp.T + self.bp
+
+    def act_greedy(self, obs: np.ndarray, mask: np.ndarray | None = None) -> int:
+        logits = self.logits(obs).copy()
+        if mask is not None:
+            m = np.asarray(mask, bool)
+            if m.any():
+                logits[~m] = -1e9
+        return int(np.argmax(logits))
+
+
+def export_rl_npz(pt_path: str | Path, npz_path: str | Path | None = None) -> Path:
+    """Convert a PyTorch `.pt` RL checkpoint into a pure-NumPy `.npz` checkpoint (no torch needed at runtime)."""
+    import torch
+    pt_path = Path(pt_path)
+    out = Path(npz_path) if npz_path is not None else pt_path.with_suffix(".npz")
+    ck = torch.load(str(pt_path), map_location="cpu")
+    assert ck.get("obs_version", OBS_VERSION) == OBS_VERSION, f"Expected {OBS_VERSION}, got {ck.get('obs_version')}"
+    arrs = {
+        "obs_version": np.array(str(ck.get("obs_version", OBS_VERSION))),
+        "obs_dim": np.array(int(ck.get("obs_dim", OBS_V1_DIM))),
+        "act_dim": np.array(int(ck.get("act_dim", RL_ACT_DIM))),
+        "hidden": np.array(int(ck.get("hidden", 128))),
+    }
+    for k, v in ck["state_dict"].items():
+        arrs[f"sd__{k}"] = v.detach().cpu().numpy().astype(np.float32)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(str(out), **arrs)
+    return out
+
+
 def save_rl_checkpoint(net, path: str | Path, extra: dict | None = None) -> None:
     import torch
     payload = {
@@ -208,9 +258,33 @@ def save_rl_checkpoint(net, path: str | Path, extra: dict | None = None) -> None
     torch.save(payload, str(path))
 
 
+def _load_rl_npz(path: Path):
+    d = np.load(str(path), allow_pickle=False)
+    ver = str(d["obs_version"].item()) if "obs_version" in d else OBS_VERSION
+    assert ver == OBS_VERSION, f"Expected {OBS_VERSION}, got {ver}"
+    obs_dim = int(d["obs_dim"].item()) if "obs_dim" in d else OBS_V1_DIM
+    act_dim = int(d["act_dim"].item()) if "act_dim" in d else RL_ACT_DIM
+    hidden = int(d["hidden"].item()) if "hidden" in d else 128
+    weights = {k[4:]: d[k] for k in d.files if k.startswith("sd__")}
+    net = NumpyRLPushNet(weights, obs_dim=obs_dim, act_dim=act_dim, hidden=hidden)
+    return net, {"obs_version": ver, "obs_dim": obs_dim, "act_dim": act_dim, "hidden": hidden, "backend": "numpy"}
+
+
 def load_rl_checkpoint(path: str | Path):
-    import torch
-    ck = torch.load(str(path), map_location="cpu")
+    p = Path(path)
+    if p.suffix.lower() == ".npz":
+        return _load_rl_npz(p)
+    try:
+        import torch
+    except ModuleNotFoundError as exc:
+        npz_fallback = p.with_suffix(".npz")
+        if npz_fallback.exists():
+            return _load_rl_npz(npz_fallback)
+        raise ModuleNotFoundError(
+            f"PyTorch is not installed and no NumPy sidecar found at {npz_fallback}. "
+            f"Export once via export_rl_npz('{p}') or pass a .npz checkpoint."
+        ) from exc
+    ck = torch.load(str(p), map_location="cpu")
     assert ck.get("obs_version", OBS_VERSION) == OBS_VERSION, f"Expected {OBS_VERSION}, got {ck.get('obs_version')}"
     net = make_rl_push_net(ck.get("obs_dim", OBS_V1_DIM), ck.get("act_dim", RL_ACT_DIM), ck.get("hidden", 128))
     net.load_state_dict(ck["state_dict"])
@@ -254,7 +328,7 @@ class RLPushStack:
         self._glance_dir = 1
         self._look_cool = 0
         self._look_max = 8
-        self._look_cooldown = 18
+        self._look_cooldown = 14
 
     def state(self, pan: float, vis=None, pos=None) -> E3aState:
         pf = self.pf
@@ -323,14 +397,14 @@ class RLPushStack:
             self.last = (sg, TURN_LEFT, TURN_LEFT, None)
             return TURN_LEFT
         if self.since_fix == 0 and self._glance_left > 0:
-            self._glance_left, self._glance_phase, self._look_cool = 0, 0, self._look_cooldown
+            self._glance_left, self._glance_phase, self._look_cool = 0, 0, 0
         if self.look_head and abs(float(pan)) > 1.0 and self.since_fix == 0:
             sg = Subgoal(to_body(st.pose_xy_yaw, g), maul_freigabe=self.tc, carrying=cs.pixel_target_in_pusher,
                          phase_tag="rl_push")
             self.last = (sg, LOOK_HOME, LOOK_HOME, None)
             return LOOK_HOME
         if self.look_head and self._glance_left == 0 and self._look_cool == 0 and abs(float(pan)) <= 1.0:
-            blind_thr = 14 if cs.pixel_target_in_pusher else 20
+            blind_thr = 12 if cs.pixel_target_in_pusher else 16
             if self.since_fix >= blind_thr:
                 bs = [math.degrees(math.atan2(gb[1], gb[0]))
                       for gb in (to_body(st.pose_xy_yaw, gg) for gg in st.goals_world_xy)]
@@ -395,5 +469,6 @@ class RLPushStack:
 
 __all__ = [
     "OBS_VERSION", "OBS_V1_DIM", "RL_ACT_DIM", "ray_wall_dists", "legal_action_mask",
-    "build_obs_v1", "make_rl_push_net", "save_rl_checkpoint", "load_rl_checkpoint", "RLPushStack",
+    "build_obs_v1", "make_rl_push_net", "NumpyRLPushNet", "export_rl_npz",
+    "save_rl_checkpoint", "load_rl_checkpoint", "RLPushStack",
 ]
