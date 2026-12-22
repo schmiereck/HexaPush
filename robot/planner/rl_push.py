@@ -328,7 +328,7 @@ class RLPushStack:
         self._glance_dir = 1
         self._look_cool = 0
         self._look_max = 8
-        self._look_cooldown = 14
+        self._look_cooldown = 18
 
     def state(self, pan: float, vis=None, pos=None) -> E3aState:
         pf = self.pf
@@ -404,7 +404,7 @@ class RLPushStack:
             self.last = (sg, LOOK_HOME, LOOK_HOME, None)
             return LOOK_HOME
         if self.look_head and self._glance_left == 0 and self._look_cool == 0 and abs(float(pan)) <= 1.0:
-            blind_thr = 12 if cs.pixel_target_in_pusher else 16
+            blind_thr = 14 if cs.pixel_target_in_pusher else 24
             if self.since_fix >= blind_thr:
                 bs = [math.degrees(math.atan2(gb[1], gb[0]))
                       for gb in (to_body(st.pose_xy_yaw, gg) for gg in st.goals_world_xy)]
