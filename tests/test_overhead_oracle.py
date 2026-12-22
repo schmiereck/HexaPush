@@ -660,3 +660,31 @@ def test_can_flicker_is_held_briefly_then_dropped() -> None:
     left, right = dict(cand, x_m=0.33), dict(cand, x_m=0.37)
     sel = tracker.select_gated_cans({"yellow": [left, right]}, timestamp=11.1)
     assert sel["yellow"] is None
+
+
+def test_can_lid_beyond_goal_rail_found_with_margin_view() -> None:
+    """Live 2026-12-22: Gruen stand am Tor A direkt hinter Rot (Mitte x ~ -0.705); der 11 cm hohe Deckel erscheint aus
+    1.5 m Kamerahoehe bei x ~ -0.76, also ausserhalb der 1500x800-Draufsicht -> Gruen fehlte. Mit CAN_MARGIN_MM-Rand wird
+    die Dose erkannt (u/v in normalen Draufsicht-Koordinaten); ein blauer Fleck hinter dem Tor bleibt verworfen."""
+    import robot.overhead_oracle as oo
+
+    calib = OverheadCalib(camera_height_m=1.5, nadir_xy_m=[0.02, 0.05])
+    geom = TableGeometry(calib)
+    m = oo.CAN_MARGIN_MM
+    mg = oo._MarginGeom(geom, m)
+    bev_m = np.full((BEV_H + 2 * m, BEV_W + 2 * m, 3), (110, 145, 175), dtype=np.uint8)
+    u_g, v_g = mg.world_to_bev_px(-0.705, 0.03, height_m=CAN_H_M)
+    cv2.circle(bev_m, (int(round(u_g)), int(round(v_g))), 40, (110, 200, 100), -1)     # Mintgruen, Deckel jenseits Bande
+    u_b, v_b = mg.world_to_bev_px(-0.80, -0.05, height_m=0.0)
+    cv2.circle(bev_m, (int(round(u_b)), int(round(v_b))), 38, (200, 90, 40), -1)      # blau, hinter dem Tor
+
+    greens = detect_can_candidates_bev(bev_m, geom, margin_mm=m)["green"]
+    assert len(greens) == 1
+    assert math.hypot(greens[0]["x_m"] + 0.705, greens[0]["y_m"] - 0.03) < 0.03
+    u_std, v_std = geom.world_to_bev_px(-0.705, 0.03, height_m=CAN_H_M)
+    assert math.hypot(greens[0]["u_mm"] - u_std, greens[0]["v_mm"] - v_std) < 30.0
+    assert detect_can_candidates_bev(bev_m, geom, margin_mm=m)["blue"] == []
+
+    # ohne Rand (alte Draufsicht) ist nur ein abgeschnittener Rest sichtbar -> keine gruene Dose
+    bev_std = np.ascontiguousarray(bev_m[m:m + BEV_H, m:m + BEV_W])
+    assert detect_can_candidates_bev(bev_std, geom)["green"] == []

@@ -54,6 +54,11 @@ BEV_W = 1500              # 1 px = 1 mm
 BEV_H = 800
 # Rand der Vorschau-Draufsicht rund um den Tisch (nur Anzeige, die Erkennung arbeitet auf der reinen Tischflaeche)
 VIEW_MARGIN_MM = 80
+# Dosen-Erkennung auf einer um 100 mm erweiterten Draufsicht: der 11 cm hohe Deckel einer Dose direkt an der Bande/am Tor
+# erscheint durch die Perspektive (Kamera 1.5 m) bis ~5 cm jenseits der inneren Bandenkante (2026-12-22: Gruen hinter Rot
+# am Tor A bei x ~ -0.705 -> Deckel bei -0.76 ausserhalb der 1500x800-Draufsicht, Dose verloren).
+CAN_MARGIN_MM = 100
+CAN_TABLE_TOL_M = -0.025  # Dosen-Mitte (Deckelhoehe, parallaxe-korrigiert) liegt an der Bande bei |x| 0.7125 / |y| 0.3625
 CAN_H_M = 0.11
 CAN_R_M = 0.0375
 ROBOT_BODY_MARKER_H_M = 0.095
@@ -215,6 +220,25 @@ class TableGeometry:
             if len(box) == 4 and box[0] <= wx <= box[1] and box[2] <= wy <= box[3]:
                 return True
         return False
+
+
+class _MarginGeom:
+    """`TableGeometry`-Sicht auf eine Draufsicht mit `margin_mm` Rand (Pixel um `+margin_mm` verschoben)."""
+
+    def __init__(self, geom: TableGeometry, margin_mm: int):
+        self.base = geom
+        self.calib = geom.calib
+        self.m = float(margin_mm)
+
+    def bev_px_to_world(self, u: float, v: float, height_m: float = 0.0) -> tuple[float, float]:
+        return self.base.bev_px_to_world(float(u) - self.m, float(v) - self.m, height_m=height_m)
+
+    def world_to_bev_px(self, wx: float, wy: float, height_m: float = 0.0) -> tuple[float, float]:
+        u, v = self.base.world_to_bev_px(wx, wy, height_m=height_m)
+        return u + self.m, v + self.m
+
+    def is_ignored(self, wx: float, wy: float) -> bool:
+        return self.base.is_ignored(wx, wy)
 
 
 # =====================================================================================================
@@ -447,10 +471,14 @@ def _find_can_candidates(
             eff_min_circ = min(min_circ, 0.18) if in_pusher_pocket else min_circ
             eff_min_fill = min(min_fill, 0.20) if in_pusher_pocket else min_fill
             eff_min_solidity = min(min_solidity, 0.50) if in_pusher_pocket else min_solidity
+            # Am Bandenrand ist die Dose in der Draufsicht radial gestreckt (Deckel + Seitenwand ~ 14 cm), in der Ecke
+            # bis r ~ 91 mm (seit die Erkennung auch ueber die Bande hinaus schaut, CAN_MARGIN_MM).
+            near_rail = abs(wx) > HALF_X - 0.13 or abs(wy) > HALF_Y - 0.13
+            eff_max_r = max(max_r_mm, 96.0) if near_rail else max_r_mm
 
             if area_mm2 < eff_min_area:
                 continue
-            if not (eff_min_r <= rad_mm <= max_r_mm):
+            if not (eff_min_r <= rad_mm <= eff_max_r):
                 continue
             if circ < eff_min_circ or fill < eff_min_fill or solidity < eff_min_solidity:
                 continue
@@ -548,10 +576,22 @@ def detect_can_candidates_bev(
     exclude_polys_bev: list[np.ndarray] | None = None,
     pusher_pose: tuple[tuple[float, float], float] | None = None,
     robot_footprint: tuple[tuple[float, float], float | None] | None = None,
+    margin_mm: int = 0,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Erkennt alle plausiblen Dosen-Kandidaten je Farbe (`red`, `green`, `blue`, `yellow`) in der Draufsicht."""
+    """Erkennt alle plausiblen Dosen-Kandidaten je Farbe (`red`, `green`, `blue`, `yellow`) in der Draufsicht.
+
+    `margin_mm > 0`: `bev_bgr` ist eine Draufsicht mit Rand (`TableGeometry.warp_bev_view(raw, margin_mm)`), damit auch
+    perspektivisch ueber die Bande ragende Deckel erkannt werden. `exclude_polys_bev` und die gelieferten `u_mm`/`v_mm`
+    bleiben in den normalen 1500x800-Draufsicht-Koordinaten; Kandidaten, deren Mitte nicht mind. 2.5 cm innerhalb der
+    Bande liegt, werden verworfen (z. B. blaue Schachbrett-Schatten hinter Tor A bei x ~ -0.77).
+    """
+    m_mm = int(margin_mm)
+    if m_mm > 0:
+        geom = _MarginGeom(geom, m_mm)  # type: ignore[assignment]
+        if exclude_polys_bev:
+            exclude_polys_bev = [np.asarray(p, dtype=np.float32).reshape(-1, 2) + float(m_mm) for p in exclude_polys_bev]
     scale = 2.0
-    small = cv2.resize(bev_bgr, (BEV_W // 2, BEV_H // 2), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(bev_bgr, (bev_bgr.shape[1] // 2, bev_bgr.shape[0] // 2), interpolation=cv2.INTER_AREA)
     blur = cv2.GaussianBlur(small, (5, 5), 0)
     lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB)
     hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
@@ -687,6 +727,16 @@ def detect_can_candidates_bev(
                 keep_g.append(cg)
         res["yellow"] = keep_y
         res["green"] = keep_g
+    if m_mm > 0:
+        for name in list(res):
+            kept_c: list[dict[str, Any]] = []
+            for c in res[name]:
+                if abs(c["x_m"]) > HALF_X + CAN_TABLE_TOL_M or abs(c["y_m"]) > HALF_Y + CAN_TABLE_TOL_M:
+                    continue
+                c["u_mm"] -= float(m_mm)
+                c["v_mm"] -= float(m_mm)
+                kept_c.append(c)
+            res[name] = kept_c
     return res
 
 
@@ -2141,11 +2191,12 @@ class OverheadOracle:
         body_pose = _extract_body_pose(aruco_robot, self.tracker.last_valid_body, now_ts=ts)
         footprint = _extract_robot_footprint(aruco_robot, self.tracker.last_valid_body, now_ts=ts)
         can_cands = detect_can_candidates_bev(
-            bev,
+            self.geom.warp_bev_view(raw_bgr, CAN_MARGIN_MM),
             self.geom,
             exclude_polys_bev=exclude_polys,
             pusher_pose=body_pose,
             robot_footprint=footprint,
+            margin_mm=CAN_MARGIN_MM,
         )
         cans = self.tracker.select_gated_cans(can_cands, timestamp=ts, robot=aruco_robot)
         if aruco_robot is not None:
