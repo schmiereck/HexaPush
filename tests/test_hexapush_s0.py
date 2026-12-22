@@ -555,3 +555,35 @@ def test_bridge_close_sends_acknowledged_standby_before_closing(capsys) -> None:
         assert r.calls == ["standby", "close"]
         assert r._connected is True  # ohne Quittung macht RaspClaws.close() seinen eigenen Standby-Versuch
         assert "NICHT quittiert" in capsys.readouterr().out
+
+
+def test_hardware_bridge_homes_head_on_connect(monkeypatch) -> None:
+    """vh11e L2: an episode ended mid-glance, the next process reconnected with head_pan_steps=0 while the real head
+    still looked left, and the planner steered with a wrong pan. The bridge must home the head on connect."""
+    import robot.s0_runner as s0r
+
+    class _Conn:
+        def __init__(self) -> None:
+            self.cmds: list[str] = []
+            self.head_pan_steps = 0      # new client: counts from 0, the physical head may be anywhere
+            self.head_tilt_steps = 0
+
+        def wakeup(self, wait_timeout: float = 2.0):
+            self.cmds.append("wakeup")
+            return True
+
+        def look_home(self) -> None:
+            self.cmds.append("lookHome")
+
+        def camera_resume(self, wait_timeout: float = 2.0) -> None:
+            self.cmds.append("camera_resume")
+
+        def capture_bgr(self, timeout_ms: int = 250):
+            return np.zeros((4, 4, 3), np.uint8)
+
+    conn = _Conn()
+    monkeypatch.setattr(s0r, "connect_raspclaws_with_retry", lambda **kw: (conn, "strafeLeft", "strafeRight"))
+    monkeypatch.setattr(s0r.time, "sleep", lambda s: None)
+    RaspClawsHardwareBridge(host="dummy")
+    assert "lookHome" in conn.cmds
+    assert conn.cmds.index("lookHome") < conn.cmds.index("camera_resume")

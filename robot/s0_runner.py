@@ -391,6 +391,10 @@ class RaspClawsHardwareBridge:
         if self.robot.wakeup(wait_timeout=2.0) is None:
             time.sleep(0.5)
             self.robot.wakeup(wait_timeout=2.0)
+        # The client counts head steps from 0 on every new connection, but the physical head stays where the last
+        # process left it (an episode that ends mid-glance). Home it so head_angles_deg() matches the real head.
+        self.robot.look_home()
+        time.sleep(0.3)
         self.robot.camera_resume(wait_timeout=2.0)
         # Warte bis zu 2.0 s auf das erste gueltige Kamerabild nach camera_resume()
         deadline = time.monotonic() + 2.0
