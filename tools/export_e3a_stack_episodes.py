@@ -68,6 +68,7 @@ LIVE_SERIES = {
     "1797788159": "vh7", "1797789045": "vh7",
     "1797840622": "vh8", "1797840900": "vh8", "1797841150": "vh8", "1797841417": "vh8",
     "1797852121": "vh9s", "1797852370": "vh9s", "1797852616": "vh9s", "1797852892": "vh9s",
+    "1797926367": "vh10", "1797926632": "vh10",
 }
 # Invalid live episodes excluded from e3a_stack_live export (do not pollute E3a training with bad-init / cable-snag runs)
 EXCLUDE_STAMPS = {
