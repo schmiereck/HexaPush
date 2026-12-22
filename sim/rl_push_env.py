@@ -77,6 +77,19 @@ class E3aNoiseParams:
     can_bias_redraw_after: int = 8       # redraw bias fresh on re-acquisition when can_age >= this
     can_bias_redraw_p: float = 0.0       # optional per-sighting probability to redraw bias (e.g. swap/jump)
     can_clear_misses: int = 0            # if > 0, clear mapped can after this many consecutive in-FOV misses (RemotePose=6)
+    # Separate target (k==tc) vs foreign (k!=tc) noise overrides (v5; None falls back to shared field -> v2/v4 bit-identical!)
+    can_bias_sd_m_target: float | None = None
+    can_bias_sd_m_foreign: float | None = None
+    can_meas_range_sd_m_target: float | None = None
+    can_meas_range_sd_m_foreign: float | None = None
+    can_meas_bearing_sd_deg_target: float | None = None
+    can_meas_bearing_sd_deg_foreign: float | None = None
+    can_meas_bearing_outlier_p_target: float | None = None
+    can_meas_bearing_outlier_p_foreign: float | None = None
+    can_meas_bearing_outlier_sd_deg_target: float | None = None
+    can_meas_bearing_outlier_sd_deg_foreign: float | None = None
+    can_in_view_sd_m_target: float | None = None
+    can_in_view_sd_m_foreign: float | None = None
     # Pusher-capture (`cip`) sensor noise (per-can drop rate: Yellow 82% drop in v17s!)
     cip_drop_p: float = 0.4929
     cip_false_p: float = 0.0323
@@ -101,13 +114,23 @@ class E3aNoiseParams:
                 return float(self.cip_drop_p_by_can[name])
         return float(self.cip_drop_p)
 
+    def for_can(self, field_name: str, is_target: bool) -> float:
+        """Resolve per-can target/foreign override (v5); falls back to shared field when None."""
+        val = getattr(self, f"{field_name}_{'target' if is_target else 'foreign'}")
+        return float(getattr(self, field_name) if val is None else val)
+
     @classmethod
     def from_json(cls, path: str | Path, profile: str = "nominal") -> "E3aNoiseParams":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         sec = raw[profile] if (profile and profile in raw and isinstance(raw[profile], dict)) else raw
         valid = {k: v for k, v in sec.items() if k in cls.__dataclass_fields__}
-        # If loading a v1 JSON without polar fields, disable polar mode so isotropic can_in_view_sd_m is used
-        if "can_meas_range_sd_m" not in valid and "can_meas_bearing_sd_deg" not in valid:
+        # If loading a v1 JSON without any polar fields, disable polar mode so isotropic can_in_view_sd_m is used
+        has_polar = any(k in valid for k in (
+            "can_meas_range_sd_m", "can_meas_bearing_sd_deg",
+            "can_meas_range_sd_m_target", "can_meas_range_sd_m_foreign",
+            "can_meas_bearing_sd_deg_target", "can_meas_bearing_sd_deg_foreign",
+        ))
+        if not has_polar:
             valid["can_meas_range_bias_m"] = 0.0
             valid["can_meas_range_sd_m"] = 0.0
             valid["can_meas_bearing_sd_deg"] = 0.0
@@ -159,8 +182,8 @@ class RewardParams:
     drop_penalty: float = -0.3          # penalty when losing target can outside goal zone
     delivered_bonus: float = 6.0        # terminal bonus for delivering within 0.35 m of goal
     in_goal_bonus: float = 4.0          # extra bonus when target can enters the goal zone (sim.in_goal / <=11 cm)
-    foreign_move_penalty: float = -15.0 # PPO C: strong foreign-can protection (20 cm shove = -3.0, favors clean detours)
-    wrong_capture_penalty: float = -1.5 # PPO C: strong penalty per step carrying a non-target can (curbs corridor wc)
+    foreign_move_penalty: float = -6.0  # PPO E6 sweet spot (= goal_progress_scale; best pixel allrounder, slip #1)
+    wrong_capture_penalty: float = -0.8 # PPO E6 sweet spot (reduces corridor/push wc without triggering spin cliff)
     e0_block_penalty: float = -0.05     # when E0 safety shield overrides the proposed action
     step_penalty: float = -0.015        # encourages crisp trajectories
     stop_penalty: float = -0.02         # discourages idling
@@ -183,7 +206,7 @@ class _NoisyE3aSim:
         self.since_fix = 0
         self.push_scale = 1.0
 
-    def reset(self, gt_pose: np.ndarray, gt_cans: np.ndarray) -> None:
+    def reset(self, gt_pose: np.ndarray, gt_cans: np.ndarray, tc: int = 0) -> None:
         # Start AR(1) in stationary distribution (NetResearch 317ba21: rho=0.995 would otherwise start too clean)
         pos_sd0 = min(0.35, self.p.stationary_pos_sd_m())
         yaw_sd0 = min(60.0, self.p.stationary_yaw_sd_deg())
@@ -202,7 +225,7 @@ class _NoisyE3aSim:
             self.rng.normal(self.p.free_arc_scale_mean, self.p.free_arc_scale_sd), 0.20, 1.30
         )) if self.p.free_arc_scale_sd > 0 else float(self.p.free_arc_scale_mean)
         # Initial sighting at t=0
-        self.step(gt_pose, gt_cans, np.zeros(4, bool), STOP, tc=0, initial=True)
+        self.step(gt_pose, gt_cans, np.zeros(4, bool), STOP, tc=tc, initial=True)
 
     def step(
         self,
@@ -261,12 +284,18 @@ class _NoisyE3aSim:
             wrap(gt_p[2] + self.err_yaw),
         ], float)
 
-        # 5) Can map updates in camera FOV with v2 polar range/bearing noise + optional v4 correlated bias + gating
-        use_polar = (p.can_meas_range_sd_m > 0.0 or p.can_meas_bearing_sd_deg > 0.0
-                     or p.can_meas_bearing_outlier_p > 0.0)
-        bias_step_sd = (p.can_bias_sd_m * math.sqrt(max(0.0, 1.0 - p.can_bias_ar_rho ** 2))
-                        if p.can_bias_sd_m > 0.0 else 0.0)
+        # 5) Can map updates in camera FOV with v2 polar noise + optional v4 correlated bias + v5 target/foreign split
+        rho_scale = math.sqrt(max(0.0, 1.0 - p.can_bias_ar_rho ** 2))
         for k in range(4):
+            is_t = (k == tc)
+            r_sd = p.for_can("can_meas_range_sd_m", is_t)
+            b_sd = p.for_can("can_meas_bearing_sd_deg", is_t)
+            b_out_p = p.for_can("can_meas_bearing_outlier_p", is_t)
+            b_out_sd = p.for_can("can_meas_bearing_outlier_sd_deg", is_t)
+            iv_sd = p.for_can("can_in_view_sd_m", is_t)
+            bias_sd = p.for_can("can_bias_sd_m", is_t)
+            use_polar = (r_sd > 0.0 or b_sd > 0.0 or b_out_p > 0.0)
+            bias_step_sd = bias_sd * rho_scale if bias_sd > 0.0 else 0.0
             prev_age = int(self.can_age[k])
             if self.can_age[k] < 10 ** 6:
                 self.can_age[k] += 1
@@ -278,14 +307,13 @@ class _NoisyE3aSim:
             if in_fov and self.rng.random() >= p.can_miss_p:
                 if use_polar:
                     r_m = float(np.clip(
-                        r + p.can_meas_range_bias_m + (self.rng.normal(0.0, p.can_meas_range_sd_m)
-                                                       if p.can_meas_range_sd_m > 0 else 0.0),
+                        r + p.can_meas_range_bias_m + (self.rng.normal(0.0, r_sd) if r_sd > 0 else 0.0),
                         0.10, 1.35,
                     ))
-                    if p.can_meas_bearing_outlier_p > 0 and self.rng.random() < p.can_meas_bearing_outlier_p:
-                        b_err = float(self.rng.normal(0.0, p.can_meas_bearing_outlier_sd_deg))
+                    if b_out_p > 0 and self.rng.random() < b_out_p:
+                        b_err = float(self.rng.normal(0.0, b_out_sd))
                     else:
-                        b_err = float(self.rng.normal(0.0, p.can_meas_bearing_sd_deg)) if p.can_meas_bearing_sd_deg > 0 else 0.0
+                        b_err = float(self.rng.normal(0.0, b_sd)) if b_sd > 0 else 0.0
                     b_m_deg = b_gt_deg + b_err
                     # Camera forward-FOV cone gate (mirrors RemotePose._in_camera_cone, 91c427e)
                     if abs(b_m_deg) > 55.0:
@@ -295,17 +323,17 @@ class _NoisyE3aSim:
                     if px_m <= 0.05:
                         continue
                 else:
-                    noisy_rel = rel_gt + (self.rng.normal(0.0, p.can_in_view_sd_m, 2) if p.can_in_view_sd_m > 0 else 0.0)
+                    noisy_rel = rel_gt + (self.rng.normal(0.0, iv_sd, 2) if iv_sd > 0 else 0.0)
                     px_m, py_m = float(noisy_rel[0]), float(noisy_rel[1])
                 c, s = math.cos(est_pose[2]), math.sin(est_pose[2])
                 wx = est_pose[0] + c * px_m - s * py_m
                 wy = est_pose[1] + s * px_m + c * py_m
-                # Correlated per-can map bias (v4; only draws RNG when can_bias_sd_m > 0)
-                if p.can_bias_sd_m > 0.0:
+                # Correlated per-can map bias (v4/v5; only draws RNG when bias_sd > 0)
+                if bias_sd > 0.0:
                     reacquire = np.isnan(self.cans_map[k, 0]) or (prev_age >= max(1, int(p.can_bias_redraw_after)))
                     redraw_jump = (p.can_bias_redraw_p > 0.0 and self.rng.random() < p.can_bias_redraw_p)
                     if reacquire or redraw_jump:
-                        self.can_bias[k] = np.clip(self.rng.normal(0.0, p.can_bias_sd_m, 2), -0.55, 0.55)
+                        self.can_bias[k] = np.clip(self.rng.normal(0.0, bias_sd, 2), -0.55, 0.55)
                     elif bias_step_sd > 0.0:
                         self.can_bias[k] = np.clip(
                             p.can_bias_ar_rho * self.can_bias[k] + self.rng.normal(0.0, bias_step_sd, 2),
@@ -485,7 +513,7 @@ class RLPushEnv:
         use_stress = bool(self.noise_stress_p > 0.0 and self._rng.random() < self.noise_stress_p)
         ep_noise = self.stress_noise if use_stress else self.noise
         self._e3a = _NoisyE3aSim(ep_noise, self._rng)
-        self._e3a.reset(self._sim.robot_pose(), self._cans0)
+        self._e3a.reset(self._sim.robot_pose(), self._cans0, tc=self._tc)
         st, cs = self._e3a.step(self._sim.robot_pose(), self._cans0, self._sim.can_in_pusher(), STOP, self._tc, initial=True)
         self.last_state, self.last_capture = st, cs
         vec = build_obs_v1(st, cs, self._tc, self._goal_xy, prev_action=STOP)

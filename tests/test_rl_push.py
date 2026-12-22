@@ -248,6 +248,26 @@ def test_rl_push_env_v4_correlated_can_bias_and_clear(tmp_path):
         ns2.step(gt_pose, gt_cans, np.zeros(4, bool), STOP, tc=0)
     assert np.isnan(ns2.cans_map[0, 0])
 
+    # 4) v5 separate target vs foreign overrides (None falls back to shared field -> v2/v4 bit-identical)
+    p_v5 = E3aNoiseParams(
+        pose_step_sd_m=0.0, yaw_step_sd_deg=0.0, jump_pos_p_per_step=0.0, jump_yaw_p_per_step=0.0,
+        can_in_view_sd_m=0.0, can_meas_range_bias_m=0.0, can_meas_range_sd_m=0.0,
+        can_meas_bearing_sd_deg=0.0, can_meas_bearing_outlier_p=0.0, can_miss_p=0.0,
+        can_bias_sd_m=0.0, can_bias_sd_m_target=0.0, can_bias_sd_m_foreign=0.14,
+        can_meas_range_sd_m_foreign=0.05,
+    )
+    jp5 = tmp_path / "e3a_noise_v5_test.json"
+    p_v5.to_json(jp5)
+    l5 = E3aNoiseParams.from_json(jp5)
+    assert l5.for_can("can_bias_sd_m", True) == 0.0 and l5.for_can("can_bias_sd_m", False) == 0.14
+    assert l5.for_can("can_meas_range_sd_m", True) == 0.0 and l5.for_can("can_meas_range_sd_m", False) == 0.05
+    ns5 = _NoisyE3aSim(l5, np.random.default_rng(99))
+    both_in_fov = np.array([[0.45, -0.05], [0.55, 0.08], [-0.45, -0.2], [-0.45, 0.2]])
+    ns5.reset(gt_pose, both_in_fov, tc=0)
+    # Target can (k=0) has 0 bias and 0 meas noise -> exact GT; foreign can (k=1) has nonzero offset
+    assert np.allclose(ns5.cans_map[0], both_in_fov[0], atol=1e-6)
+    assert np.linalg.norm(ns5.cans_map[1] - both_in_fov[1]) > 1e-3
+
 
 def test_export_rl_bc_smoke():
     data = collect_bc(episodes=2, seed=200, max_steps=15, slip_p=0.5, noise=E3aNoiseParams())
