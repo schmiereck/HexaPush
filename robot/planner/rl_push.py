@@ -249,6 +249,12 @@ class RLPushStack:
         self._prev_a = STOP
         self._delivered = False
         self._push_steps = 0
+        self._glance_left = 0
+        self._glance_phase = 0
+        self._glance_dir = 1
+        self._look_cool = 0
+        self._look_max = 8
+        self._look_cooldown = 18
 
     def state(self, pan: float, vis=None, pos=None) -> E3aState:
         pf = self.pf
@@ -288,6 +294,7 @@ class RLPushStack:
             return a
 
         # Delivery detection while carrying (matches SingleCanToGoal / sim.in_goal <= 10.3 cm so RL pushes all the way in)
+        # Keep _push_steps intact while head is panned (cip naturally drops to 0 when looking sideways at +-45 deg).
         if cs.pixel_target_in_pusher:
             self._push_steps += 1
             x, y, th = st.pose_xy_yaw
@@ -297,6 +304,8 @@ class RLPushStack:
             facing_goal = sx_goal * math.cos(float(th)) > 0.6
             if gdist < self.push_tol_m or (facing_goal and gdist < 0.18 and abs(cy) < 0.15 and self._push_steps >= 28):
                 self._delivered = True
+                self._glance_left = 0
+                self._glance_phase = 0
                 self.expert.phase = "release"
                 self.expert.release_left = self.expert.p.release_steps
                 sg = self.expert.step(st, cs)
@@ -304,27 +313,55 @@ class RLPushStack:
                 a, why = self.e1.filter(a0, sg, st, cs)
                 self.last = (sg, a0, a, why)
                 return a
-        else:
+        elif abs(float(pan)) <= 1.0:
             self._push_steps = 0
 
-        # Active head glance outside RL head (when carrying/blind or unanchored)
+        # Active head glance outside RL head (decoupled from SingleCanToGoal._look so cip=0 at +-45 deg pan
+        # can NEVER reset a glance without cooldown and trap the robot in a head-panning loop).
         if not st.pose_valid:
             sg = Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="localize")
             self.last = (sg, TURN_LEFT, TURN_LEFT, None)
             return TURN_LEFT
+        if self.since_fix == 0 and self._glance_left > 0:
+            self._glance_left, self._glance_phase, self._look_cool = 0, 0, self._look_cooldown
         if self.look_head and abs(float(pan)) > 1.0 and self.since_fix == 0:
             sg = Subgoal(to_body(st.pose_xy_yaw, g), maul_freigabe=self.tc, carrying=cs.pixel_target_in_pusher,
                          phase_tag="rl_push")
             self.last = (sg, LOOK_HOME, LOOK_HOME, None)
             return LOOK_HOME
-        if self.look_head and self.since_fix >= 14:
-            self.expert.phase = "push_goal" if cs.pixel_target_in_pusher else "capture"
-            look_sg = self.expert._look(st)
-            if look_sg is not None:
+        if self.look_head and self._glance_left == 0 and self._look_cool == 0 and abs(float(pan)) <= 1.0:
+            blind_thr = 14 if cs.pixel_target_in_pusher else 20
+            if self.since_fix >= blind_thr:
+                bs = [math.degrees(math.atan2(gb[1], gb[0]))
+                      for gb in (to_body(st.pose_xy_yaw, gg) for gg in st.goals_world_xy)]
+                b_near = min(bs, key=abs)
+                uncertain = (st.sigma_pos > 0.10 or st.sigma_yaw_deg > 18.0 or self.since_fix >= 24)
+                if abs(b_near) <= 70.0 or uncertain:
+                    if 12.0 <= abs(b_near) <= 85.0:
+                        self._glance_dir = 1 if b_near > 0 else -1
+                    else:
+                        self._glance_dir = -self._glance_dir
+                    self._glance_phase = 1
+                    self._glance_left = self._look_max
+        if self.look_head and self._glance_left > 0:
+            if self._glance_dir * float(pan) >= 40.0:
+                if self._glance_phase == 1:
+                    self._glance_phase = 2
+                    self._glance_dir = -self._glance_dir
+                else:
+                    self._glance_left, self._glance_phase, self._look_cool = 0, 0, self._look_cooldown
+            if self._glance_left > 0:
+                self._glance_left -= 1
+                if self._glance_left == 0:
+                    self._glance_phase, self._look_cool = 0, self._look_cooldown
+                lt = LOOK_PAN_LEFT if self._glance_dir > 0 else LOOK_PAN_RIGHT
+                look_sg = Subgoal(np.zeros(2), look_target=lt, maul_freigabe=self.tc,
+                                  carrying=cs.pixel_target_in_pusher, phase_tag="look")
                 a0 = self.e2.step(look_sg, st)
-                if a0 in (LOOK_LEFT, LOOK_RIGHT, LOOK_HOME, STOP):
+                if a0 in (LOOK_LEFT, LOOK_RIGHT, LOOK_HOME):
                     self.last = (look_sg, a0, a0, None)
                     return a0
+                self._glance_left, self._glance_phase, self._look_cool = 0, 0, self._look_cooldown
         if abs(float(pan)) > 1.0:
             sg = Subgoal(to_body(st.pose_xy_yaw, g), maul_freigabe=self.tc, carrying=cs.pixel_target_in_pusher,
                          phase_tag="rl_push")
@@ -332,6 +369,8 @@ class RLPushStack:
             return LOOK_HOME
 
         # RL Push-Skill runs DIRECTLY over E0 (no E3b/E2/E1 script interference!)
+        if self._look_cool > 0:
+            self._look_cool -= 1
         obs = build_obs_v1(st, cs, self.tc, g, prev_action=self._prev_a)
         mask = legal_action_mask(safety_bits) if safety_bits else None
         a = self.net.act_greedy(obs, mask=mask)

@@ -115,6 +115,38 @@ def test_rl_push_net_checkpoint_and_stack_step(tmp_path):
     assert stk2._delivered and a_rel == BACKWARD
 
 
+def test_rl_push_stack_glance_no_loop_on_cip_drop():
+    """Regression: cip dropping to 0 at +-45 deg head pan must NOT reset push_look without cooldown."""
+    from robot.planner.contracts import LOOK_HOME, LOOK_LEFT, LOOK_RIGHT
+
+    net = make_rl_push_net()
+    pf = PoseFilter(init=[0.0, 0.0, math.pi / 2])  # facing side rail -> no goal fix during blind push
+    stk = RLPushStack(net, task=0, pose_filter=pf, look_head=True)
+    stk.since_fix = 14
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pan = 0.0
+    head_acts, rl_acts = 0, 0
+    for _ in range(30):
+        # Simulate real camera: pusher can only visible when head is near center (|pan| < 35 deg)
+        carrying = abs(pan) < 35.0
+        a = stk.step(pos, vis, pan=pan, cs=CaptureState(pixel_target_in_pusher=carrying, pixel_any_in_pusher=carrying))
+        if a == LOOK_LEFT:
+            pan = min(45.0, pan + 15.0)
+            head_acts += 1
+        elif a == LOOK_RIGHT:
+            pan = max(-45.0, pan - 15.0)
+            head_acts += 1
+        elif a == LOOK_HOME:
+            pan = 0.0
+            head_acts += 1
+        else:
+            assert 0 <= a < RL_ACT_DIM
+            rl_acts += 1
+        stk.executed(a, 1.0)
+    # 1 bounded glance (<=9 head actions) followed by >=18 uninterrupted RL steps
+    assert head_acts <= 9 and rl_acts >= 18 and pan == 0.0
+
+
 def test_export_rl_bc_smoke():
     data = collect_bc(episodes=2, seed=200, max_steps=15, slip_p=0.5, noise=E3aNoiseParams())
     assert data["obs"].ndim == 2 and data["obs"].shape[1] == OBS_V1_DIM
