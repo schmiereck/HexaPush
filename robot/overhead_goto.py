@@ -145,8 +145,11 @@ def measure_wait(oh, polls: int, gap: float, lost_wait: float, sleep=time.sleep,
 
 def goto(bridge, oh, target: tuple[float, float, float], cfg: GotoConfig = GotoConfig(), hold: float = 1.0,
          settle: float = 0.6, polls: int = 3, poll_gap: float = 0.1, max_moves: int = 60, can_clear: float = 0.15,
-         lost_wait: float = 15.0, sleep=time.sleep, log=print) -> dict:
-    """Faehrt zum Ziel. Rueckgabe: {'ok', 'reason', 'moves', 'pose', 'err_cm', 'err_deg'}."""
+         lost_wait: float = 15.0, stall_moves: int = 0, sleep=time.sleep, log=print) -> dict:
+    """Faehrt zum Ziel. Rueckgabe: {'ok', 'reason', 'moves', 'pose', 'err_cm', 'err_deg'}.
+    stall_moves > 0: Abbruch ('no_progress'), wenn der Abstand zum Zielort so viele Pulse in Folge nicht um mind. 1 cm
+    unter das bisherige Minimum sinkt, solange der Ort noch nicht erreicht ist (Rueckstellung, HighLevel 2026-12-23:
+    home_overhead pendelte bandennah und schob den Roboter an die Bande)."""
     if not in_bounds(target[0], target[1]):
         return {"ok": False, "reason": "target_out_of_bounds", "moves": 0, "pose": None}
     pose, cans = measure_wait(oh, polls, poll_gap, lost_wait, sleep, log)
@@ -159,6 +162,7 @@ def goto(bridge, oh, target: tuple[float, float, float], cfg: GotoConfig = GotoC
     reason = "max_moves"
     placed = False
     still = 0      # pulses in a row without any measured motion (d12 S1: Pi lost, commands went nowhere)
+    best_d, stall = math.hypot(target[0] - pose[0], target[1] - pose[1]), 0
     while moves < max_moves:
         if not in_bounds(pose[0], pose[1]):
             reason = "pose_out_of_bounds"
@@ -184,6 +188,14 @@ def goto(bridge, oh, target: tuple[float, float, float], cfg: GotoConfig = GotoC
         if still >= 3:
             reason = "robot_not_moving"
             break
+        d = math.hypot(target[0] - pose[0], target[1] - pose[1])
+        if d < best_d - 0.01:
+            best_d, stall = d, 0
+        elif not placed:
+            stall += 1
+            if stall_moves > 0 and stall >= stall_moves:
+                reason = "no_progress"
+                break
     out = {"ok": reason == "arrived", "reason": reason, "moves": moves, "pose": pose}
     if pose is not None:
         out["err_cm"] = round(100 * math.hypot(target[0] - pose[0], target[1] - pose[1]), 1)
@@ -203,6 +215,8 @@ def main() -> None:
     ap.add_argument("--settle", type=float, default=0.6)
     ap.add_argument("--max-moves", type=int, default=60)
     ap.add_argument("--can-clear", type=float, default=0.15, help="Mindestabstand Dose zur Fahrstrecke in m")
+    ap.add_argument("--stall-moves", type=int, default=0,
+                    help="Abbruch, wenn der Zielabstand so viele Pulse in Folge nicht sinkt (0 = aus)")
     ap.add_argument("--overhead", default="http://127.0.0.1:5560")
     ap.add_argument("--host", default="192.168.2.126")
     args = ap.parse_args()
@@ -218,7 +232,8 @@ def main() -> None:
     res = {"ok": False, "reason": "keyboard_interrupt"}
     try:
         res = goto(bridge, oh, (x, y, yaw), GotoConfig(tol_m=args.tol_cm / 100.0, tol_deg=args.tol_deg),
-                   hold=args.hold, settle=args.settle, max_moves=args.max_moves, can_clear=args.can_clear)
+                   hold=args.hold, settle=args.settle, max_moves=args.max_moves, can_clear=args.can_clear,
+                   stall_moves=args.stall_moves)
     except KeyboardInterrupt:
         pass
     except Exception as exc:  # noqa: BLE001 - z. B. Verbindung zum Pi weg: melden, sauber beenden

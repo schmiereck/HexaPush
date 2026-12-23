@@ -688,3 +688,44 @@ def test_can_lid_beyond_goal_rail_found_with_margin_view() -> None:
     # ohne Rand (alte Draufsicht) ist nur ein abgeschnittener Rest sichtbar -> keine gruene Dose
     bev_std = np.ascontiguousarray(bev_m[m:m + BEV_H, m:m + BEV_W])
     assert detect_can_candidates_bev(bev_std, geom)["green"] == []
+
+
+def test_blue_can_at_goal_b_not_merged_with_bluish_board_paper() -> None:
+    """Live 2026-12-23 (neutrales Licht): das weisse Papier der Zielscheibe an Tor B liest im Schatten blaeulich
+    (BGR ~ 177/131/96) und verschmolz mit dem Deckel der Blau-Dose (BGR ~ 190/117/26) zu einem zu grossen Fleck -> Blau
+    fehlte. Blasses Blau zaehlt nicht mehr zur Dose."""
+    import robot.overhead_oracle as oo
+
+    calib = OverheadCalib(camera_height_m=1.5, nadir_xy_m=[0.02, 0.05])
+    geom = TableGeometry(calib)
+    m = oo.CAN_MARGIN_MM
+    mg = oo._MarginGeom(geom, m)
+    bev_m = np.full((BEV_H + 2 * m, BEV_W + 2 * m, 3), (106, 130, 142), dtype=np.uint8)    # Holz
+    u_b, v_b = mg.world_to_bev_px(0.69, 0.10, height_m=CAN_H_M)
+    u_p, _ = mg.world_to_bev_px(0.75, 0.0, height_m=0.0)
+    cv2.rectangle(bev_m, (0, int(v_b) - 120), (int(u_p) + 10, int(v_b) + 60), (177, 131, 96), -1)  # Scheibenpapier
+    cv2.circle(bev_m, (int(round(u_b)), int(round(v_b))), 40, (190, 117, 26), -1)               # Blau-Deckel
+
+    blues = detect_can_candidates_bev(bev_m, geom, margin_mm=m)["blue"]
+    assert len(blues) == 1
+    assert math.hypot(blues[0]["x_m"] - 0.69, blues[0]["y_m"] - 0.10) < 0.03
+
+
+def test_live_frame_blue_at_goal_b_and_yellow_beside_goal_a() -> None:
+    """Live 2026-12-23: Blau stand im Tor B neben Gruen, Gelb an der Bande direkt neben Tor A (y ~ 0.13); beide fehlten
+    (Blau: mit dem Scheibenpapier verschmolzen; Gelb: Deckelmitte bei x -0.742 an der Bandengrenze verworfen)."""
+    import cv2
+
+    from robot.overhead_oracle import DEFAULT_CALIB_PATH, OverheadOracle
+
+    f = Path(__file__).resolve().parent.parent / "data" / "overhead_regress" / "goal_ends_blue_yellow_2026-12-23_raw.png"
+    if not f.exists():
+        pytest.skip("local regression frame not present")
+    o = OverheadOracle(calib=OverheadCalib.load(DEFAULT_CALIB_PATH), threaded=False)
+    raw = cv2.imread(str(f))
+    for _ in range(3):
+        st, _ = o.analyze_raw(raw)
+    cans = st["cans"]
+    assert set(cans) >= {"red", "green", "blue", "yellow"}
+    assert cans["blue"]["x_m"] > 0.65 and abs(cans["blue"]["y_m"] - 0.10) < 0.04
+    assert cans["yellow"]["x_m"] < -0.70 and abs(cans["yellow"]["y_m"] - 0.13) < 0.04

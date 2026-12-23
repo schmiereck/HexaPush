@@ -59,6 +59,10 @@ VIEW_MARGIN_MM = 80
 # am Tor A bei x ~ -0.705 -> Deckel bei -0.76 ausserhalb der 1500x800-Draufsicht, Dose verloren).
 CAN_MARGIN_MM = 100
 CAN_TABLE_TOL_M = -0.025  # Dosen-Mitte (Deckelhoehe, parallaxe-korrigiert) liegt an der Bande bei |x| 0.7125 / |y| 0.3625
+# An den Stirnseiten (Tore) misst die Parallaxe-Korrektur die Deckelmitte bis ~3 cm zu weit aussen (2026-12-23: Gelb an der
+# Bande neben Tor A bei x -0.742 verworfen). Nur fuer Rot/Gruen/Gelb: blaue Flecken hinter den Toren (Schachbrett an Tor A,
+# Stoff hinter Tor B) landen nach der Deckel-Korrektur ebenfalls bei |x| ~ 0.74, Blau behaelt CAN_TABLE_TOL_M.
+CAN_TABLE_TOL_X_M = 0.005
 CAN_H_M = 0.11
 CAN_R_M = 0.0375
 ROBOT_BODY_MARKER_H_M = 0.095
@@ -582,8 +586,9 @@ def detect_can_candidates_bev(
 
     `margin_mm > 0`: `bev_bgr` ist eine Draufsicht mit Rand (`TableGeometry.warp_bev_view(raw, margin_mm)`), damit auch
     perspektivisch ueber die Bande ragende Deckel erkannt werden. `exclude_polys_bev` und die gelieferten `u_mm`/`v_mm`
-    bleiben in den normalen 1500x800-Draufsicht-Koordinaten; Kandidaten, deren Mitte nicht mind. 2.5 cm innerhalb der
-    Bande liegt, werden verworfen (z. B. blaue Schachbrett-Schatten hinter Tor A bei x ~ -0.77).
+    bleiben in den normalen 1500x800-Draufsicht-Koordinaten; Kandidaten, deren Mitte nicht mind. 2.5 cm innerhalb der Bande
+    liegt (an den Stirnseiten fuer Rot/Gruen/Gelb: hoechstens 0.5 cm jenseits), werden verworfen (z. B. blaue
+    Schachbrett-Schatten hinter Tor A).
     """
     m_mm = int(margin_mm)
     if m_mm > 0:
@@ -610,6 +615,10 @@ def detect_can_candidates_bev(
     ).astype(np.uint8) * 255
 
     # 2) BLAU / CYAN: im Hellen B-R >= 42; im dunklen Kopfschatten (V ~ 24..54) skaliert B-R mit V, S bleibt hoch!
+    #    Im neutralen Licht (2026-12-23) liest das weisse Papier der Zielscheibe an Tor B im Schatten blaeulich
+    #    (S 100..129, Lab-b 99..106, B-R 66..86) und die dunklen Ringe ebenso (S 85..143, b 105..119); beides verschmolz
+    #    mit dem Deckel einer Blau-Dose am Tor zu einem zu grossen Fleck -> Blau fehlte. Der Deckel liegt bei S >= 210,
+    #    b <= 85: blasses Blau (b > 96 und S < 150) ausserhalb des Kopfschattens gehoert nicht zur Dose.
     mask_blue = (
         (b <= 124)
         & (H >= 75)
@@ -617,6 +626,7 @@ def detect_can_candidates_bev(
         & (S >= 80)
         & (V >= 24)
         & ((b_minus_r >= 42) | ((V < 55) & (S >= 110) & (b_minus_r >= 16)))
+        & ~((b > 96) & (S < 150) & (V >= 55))
     ).astype(np.uint8) * 255
 
     # 3) GELB (Ocker/Gelbgruen-Deckel): G > R (a <= 120) trennt vom warmen Holztisch (R > G, a >= 121);
@@ -731,7 +741,8 @@ def detect_can_candidates_bev(
         for name in list(res):
             kept_c: list[dict[str, Any]] = []
             for c in res[name]:
-                if abs(c["x_m"]) > HALF_X + CAN_TABLE_TOL_M or abs(c["y_m"]) > HALF_Y + CAN_TABLE_TOL_M:
+                tol_x = CAN_TABLE_TOL_M if name == "blue" else CAN_TABLE_TOL_X_M
+                if abs(c["x_m"]) > HALF_X + tol_x or abs(c["y_m"]) > HALF_Y + CAN_TABLE_TOL_M:
                     continue
                 c["u_mm"] -= float(m_mm)
                 c["v_mm"] -= float(m_mm)

@@ -119,3 +119,19 @@ def test_goto_gives_up_when_the_robot_does_not_move() -> None:
     w = _Dead(0.0, 0.0, 0.0, seed=1)
     res = goto(w, w, (0.3, 0.0, 0.0), sleep=w.sleep, log=lambda *_: None)
     assert res["reason"] == "robot_not_moving" and res["moves"] <= 6   # pose noise can reset the count once
+
+
+def test_goto_gives_up_without_progress_when_asked() -> None:
+    """vd2 reset 2026-12-23: home_overhead oscillated near the rail and pushed the robot outwards. A robot that moves but
+    never gets closer (here: it always slides away) stops with 'no_progress' after stall_moves pulses."""
+    class _Away(_World):
+        def apply_action(self, a):
+            super().apply_action(a)
+            self.y += 0.003          # every pulse drifts away from the target at y = 0
+
+    w = _Away(0.0, 0.10, -90.0, seed=2)
+    w.fwd = 0.0                      # walking does not move it forward
+    res = goto(w, w, (0.0, 0.0, 0.0), sleep=w.sleep, log=lambda *_: None, stall_moves=10)
+    assert res["reason"] == "no_progress" and res["moves"] <= 12, res
+    w2 = _World(0.0, 0.25, -90.0, seed=2)
+    assert goto(w2, w2, (0.0, 0.0, 0.0), sleep=w2.sleep, log=lambda *_: None, stall_moves=10)["ok"]
