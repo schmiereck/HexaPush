@@ -88,14 +88,22 @@ class CommandStack:
     since_fix = property(lambda self: self.rl.since_fix)
     last = property(lambda self: self.rl.last)
 
+    def settle(self, pos, vis, pan: float) -> bool:
+        """Tell the pose memory about the last step, now that the picture after it is there. True: the robot stood still.
+        observe() does this itself; with the pose memory in the policy server the caller has to ask first (live_fsm)."""
+        if self._walk is None:
+            return False
+        (a, cycles), self._walk = self._walk, None
+        self.range.add(pos, vis, pan, a)
+        still = self.range.standstill()
+        if still:
+            self.still_steps += 1
+            a, cycles = STOP, 0.0
+        self.pf.move(a, cycles)
+        return still
+
     def observe(self, pos, vis, pan: float, tilt: float = 0.0) -> bool:
-        if self._walk is not None:
-            (a, cycles), self._walk = self._walk, None
-            self.range.add(pos, vis, pan, a)
-            if self.range.standstill():
-                self.still_steps += 1
-                a, cycles = STOP, 0.0
-            self.pf.move(a, cycles)
+        self.settle(pos, vis, pan)
         return self.rl.observe(pos, vis, pan, tilt)
 
     def step(self, pos, vis, pan: float, cs: CaptureState, tilt: float = 0.0, safety_bits: int = 0) -> int:

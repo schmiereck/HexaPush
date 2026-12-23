@@ -390,10 +390,16 @@ def main() -> None:
                     help="--home-e3a h1: optionaler Gier-Varianzfaktor fuer hexa_load e3a_yaw_var_scale (None = Server-Standard)")
     ap.add_argument("--rl-weights", default=None,
                     help="--full-stack: Pfad zu trainiertem RL-Push-Skill (.pt, obs_v1); ersetzt E3b_push+E2+E1 ueber E0")
+    ap.add_argument("--commands", action="store_true",
+                    help="--rl-weights: derselbe Auftrag als Befehle der Robotersprache (robot/planner/command_stack.py, "
+                         "ProveNet wiki/20): GRAB, TRANSPORT, RELEASE, GO Mitte, FACE anderes Tor. Losgelassen wird erst, "
+                         "wenn das Tor nah gemessen ist. Bei FAILED bleibt der Roboter stehen (kein Heimweg)")
     args = ap.parse_args()
     use_stack = bool(args.home_stack or args.full_stack)
     if args.rl_weights and not args.full_stack:
         ap.error("--rl-weights braucht --full-stack")
+    if args.commands and not args.rl_weights:
+        ap.error("--commands braucht --rl-weights")
     if args.home_e3a != "pf" and not use_stack:
         ap.error("--home-e3a braucht --home-stack oder --full-stack")
     if use_stack and args.home_overhead:
@@ -503,10 +509,18 @@ def main() -> None:
         if args.rl_weights:
             from robot.planner.rl_push import RLPushStack, load_rl_checkpoint
             rl_net, rl_meta = load_rl_checkpoint(args.rl_weights)
-            stack = RLPushStack(
-                rl_net, args.task, pose_src, fix_pan_max_deg=fix_pan,
-                look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
-            )
+            if args.commands:
+                from robot.planner.command_stack import CommandStack, goal_commands
+                stack = CommandStack(
+                    rl_net, goal_commands(args.task), pose_src, origin="planner", fix_pan_max_deg=fix_pan,
+                    look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
+                )
+                print("[live_fsm] Befehle:\n  " + "\n  ".join(stack.commands), flush=True)
+            else:
+                stack = RLPushStack(
+                    rl_net, args.task, pose_src, fix_pan_max_deg=fix_pan,
+                    look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
+                )
             print(f"[live_fsm] RL-Push-Skill geladen: {args.rl_weights} ({rl_meta.get('obs_version', 'obs_v1')})", flush=True)
         else:
             exp_params = ExpertParams(release_steps=int(args.release_steps), push_look=bool(args.stack_look_head))
@@ -519,6 +533,8 @@ def main() -> None:
             stack = PlannerStack(expert, pose_src, compass=compass, fix_pan_max_deg=fix_pan)
     prev_active_tc = int(stack.expert.tc) if (args.full_stack and stack is not None) else (args.task // 2)
     prev_cyc = 1.0
+    cmd_index: list[int] = []
+    cmd_still: list[bool] = []
     stk_phase: list[str] = []
     stk_pose: list[np.ndarray] = []
     stk_valid: list[bool] = []
@@ -599,11 +615,16 @@ def main() -> None:
                     pc_dist = np.asarray(a_pc[range_key][0], np.float32)
                     pc_pos = with_range(pc_pos, pc_dist)
             pc_dists.append(pc_dist)
+            prev_e3a, cyc_e3a = (prev_exec if step > 0 else 13), prev_cyc
+            if args.commands:
+                cmd_still.append(stack.settle(pc_pos, pc_vis, pan_deg))
+                if cmd_still[-1]:       # pushes against the board: the pose memory must not count this step
+                    prev_e3a, cyc_e3a = ACTION_STOP, 1.0
             if stack is not None and args.home_e3a != "pf":
                 h_e3a, a_e3a = _call(conn, {"op": "hexa_e3a_step"},
                                      {"fov": arrs["fov"], "per": arrs["per"], "head": arrs["head"],
-                                      "prev": np.array([prev_exec if step > 0 else 13], np.int64),
-                                      "cycles": np.array([prev_cyc], np.float32)})
+                                      "prev": np.array([prev_e3a], np.int64),
+                                      "cycles": np.array([cyc_e3a], np.float32)})
                 stack.pf.update(h_e3a, a_e3a)
             seen = stack.observe(pc_pos, pc_vis, pan_deg, tilt_deg) if (stack is not None and pc_pos is not None) else False
             g_blocked = False
@@ -690,10 +711,15 @@ def main() -> None:
                         votes = args.capture_votes
                     target_in_pusher = votes >= args.capture_votes
                 cs_live = CaptureState(pixel_target_in_pusher=target_in_pusher, pixel_any_in_pusher=px_any)
+                n_log = len(stack.log) if args.commands else 0
                 if args.rl_weights:
                     prop = stack.decide(pan_deg, cs_live, safety_bits=sb)
                 else:
                     prop = stack.decide(pan_deg, cs_live)
+                if args.commands:
+                    cmd_index.append(stack.i)
+                    for _, text in stack.log[n_log:]:
+                        print(f"[live_fsm] Befehl: {text}", flush=True)
                 cycles = 1.0
                 sg, stk_p0, _, why = stack.last
                 stk_why = why or ""
@@ -891,6 +917,8 @@ def main() -> None:
                 act = ACTION_STOP
                 reason = "expert_done" if (args.full_stack and stack is not None and stack.last is not None
                                            and stack.last[0].phase_tag == "done") else "home_done"
+                if args.commands and stack.failed:
+                    reason = f"command_failed_{stack.failed}"
 
             last = quit_req or step + 1 == total_steps
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
@@ -1032,6 +1060,17 @@ def main() -> None:
             stack_e3a=np.asarray(args.home_e3a),
             stack_e1_fired=np.asarray(json.dumps(stack.e1.fired)),
             rl_weights=np.asarray(str(args.rl_weights or "")),
+        )
+    if args.commands:       # only then, so that episodes of the old flow keep exactly their keys
+        payload.update(
+            cmd_texts=np.asarray(stack.commands),
+            cmd_log=np.asarray(json.dumps(stack.log)),
+            cmd_failed=np.asarray(stack.failed or ""),
+            cmd_finished=np.asarray(bool(stack.finished)),
+            cmd_index=np.asarray(cmd_index[:len(phases)], np.int16),
+            cmd_standstill=np.asarray(cmd_still[:len(phases)], bool),
+            cmd_regrabs=np.asarray(int(stack.regrabs), np.int16),
+            cmd_search_steps=np.asarray(int(stack.search_steps), np.int16),
         )
     snaps = gt.finish() if gt is not None else []
     if overhead is not None and snaps:

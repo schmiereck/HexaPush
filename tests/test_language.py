@@ -215,7 +215,9 @@ def test_release_needs_room_behind():
     with pytest.raises(Refusal, match="unreachable"):
         resolve("<RELEASE _ _ _>", carrying(R, (-0.5, 0.0)), "llm")
     with pytest.raises(Refusal, match="unreachable"):
-        resolve("<RELEASE _ _ _>", carrying(R, (0.2, 0.0), blue=(-0.15, 0.0)), "llm")
+        resolve("<RELEASE _ _ _>", carrying(R, (0.2, 0.0), blue=(-0.05, 0.0)), "llm")
+    # 3 cm short on a map that is off by more than that: not sure enough to stand there with the can for good
+    assert resolve("<RELEASE _ _ _>", carrying(R, (0.2, 0.0), blue=(-0.15, 0.0)), "llm").can == R
 
 
 SMALL = ["<GO _ <in_front_of 30cm _ <you _ _ _ _ _> _> _>", "<FACE _ <at _ _ <goal _ A _ _ _> _> _>",

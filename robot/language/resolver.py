@@ -272,7 +272,11 @@ def resolve(command: str | dict, w: WorldState, origin: str, next_command: str |
         if act == "RELEASE":
             x, y, th = w.pose
             back = (x - RELEASE_BACK_M * math.cos(th), y - RELEASE_BACK_M * math.sin(th))
-            if not _free(back, ROBOT_R, w, (w.carried,)):
+            # A can only counts if it is in the way for sure: next to the goal the map is 6-18 cm off and blocked 3 of 27
+            # releases with room behind (sim 2026-12-23). Refusing leaves the robot standing there with the can.
+            sure = {k: c for k, c in w.cans.items() if k != w.carried
+                    and math.hypot(back[0] - c[0], back[1] - c[1]) + w.sigma(k) + w.pose_sigma < ROBOT_R + CAN_R}
+            if sure or not _on_table(back, ROBOT_R):
                 raise Refusal("unreachable", "no room behind the robot")
             return Order(**base, subject="can", can=w.carried)
         g, part = _goal(v, w)
