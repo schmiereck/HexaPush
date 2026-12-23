@@ -308,7 +308,7 @@ _W = {}
 
 
 def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_scale=None, spec="sim_s1_v5",
-          rl_weights=None):
+          rl_weights=None, cip_encoder=None, capture_pixel_gate=0.1, capture_head_votes=2):
     import inspect
     import torch
     torch.set_num_threads(threads)
@@ -318,12 +318,19 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_sca
     # Camera-frame encoders (v18c+): sim_s1_v7 already simulates the real ~0.64x head pan gain (V7_PAN_GAIN_RANGE),
     # so it needs pan_map="live"; sim_s1_v4..v6 turn 1:1 and need pan_map="sim".
     pan_map = "live" if spec == "sim_s1_v7" else "sim"
+    sig = inspect.signature(Reader.__init__).parameters
     if encoder:
-        sig = inspect.signature(Reader.__init__).parameters
         _W["reader"] = Reader(encoder, seed, pan_map=pan_map) if "pan_map" in sig else Reader(encoder, seed)
     else:
         _W["reader"] = None
+    if cip_encoder and cip_encoder != encoder:
+        _W["cip_reader"] = Reader(cip_encoder, seed, pan_map=pan_map) if "pan_map" in sig else Reader(cip_encoder, seed)
+    else:
+        _W["cip_reader"] = _W["reader"]
     _W["encoder"] = encoder
+    _W["cip_encoder"] = cip_encoder
+    _W["capture_pixel_gate"] = float(capture_pixel_gate)
+    _W["capture_head_votes"] = int(capture_head_votes)
     _W["spec"] = spec
     _W["e3a_weights"] = e3a_weights
     _W["e3a_yaw_var_scale"] = None if e3a_yaw_var_scale is None else float(e3a_yaw_var_scale)
@@ -656,6 +663,7 @@ class _Stack:
         self._cip_hist.clear()
         self._px_hist.clear()
         self._head_hist.clear()
+        self._last_cip_reported = False
         self._prev_tc = int(getattr(ex, "tc", self.task // 2))
         if self.real_capture and self.sim is not None:
             self.sim.tracker.target_can = self._prev_tc
@@ -674,12 +682,14 @@ class _Stack:
             self.sim.tracker.target_can = tc
             sb = int(obs["safety_bits"])
             px_bit = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
-            rd = _W.get("reader")
+            rd = _W.get("cip_reader") or _W.get("reader")
             learned_p = rd.cip(obs) if (rd is not None and getattr(rd, "C", None) is not None) else None
             learned_thr = float(rd.cip_thr) if (learned_p is not None and rd.cip_thr is not None) else 1.0
+            px_gate = float(_W.get("capture_pixel_gate", 0.1))
+            head_votes_need = int(_W.get("capture_head_votes", 2))
             gate_on = (tc == 3)  # yellow pixel gate as live_fsm --capture-pixel-gate-colors 3
             cip, _ = capture_vote(px_bit, learned_p, tc, learned_thr,
-                                  0.2 if (learned_p is not None and gate_on) else None,
+                                  px_gate if (learned_p is not None and gate_on) else None,
                                   head_needs_pixel=gate_on)
             exp_phase = self.stack.expert.phase
             tag0 = self.stack.last[0].phase_tag if self.stack.last is not None else ""
@@ -700,12 +710,14 @@ class _Stack:
                 votes = sum(self._cip_hist)
                 self._px_hist = (self._px_hist + [px_bit])[-8:]
                 self._head_hist = (self._head_hist + [bool(learned_p is not None and float(learned_p[tc]) >= learned_thr)])[-8:]
-                if votes < 3 and head_votes_fire(self._head_hist, 4):
+                if votes < 3 and head_votes_fire(self._head_hist, head_votes_need):
                     votes = 3
                 target_in_pusher = votes >= 3
+            self._last_cip_reported = bool(target_in_pusher)
             cs = CaptureState(pixel_target_in_pusher=target_in_pusher, pixel_any_in_pusher=px_bit)
         else:
             cip = self.sim.can_in_pusher()
+            self._last_cip_reported = bool(cip[tc])
             cs = CaptureState(pixel_target_in_pusher=bool(cip[tc]), pixel_any_in_pusher=bool(cip.any()))
         from robot.planner.rl_push import RLPushStack
         if isinstance(self.stack, RLPushStack):
@@ -815,7 +827,9 @@ def run_episode(job):
         ctl.sim, ctl.task, ctl.spec, ctl.seed = sim, sc["task"], spec, seed * 100_000 + e
         ctl.real_capture = real_capture
         ctl.reset(home_start=True, push_to_goal=is_push)
-        t_cap, wrong, own0, looks, head_steps = None, False, None, 0, 0
+        t_cap, t_cap_rep, wrong, own0, looks, head_steps = None, None, False, None, 0, 0
+        gt_cip_steps, rep_on_gt_cip_steps, false_cap_steps = 0, 0, 0
+        first_rep_dist_cm = -1.0
         yaw_prev, turned = sim.robot_pose()[2], 0.0
         pose_errs, yaw_errs = [], []
         hold_done = 0
@@ -823,7 +837,23 @@ def run_episode(job):
         full_steps = int(job[10]) if (len(job) > 10 and job[10] is not None) else default_budget
         for t in range(full_steps):
             pos, vis = percept_rng(obs)
+            gt_cip_pre = bool(sim.can_in_pusher()[tc])
+            rx0, ry0, ryaw0 = sim.robot_pose()
+            c_pre = sim.cans_xyz()[tc, :2]
+            d_pusher_pre = float(math.hypot(c_pre[0] - (rx0 + 0.135 * math.cos(ryaw0)),
+                                            c_pre[1] - (ry0 + 0.135 * math.sin(ryaw0))))
             p = ctl.act(pos, vis, obs)
+            cip_rep = bool(getattr(ctl, "_last_cip_reported", False))
+            if gt_cip_pre:
+                gt_cip_steps += 1
+                if cip_rep:
+                    rep_on_gt_cip_steps += 1
+            if cip_rep:
+                if t_cap_rep is None:
+                    t_cap_rep = t + 1
+                    first_rep_dist_cm = round(100.0 * d_pusher_pre, 1)
+                if d_pusher_pre > 0.15:
+                    false_cap_steps += 1
             sg = ctl.stack.last[0]
             looks += int(sg.phase_tag == "look")
             x = apply_safety_shield_v1(p, obs["safety_bits"])
@@ -862,7 +892,13 @@ def run_episode(job):
         gdist_cm = 100.0 * float(np.hypot(*(sim.cans_xyz()[tc, :2] - goal_xy)))
         delivered = gdist_cm <= 25.0
         row.update(
-            captured=t_cap is not None, t_cap=t_cap if t_cap is not None else -1, wrong_capture=wrong,
+            captured=t_cap is not None, t_cap=t_cap if t_cap is not None else -1,
+            captured_rep=t_cap_rep is not None, t_cap_rep=t_cap_rep if t_cap_rep is not None else -1,
+            first_rep_dist_cm=float(first_rep_dist_cm),
+            false_cap_first=bool(t_cap_rep is not None and first_rep_dist_cm > 15.0),
+            false_cap_steps=int(false_cap_steps),
+            gt_cip_steps=int(gt_cip_steps), rep_on_gt_cip_steps=int(rep_on_gt_cip_steps),
+            wrong_capture=wrong,
             ok=((delivered if is_push else (t_cap is not None)) and perr <= TOL_CM and yerr <= TOL_DEG),
             pos_cm=round(perr, 1), yaw_deg=round(yerr, 1), own_moved_cm=round(own_cm, 1),
             turn_rev=round(turned / (2 * math.pi), 2),
@@ -1025,25 +1061,37 @@ def evaluate(a):
     from multiprocessing import Pool
     res = []
     init = (a.encoder, a.seed, a.threads, a.netresearch, getattr(a, "e3a_weights", None),
-            getattr(a, "e3a_yaw_var_scale", None), a.spec, getattr(a, "rl_weights", None))
+            getattr(a, "e3a_yaw_var_scale", None), a.spec, getattr(a, "rl_weights", None),
+            getattr(a, "cip_encoder", None), getattr(a, "capture_pixel_gate", 0.1),
+            getattr(a, "capture_head_votes", 2))
     full_steps = getattr(a, "full_steps", None)
     real_slip = bool(getattr(a, "real_slip", False))
     real_capture = bool(getattr(a, "real_capture", False))
+    task_filter = set(a.tasks) if getattr(a, "tasks", None) else None
     # Ctrl+C reaches the parent in _pool_map; leaving the with-block then terminates the workers.
     with Pool(a.procs, initializer=_init_worker, initargs=init) as pool:
         for fam in a.families:
             players = a.players if fam in CAPTURE_FAMILIES else a.home_players
+            if task_filter is not None:
+                ep_ids, idx = [], 0
+                while len(ep_ids) < a.episodes:
+                    if make_scene(fam, a.scene_seed, idx)["task"] in task_filter:
+                        ep_ids.append(idx)
+                    idx += 1
+            else:
+                ep_ids = list(range(a.episodes))
             for pl in players:
                 cap = pl if fam in CAPTURE_FAMILIES else None
                 home = pl if fam in (HOME_FAMILIES + FULL_FAMILIES) else None
                 jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard, a.real_eval,
                          full_steps, real_slip, real_capture)
-                        for e in range(a.episodes)]
+                        for e in ep_ids]
                 rows = _pool_map(pool, _run_job, jobs)
                 s = summarize(fam, rows)
                 print(fam, pl, "can_guard" if a.can_guard else "", json.dumps(s), flush=True)
                 res.append({"kind": "sim_obstacle_eval", "bench": BENCH_VERSION, "family": fam, "player": pl,
-                            "encoder": a.encoder, "scene_seed": a.scene_seed, "steps": a.steps,
+                            "encoder": a.encoder, "cip_encoder": getattr(a, "cip_encoder", None),
+                            "scene_seed": a.scene_seed, "steps": a.steps,
                             "home_steps": a.home_steps, "sim": a.spec, "can_guard": a.can_guard, "summary": s,
                             "episodes": rows})
     if a.out:
@@ -1062,6 +1110,14 @@ def main(argv=None):
     ap.add_argument("--home-players", nargs="+", default=[f"fsm:{HEXAPUSH / 'exports' / 'hexapush_home_h3bc3.npz'}"],
                     help="homing/full_trip players (h0 or stack[gt][_h1|_b1|_b1u])")
     ap.add_argument("--encoder", default="v8live")
+    ap.add_argument("--cip-encoder", default=None,
+                    help="optional separate encoder for reader.cip under --real-capture (as live_fsm --cip-encoder)")
+    ap.add_argument("--capture-pixel-gate", type=float, default=0.1,
+                    help="yellow color gate threshold under --real-capture (default 0.1 as live_fsm)")
+    ap.add_argument("--capture-head-votes", type=int, default=2,
+                    help="head-only votes in 8-step window under --real-capture (default 2 as live_fsm)")
+    ap.add_argument("--tasks", nargs="+", type=int, default=None,
+                    help="optional task-id filter (e.g. --tasks 6 7 for yellow-only evaluation)")
     ap.add_argument("--e3a-weights", default=None, help="optional path to E3aH1 weights (.pt) for stack_h1")
     ap.add_argument("--rl-weights", default=None, help="optional path to RL Push-Skill weights (.pt) for stack*_rl")
     ap.add_argument("--e3a-yaw-var-scale", type=float, default=None,
