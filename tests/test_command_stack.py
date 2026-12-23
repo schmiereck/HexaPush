@@ -89,13 +89,14 @@ class World:
 
 
 @pytest.mark.parametrize("task, side", [(0, -1), (1, 1)])
-def test_old_task_as_four_commands(task, side):
+def test_old_task_as_commands(task, side):
     w = World(goal_commands(task)).run()
     assert w.s.finished and w.s.failed is None and not w.s.assisted
-    assert w.words == [("RUNNING", "_"), ("DONE", "_")] * 4
+    assert w.words == [("RUNNING", "_"), ("DONE", "_")] * 5
     x, y = w.m.cans[0]
     assert abs(x - side * 0.75) < 0.14 and abs(y) < 0.105        # delivered, and left there
     assert np.hypot(*w.m.pose[:2]) <= 0.05
+    assert -side * math.cos(w.m.pose[2]) > math.cos(math.radians(16))        # home, facing the other goal
     for _, r in w.s.log:
         parse(r)                                                 # every report is a sentence of the language
 
@@ -129,12 +130,18 @@ def test_repeated_loss_ends_the_run():
     assert w.s.failed == "lost" and w.words.count(("FAILED", "lost")) == 2
 
 
-def test_small_steps_need_a_human_and_mark_the_run():
+def test_small_steps_must_not_replace_grabbing_or_transporting():
     face = "<FACE _ <at _ _ <goal _ A _ _ _> _> _>"
     look = "<LOOK _ <at _ _ <can red _ _ _ _> _> _>"
-    assert World([face]).run().s.failed == "not_allowed"
-    w = World([face, look], origin="human").run()
-    assert w.s.finished and w.s.assisted
+    grab, transport, release = goal_commands(0)[:3]
+    for origin in ("planner", "llm"):
+        assert World([look, grab], origin=origin).run().s.failed == "not_allowed"            # lining up by hand
+        assert World([grab, face, transport], origin=origin).run().s.failed == "not_allowed"
+        assert World([grab, face], origin=origin).run().s.failed == "not_allowed"            # can still in the gripper
+    w = World([look, grab, transport, release], origin="human").run()
+    assert w.s.finished and w.s.assisted                         # allowed for a human, but no success of the robot
+    w = World([face, look]).run()                                # nothing left to grab or carry: free
+    assert w.s.finished and not w.s.assisted
     assert abs(math.cos(w.m.pose[2]) + 1) < 0.03
 
 

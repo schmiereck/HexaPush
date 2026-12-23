@@ -15,6 +15,10 @@ A silent pusher head proves nothing (live recall 0.06..0.55 while the can was in
 
 The small sender in here only repeats whole commands: after `lost` it goes back to the GRAB of that can, at most
 max_regrabs times. It never inserts small-step commands (wiki/20 §5 rule 2). `avoid` is resolved but no skill uses it yet.
+
+Small-step commands must not rebuild what GRAB and TRANSPORT are supposed to learn (user 2026-12-23). They are therefore
+free once no GRAB or TRANSPORT follows, e.g. FACE after the way home. Before that only a human may give them, and the run
+counts as assisted.
 """
 
 from __future__ import annotations
@@ -39,12 +43,13 @@ HEAD_MAX_DEG = 45.0
 
 
 def goal_commands(task: int) -> list[str]:
-    """The old fixed task (can = task // 2, goal = task % 2) as sentences, ending in the middle of the field."""
-    color, mark = CAN_COLORS[task // 2], "AB"[task % 2]
+    """The old fixed task (can = task // 2, goal = task % 2) as sentences: deliver, go home, face the other goal."""
+    color, mark, other = CAN_COLORS[task // 2], "AB"[task % 2], "BA"[task % 2]
     return [f"<GRAB <can {color} _ _ _ _> _ _>",
             f"<TRANSPORT _ <in_front_of near _ <goal _ {mark} _ _ _> _> _>",
             "<RELEASE _ _ _>",
-            "<GO _ <in _ _ <field _ _ middle _ _> _> _>"]
+            "<GO _ <in _ _ <field _ _ middle _ _> _> _>",
+            f"<FACE _ <at _ _ <goal _ {other} _ _ _> _> _>"]
 
 
 class CommandStack:
@@ -65,7 +70,7 @@ class CommandStack:
         self.finished = False
         self.regrabs = 0
         self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
-        self.assisted = False               # a small-step command was used: the run is no success (rule 3)
+        self.assisted = False               # small-step command before the last GRAB / TRANSPORT: no success (rule 3)
         self._away = 0
         self._overshot = False
         self._last_net = False
@@ -134,7 +139,8 @@ class CommandStack:
     def _start(self, st: E3aState, cs: CaptureState) -> int | None:
         text = self.commands[self.i]
         nxt = self.commands[self.i + 1] if self.i + 1 < len(self.commands) else None
-        o, reports = receive(text, self._world(st, cs, False), self.origin, nxt, self.allow_small)
+        work_left = self.held is not None or any(c.startswith(("<GRAB ", "<TRANSPORT ")) for c in self.commands[self.i:])
+        o, reports = receive(text, self._world(st, cs, False), self.origin, nxt, self.allow_small or not work_left)
         if o is None and "FAILED not_found" in reports[0] and self.held is None and self.steps < SEARCH_STEPS:
             self.steps += 1                                 # look around first, then give up
             self.search_steps += 1
@@ -145,7 +151,7 @@ class CommandStack:
             self.failed = reports[0].split()[1]
             return None
         self.order, self.steps, self._away, self._overshot = o, 0, 0, False
-        self.assisted |= o.small
+        self.assisted |= o.small and work_left
         self.expert.wp = None
         if o.action == "GRAB":
             self.rl.tc = self.expert.tc = o.can
