@@ -395,6 +395,10 @@ def main() -> None:
                     help="--rl-weights: derselbe Auftrag als Befehle der Robotersprache (robot/planner/command_stack.py, "
                          "ProveNet wiki/20): GRAB, TRANSPORT, RELEASE, GO Mitte, FACE anderes Tor. Losgelassen wird erst, "
                          "wenn das Tor nah gemessen ist. Bei FAILED bleibt der Roboter stehen (kein Heimweg)")
+    ap.add_argument("--command", action="append", default=None, metavar="TEXT",
+                    help="--commands: eigene Befehlsfolge statt der aus --task, je Befehl einmal angeben, z. B. "
+                         "--command '<ORIENT _ _ _>'. Absender ist dann llm. --task bestimmt weiter die angenommene "
+                         "Startrichtung und die Auswertung")
     ap.add_argument("--command-port", type=int, default=0,
                     help="--commands: bei FAILED und nach dem letzten Befehl nicht enden, sondern stehen bleiben und auf Folgebefehle von aussen warten "
                          "(HTTP auf 127.0.0.1: GET /status, POST /command, POST /end; robot/planner/command_link.py). "
@@ -407,6 +411,16 @@ def main() -> None:
         ap.error("--rl-weights braucht --full-stack")
     if args.commands and not args.rl_weights:
         ap.error("--commands braucht --rl-weights")
+    if args.command:
+        from robot.language.grammar import GrammarError, parse
+        if not args.commands:
+            ap.error("--command braucht --commands")
+        for text in args.command:
+            try:
+                if "action" not in parse(text):
+                    raise GrammarError("kein Befehl")
+            except GrammarError as e:
+                ap.error(f"--command {text}: {e}")
     if args.command_port and not args.commands:
         ap.error("--command-port braucht --commands")
     if args.home_e3a != "pf" and not use_stack:
@@ -522,7 +536,8 @@ def main() -> None:
             if args.commands:
                 from robot.planner.command_stack import CommandStack, goal_commands
                 stack = CommandStack(
-                    rl_net, goal_commands(args.task), pose_src, origin="planner", fix_pan_max_deg=fix_pan,
+                    rl_net, args.command or goal_commands(args.task), pose_src,
+                    origin="llm" if args.command else "planner", fix_pan_max_deg=fix_pan,
                     look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
                 )
                 print("[live_fsm] Befehle:\n  " + "\n  ".join(stack.commands), flush=True)

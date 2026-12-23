@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import robot.live_fsm as L
-from robot.planner.contracts import FORWARD, STOP
+from robot.planner.contracts import FORWARD, STOP, TURN_LEFT
 
 GOAL_R = 0.32       # measured distance to goal A: just out of reach and never getting closer
 
@@ -207,3 +207,10 @@ def test_pose_from_outside_reaches_the_policy_server(live, port):
     start, hint = live_resets
     assert "pose" not in start and hint["pose"] == [0.1, 0.0, 1.0] and len(hint["cov"]) == 3
     assert json.loads(str(ep["cmd_follow_ups"]))[0]["cans"] == {"red": [0.2, 0.1]}
+
+
+def test_own_first_commands(live):
+    ep, _ = live("--commands", "--command", "<ORIENT _ _ _>")
+    assert list(ep["cmd_texts"]) == ["<ORIENT _ _ _>"] and TURN_LEFT in ep["action_id"] and FORWARD not in ep["action_id"]
+    with pytest.raises(SystemExit):
+        live("--commands", "--command", "<ORIENT>")
