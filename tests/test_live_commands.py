@@ -230,3 +230,14 @@ def test_stop_while_running(live, port):
     ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "20", "--steps", "400")
     done()
     assert str(ep["termination_reason"]) == "command_stopped" and len(ep["action_id"]) < 400
+
+
+def test_raw_pictures_only_with_the_switch(live, tmp_path):
+    pytest.importorskip("cv2")
+    from robot.raw_frames import load
+    ep, _ = live("--commands")
+    assert not (tmp_path / "raw").exists()
+    ep, _ = live("--commands", "--raw-dir", str(tmp_path / "raw"))
+    (f,) = (tmp_path / "raw").iterdir()
+    got = list(load(f))
+    assert [s for s, _ in got] == list(range(len(ep["action_id"]))) and got[0][1].shape == (480, 640, 3)

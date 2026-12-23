@@ -283,6 +283,9 @@ def main() -> None:
     ap.add_argument("--start-server", action="store_true", help="policy_server selbst starten")
     ap.add_argument("--host", type=str, default="192.168.2.126")
     ap.add_argument("--out-dir", type=Path, default=HEXAPUSH_ROOT / "data" / "episodes" / "live_fsm")
+    ap.add_argument("--raw-dir", type=Path, default=None,
+                    help="jedes Kamerabild in voller Aufloesung (JPEG) hier ablegen, eine Datei je Lauf, z. B. "
+                         "data/raw/live_fsm (von git ignoriert: die Bilder zeigen den Raum)")
     ap.add_argument("--no-gui", action="store_true")
     ap.add_argument("--home-npz", type=Path, default=None, help="Heim-FSM (Code h0), z. B. exports/hexapush_home_h2.npz")
     ap.add_argument("--home-steps", type=int, default=120)
@@ -605,6 +608,11 @@ def main() -> None:
             if (cv2.waitKey(1) & 0xFF) in (27, ord("x")):
                 raise KeyboardInterrupt
 
+    raw = None
+    if args.raw_dir is not None:
+        from robot.raw_frames import RawFrames
+        raw = RawFrames()
+
     bridge = RaspClawsHardwareBridge(host=args.host)
     prev_exec = ACTION_STOP
     prev_exec_gru = 13
@@ -616,6 +624,8 @@ def main() -> None:
                 break
             step_t0 = time.monotonic()
             rgb, frame_age = bridge.capture_rgb()
+            if raw is not None:
+                raw.add(step, rgb, frame_age)
             if overhead is not None:   # nur Messung: der Schnappschuss geht nirgends in die Steuerung
                 gt.add(time.time() - float(frame_age or 0.0))
             fovea, periph = extract_retina_v1(rgb)
@@ -1165,6 +1175,12 @@ def main() -> None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         mirror_file.write_text("1" if mirrors[0] else "0")
     print(f"[live_fsm] episode -> {npz_path}")
+    if raw is not None:
+        raw_path = args.raw_dir / npz_path.name
+        try:
+            print(f"[live_fsm] {raw.save(raw_path, len(payload['action_id']))} Rohbilder -> {raw_path}")
+        except OSError as exc:  # die Episode ist schon gesichert
+            print(f"[live_fsm] Rohbilder nicht gespeichert: {exc}")
 
     if frames_bgr:
         try:
