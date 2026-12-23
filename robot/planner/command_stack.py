@@ -67,7 +67,7 @@ def goal_commands(task: int) -> list[str]:
 class CommandStack:
     def __init__(self, net, commands: list[str], pose_filter, origin: str, allow_small: bool = False,
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
-                 max_regrabs: int = 2):
+                 max_regrabs: int = 2, turn_on_deg: float = 0.0):
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
         self.release_steps, self.max_regrabs = int(release_steps), int(max_regrabs)
         self.rl = RLPushStack(net, 0, pose_filter, fix_pan_max_deg=fix_pan_max_deg, look_head=look_head,
@@ -80,6 +80,8 @@ class CommandStack:
         self.log: list[tuple[int, str]] = []        # (step, report)
         self.failed: str | None = None
         self.finished = False
+        self.stopped = False                # STOP from outside while a command was running
+        self.turn_on = math.radians(turn_on_deg)    # the real robot turns on by this much after the last picture of a turn
         self.regrabs = 0
         self._regrabs_before = 0            # those of earlier sequences do not count against max_regrabs
         self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
@@ -147,7 +149,7 @@ class CommandStack:
         self._now = (st, cs)
         self._in_pusher = 0 if cs.pixel_target_in_pusher else self._in_pusher + 1
         while True:                                         # finished commands take no step of their own
-            if self.finished or self.failed:
+            if self.asks:
                 self.expert.phase = "done"
                 return self._act(Subgoal(np.zeros(2), hold_stop=True, phase_tag="done"), st, cs)
             if self.order is None:
@@ -159,7 +161,8 @@ class CommandStack:
             if reason == "":
                 break
             if self.order.action == "ORIENT" and reason is None:
-                self.pf.reanchor(self.turn.pose, SIGMA, self.turn.cans())
+                x, y, yaw = self.turn.pose
+                self.pf.reanchor((x, y, wrap(yaw + self.turn_on)), SIGMA, self.turn.cans())
                 if self._in_pusher > 5:                     # it may have slipped out: better grab again than carry nothing
                     self.held = None
                 st = self.rl.state(pan, vis, pos)
@@ -172,7 +175,7 @@ class CommandStack:
     def asks(self) -> bool:
         """The robot stands and someone outside may say how to go on. Also when all commands are done: whether the can really
         stands in front of the board and not beside it is easy to see from above, but not for the robot (wiki/20)."""
-        return bool(self.failed) or self.finished
+        return bool(self.failed) or self.finished or self.stopped
 
     # -- the outside, once the robot stands ---------------------------------------------------------------------------
     def follow_up(self, commands: list[str], origin: str, pose=None, cans: dict[str, tuple] | None = None) -> None:
@@ -180,7 +183,7 @@ class CommandStack:
         table frame; with a pose the old can map is dropped. Raises GrammarError / MeaningError and changes nothing if a
         sentence is wrong; what the robot cannot do is reported as FAILED when its turn comes."""
         if not self.asks:
-            raise ValueError("only after FAILED or when all commands are done")
+            raise ValueError("only after FAILED, STOP or when all commands are done")
         w = self._world(*self._now, False)
         if pose is not None or cans is not None:
             pose, cans = self._hint(pose, cans)
@@ -195,10 +198,11 @@ class CommandStack:
                 w.carried = {"GRAB": o.can, "RELEASE": None}.get(o.action, w.carried)
             except Refusal:
                 pass
-        self.follow_ups.append(dict(t=self.t, reason=self.failed or "", index=self.i, replaced=self.commands[self.i:],
+        self.follow_ups.append(dict(t=self.t, reason="stopped" if self.stopped else self.failed or "", index=self.i, replaced=self.commands[self.i:],
                                     commands=list(commands), origin=origin, pose=pose, cans=cans))
         self.commands = self.commands[:self.i] + list(commands)
-        self.origin, self.failed, self.finished, self.order, self.steps, self.held = origin, None, False, None, 0, held
+        self.origin, self.failed, self.finished, self.stopped = origin, None, False, False
+        self.order, self.steps, self.held = None, 0, held
         self._regrabs_before = self.regrabs
         if pose is not None:
             self.pf.reanchor(pose, HINT_SIGMA, {CAN_COLORS.index(c): xy for c, xy in cans.items()})
@@ -222,9 +226,15 @@ class CommandStack:
             raise ValueError(f"cans: {', '.join(CAN_COLORS)} with x, y in m on the table")
         return pose, cans
 
+    def stop(self) -> None:
+        """STOP from outside: end the running command now and stand. What is left waits for follow_up()."""
+        if not self.asks:
+            self.log.append((self.t, report("DONE")))
+            self.stopped, self.order = True, None
+
     def give_up(self) -> None:
         """The run is out of steps: end the current command, so that the outside is asked."""
-        if not (self.failed or self.finished):
+        if not self.asks:
             self.log.append((self.t, report("FAILED", "unreachable")))
             self.failed, self.order = "unreachable", None
 
@@ -232,7 +242,7 @@ class CommandStack:
         """What the robot itself believes, for someone outside."""
         seen = [s for s in self.range.seen if s is not None]
         known, xy = self.pf.cans_known(), self.pf.cans_world()
-        return dict(commands=self.commands, index=self.i, failed=self.failed, finished=self.finished, log=self.log,
+        return dict(commands=self.commands, index=self.i, failed=self.failed, finished=self.finished, stopped=self.stopped, log=self.log,
                     held=None if self.held is None else CAN_COLORS[self.held], pose=self.pf.pose,
                     pose_valid=bool(self.pf.pose_valid), sigma=np.sqrt(np.diag(self.pf.cov)),
                     cans={c: xy[k] for k, c in enumerate(CAN_COLORS) if known[k]},

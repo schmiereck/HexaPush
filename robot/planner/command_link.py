@@ -4,6 +4,7 @@ after FAILED or when all commands are done.
     GET  /status    {"state": "running|waiting", ...}: what the robot itself believes, never the overhead camera;
                     no answer at all = the run has ended
     POST /command   {"commands": ["<...>", ...]}  only while waiting (else 409); 400 + text for a bad sentence
+                    exception: {"commands": ["<STOP _ _ _>"]} works while the robot is running; it stands, then waits
                     optional hints, table frame of the overhead camera: "pose": [x, y, yaw in rad], "cans": {"red": [x, y]}
     POST /end       stop waiting, the run ends as it would without the link
 
@@ -19,6 +20,8 @@ import queue
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from robot.language.grammar import GrammarError, parse
 
 ORIGIN = "llm"
 ANSWER_SEC = 10.0
@@ -37,11 +40,19 @@ def plain(x):
     return x
 
 
+def _is_stop(text: str) -> bool:
+    try:
+        return parse(text).get("action") == "STOP"
+    except GrammarError:
+        return False
+
+
 class CommandLink:
     def __init__(self, port: int, wait_sec: float = 300.0):
         self.wait_sec = float(wait_sec)
         self._status: dict = {"state": "running"}
         self._waiting = False
+        self._stop = threading.Event()
         self._deadline = 0.0
         self._box: queue.Queue = queue.Queue()
         link = self
@@ -93,6 +104,9 @@ class CommandLink:
     def _ask(self, cmds: tuple[list[str], dict] | None) -> tuple[int, dict]:
         """HTTP thread: hand the message over and wait for the answer of the thread in wait()."""
         if not self._waiting:
+            if cmds is not None and len(cmds[0]) == 1 and _is_stop(cmds[0][0]):
+                self._stop.set()
+                return 200, {"ok": True, "state": "stopping"}
             return 409, {"error": "not waiting for a command", "state": self.status()["state"]}
         reply: queue.Queue = queue.Queue()
         self._box.put((cmds, reply))
@@ -101,12 +115,18 @@ class CommandLink:
         except queue.Empty:
             return 409, {"error": "the run went on or ended before the message was read"}
 
+    def stop_asked(self) -> bool:
+        """True once after a STOP came in."""
+        was, _ = self._stop.is_set(), self._stop.clear()
+        return was
+
     def wait(self, accept, idle=None) -> bool:
         """Block until accept(commands, **hints) took a sequence (True) or /end or the time limit came (False).
 
         accept raises ValueError for a bad sentence: the sender gets the text and may try again.
         idle() runs about 20 times a second (window, stop key)."""
         self._refuse_late()
+        self._stop.clear()
         self._deadline = time.monotonic() + self.wait_sec
         self._waiting = True
         try:

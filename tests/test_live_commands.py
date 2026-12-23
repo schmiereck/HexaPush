@@ -184,7 +184,7 @@ def test_no_answer_ends_the_run(live, port):
 def test_command_while_running_is_refused(port):
     from robot.planner.command_link import CommandLink
     link = CommandLink(port, 1.0)
-    assert ask(port, "/command", {"commands": ["<STOP _ _ _>"]})[0] == 409
+    assert ask(port, "/command", {"commands": ["<RELEASE _ _ _>"]})[0] == 409
     link.close()
 
 
@@ -214,3 +214,19 @@ def test_own_first_commands(live):
     assert list(ep["cmd_texts"]) == ["<ORIENT _ _ _>"] and TURN_LEFT in ep["action_id"] and FORWARD not in ep["action_id"]
     with pytest.raises(SystemExit):
         live("--commands", "--command", "<ORIENT>")
+
+
+def test_stop_while_running(live, port):
+    def sender():
+        wait_for(port, "running")
+        while ask(port, "/status")[1].get("held") != "red":
+            time.sleep(0.005)
+        assert ask(port, "/command", {"commands": ["<GO _ <in _ _ <field _ _ middle _ _> _> _>"]})[0] == 409
+        assert ask(port, "/command", {"commands": ["<STOP _ _ _>"]})[0] == 200
+        s = wait_for(port, "waiting")
+        assert s["stopped"] and s["failed"] is None
+        ask(port, "/end", {})
+    done = outside(sender)
+    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "20", "--steps", "400")
+    done()
+    assert str(ep["termination_reason"]) == "command_stopped" and len(ep["action_id"]) < 400

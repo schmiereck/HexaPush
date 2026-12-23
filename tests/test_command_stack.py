@@ -407,3 +407,22 @@ def test_hint_tells_whether_the_can_is_still_in_the_gripper(where, held):
     w.s._now = (w.s.rl.state(0.0), CaptureState())
     w.s.follow_up(["<RELEASE _ _ _>"], "llm", pose=(0, 0, 0), cans={"red": where})
     assert w.s.held == held
+
+
+def test_stop_ends_the_running_command_and_the_outside_goes_on():
+    w = World(goal_commands(0)[:3])
+    w.run(n=25)
+    assert w.s.held == 0 and not w.s.asks
+    w.s.stop()
+    w.run(n=3)
+    assert w.s.stopped and w.s.asks and not w.s.finished and w.s.failed is None and w.actions[-3:] == [0, 0, 0]
+    w.s.follow_up(["<RELEASE _ _ _>"], "llm")
+    w.run()
+    assert w.s.finished and w.s.held is None and w.s.follow_ups[0]["reason"] == "stopped"
+
+
+def test_orient_adds_what_the_robot_turns_on():
+    a, b = Lost([ORIENT], **FLIPPED), Lost([ORIENT], **FLIPPED)
+    b.s.turn_on = math.radians(7)
+    a.run(), b.run()
+    assert math.degrees(math.remainder(b.b.pose[2] - a.b.pose[2], math.tau)) == pytest.approx(7, abs=0.01)

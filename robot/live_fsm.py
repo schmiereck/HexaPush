@@ -206,6 +206,7 @@ def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int,
     return pixel or learned, learned
 
 
+TURN_ON_DEG = 7.0   # after the last picture of ORIENT the gait finishes its step (3 runs 2026-12-23: 6.7, 8.1, 6.9 deg)
 TABLE_HALF_XY = (0.75, 0.40)   # Bande innen (robot/overhead_oracle.py: 1.50 x 0.80 m)
 
 
@@ -538,7 +539,7 @@ def main() -> None:
                 stack = CommandStack(
                     rl_net, args.command or goal_commands(args.task), pose_src,
                     origin="llm" if args.command else "planner", fix_pan_max_deg=fix_pan,
-                    look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
+                    look_head=bool(args.stack_look_head), release_steps=int(args.release_steps), turn_on_deg=TURN_ON_DEG,
                 )
                 print("[live_fsm] Befehle:\n  " + "\n  ".join(stack.commands), flush=True)
             else:
@@ -758,6 +759,8 @@ def main() -> None:
                     target_in_pusher = votes >= args.capture_votes
                 cs_live = CaptureState(pixel_target_in_pusher=target_in_pusher, pixel_any_in_pusher=px_any)
                 n_log = len(stack.log) if args.commands else 0
+                if link is not None and link.stop_asked():
+                    stack.stop()
                 if link is not None and step + 1 == total_steps and not stack.finished:
                     stack.give_up()             # out of steps: ask outside instead of just ending
                     total_steps += 5
@@ -967,11 +970,11 @@ def main() -> None:
                 reason = "expert_done" if (args.full_stack and stack is not None and stack.last is not None
                                            and stack.last[0].phase_tag == "done") else "home_done"
                 if args.commands:
-                    if stack.failed:
-                        reason = f"command_failed_{stack.failed}"
+                    if stack.failed or stack.stopped:
+                        reason = f"command_failed_{stack.failed}" if stack.failed else "command_stopped"
                     if link is not None and stack.asks:
                         bridge.apply_action(ACTION_STOP)
-                        print(f"[live_fsm] {'FAILED ' + stack.failed if stack.failed else 'Alle Befehle fertig'}: warte bis zu {args.command_wait:.0f} s auf einen "
+                        print(f"[live_fsm] {'FAILED ' + stack.failed if stack.failed else 'STOP' if stack.stopped else 'Alle Befehle fertig'}: warte bis zu {args.command_wait:.0f} s auf einen "
                               f"Folgebefehl", flush=True)
                         t_wait = time.monotonic()
                         if link.wait(lambda cmds, **hints: stack.follow_up(cmds, ORIGIN, **hints), stop_key):
