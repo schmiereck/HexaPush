@@ -10,7 +10,8 @@ they are. Skills:
     GO                          _route + E2 + E1
     FACE, LOOK                  E2, head
 
-The checker alone decides when a command is finished. `lost` needs evidence: the can has to be seen away from the pusher.
+The checker alone decides when a command is finished; at a goal it also asks for the measured distance (arrival.py).
+Steps are told to the pose memory one frame later: only then the picture shows whether the robot moved. `lost` needs evidence: the can has to be seen away from the pusher.
 A silent pusher head proves nothing (live recall 0.06..0.55 while the can was in the pusher, 2026-12-23).
 
 The small sender in here only repeats whole commands: after `lost` it goes back to the GRAB of that can, at most
@@ -32,8 +33,9 @@ from robot.language.geometry import GRIPPER_AHEAD, body_thing
 from robot.language.resolver import Order, check
 from robot.language.world import CAN_COLORS, WorldState, world_from_e3a
 
+from .arrival import GoalRange
 from .contracts import LOOK_LEFT, LOOK_RIGHT, LOOK_SCAN, STOP, CaptureState, E3aState, Subgoal, to_body, wrap
-from .rl_push import RLPushStack
+from .rl_push import RL_ACT_DIM, RLPushStack
 
 STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1}
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
@@ -71,6 +73,9 @@ class CommandStack:
         self.regrabs = 0
         self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
         self.assisted = False               # small-step command before the last GRAB / TRANSPORT: no success (rule 3)
+        self.range = GoalRange()
+        self.still_steps = 0                # walking steps the pose memory was not told about: standstill at the board
+        self._walk: tuple[int, float] | None = None         # last executed action, not yet told to the pose memory
         self._away = 0
         self._overshot = False
         self._last_net = False
@@ -84,6 +89,13 @@ class CommandStack:
     last = property(lambda self: self.rl.last)
 
     def observe(self, pos, vis, pan: float, tilt: float = 0.0) -> bool:
+        if self._walk is not None:
+            (a, cycles), self._walk = self._walk, None
+            self.range.add(pos, vis, pan, a)
+            if self.range.standstill():
+                self.still_steps += 1
+                a, cycles = STOP, 0.0
+            self.pf.move(a, cycles)
         return self.rl.observe(pos, vis, pan, tilt)
 
     def step(self, pos, vis, pan: float, cs: CaptureState, tilt: float = 0.0, safety_bits: int = 0) -> int:
@@ -91,7 +103,9 @@ class CommandStack:
         return self.decide(pan, cs, safety_bits)
 
     def executed(self, a: int, cycles: float = 1.0) -> None:
-        self.rl.executed(a, cycles)
+        if 0 <= int(a) < RL_ACT_DIM:
+            self.rl._prev_a = int(a)
+        self._walk = (int(a), cycles if a in range(1, 9) else 0.0)
         if not self._last_net and self.last is not None:
             self.e1.executed(self.last[2], a)
             if self.e1.escape:
@@ -159,10 +173,16 @@ class CommandStack:
             self._set_goal(st, aim)
         elif o.action == "TRANSPORT":
             self._set_goal(st, o.target_xy)
+        self.range.reset(self.rl.tg if self._to_goal(o) else None)
         return None
 
     def _set_goal(self, st: E3aState, xy) -> None:
         self.rl.tg = self.expert.tg = int(np.argmin([math.hypot(g[0] - xy[0], g[1] - xy[1]) for g in st.goals_world_xy]))
+
+    @staticmethod
+    def _to_goal(o: Order) -> bool:
+        return (o.action == "TRANSPORT" and o.goal.anchor.cls == "goal" and o.goal.relation == "in_front_of"
+                and o.goal.distance == "near")
 
     def _judge(self, st: E3aState, cs: CaptureState) -> str | None:
         """None: fulfilled, "": still running, else the reason for FAILED."""
@@ -170,8 +190,12 @@ class CommandStack:
         if o.action == "RELEASE":
             if self.steps >= self.release_steps and not cs.pixel_target_in_pusher:
                 return None
-        elif check(o, self._world(st, cs, True)).done:
-            return None
+        else:
+            done = check(o, self._world(st, cs, True)).done
+            if self._to_goal(o):
+                done = cs.pixel_target_in_pusher and self.range.arrived(done)
+            if done:
+                return None
         if o.action == "TRANSPORT" and self._is_lost(st, cs):
             return "lost"
         return "unreachable" if self.steps >= STEP_LIMIT[o.action] else ""

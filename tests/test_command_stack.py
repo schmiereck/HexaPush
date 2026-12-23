@@ -8,6 +8,7 @@ import pytest
 from robot.language.grammar import parse
 from robot.language.resolver import check, resolve
 from robot.language.world import WorldState
+from robot.planner.arrival import GoalRange
 from robot.planner.command_stack import CommandStack, goal_commands
 from robot.planner.contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, LOOK_HOME, LOOK_LEFT, LOOK_RIGHT, TURN_LEFT,
                                      TURN_RIGHT, CaptureState, to_body)
@@ -68,6 +69,15 @@ class World:
         self.s = CommandStack(SteerNet(), commands, self.m, origin, **kw)
         self.pan, self.silent = 0.0, False
         self.actions = []
+        self.blind = False
+
+    def picture(self):
+        """What the encoder would say about the two goals; cans are left to the map."""
+        pos, vis = np.zeros((6, 2)), np.zeros(6)
+        for g, x in enumerate((-0.75, 0.75)):
+            pos[4 + g] = to_body(self.m.pose, (x, 0.0))
+            vis[4 + g] = float(pos[4 + g][0] > 0.05 and abs(pos[4 + g][1]) < pos[4 + g][0] and not self.blind)
+        return pos, vis
 
     def run(self, n=400, each=None):
         for t in range(n):
@@ -75,7 +85,7 @@ class World:
                 each(self, t)
             c = self.m.carried
             cs = CaptureState(pixel_target_in_pusher=c is not None and c == self.s.expert.tc and not self.silent)
-            a = self.s.step(np.zeros((6, 2)), np.zeros(6), self.pan, cs)
+            a = self.s.step(*self.picture(), self.pan, cs)
             self.actions.append(a)
             if self.s.finished or self.s.failed:
                 break
@@ -163,3 +173,43 @@ def test_map_behind_the_goal_board_still_counts_as_arrived():
     assert not check(o, before).done
     assert check(o, WorldState((0.98, 0.02, 0.1), carried=2)).done
     assert not check(o, WorldState((0.98, 0.30, 0.1), carried=2)).done       # beside the board stays wrong
+
+
+def test_arrival_at_a_goal_needs_a_measured_distance():
+    """The map alone is not trusted at the board (sim 2026-12-23: 23 of 43 arrivals wrong)."""
+    def hide(w, t):
+        w.blind = True
+    assert World(goal_commands(0)).run(each=hide).s.failed == "unreachable"
+
+
+def test_goal_range_rules():
+    def feed(rows, act=FORWARD):
+        g = GoalRange()
+        g.reset(1)
+        for r in rows:
+            pos, vis = np.zeros((6, 2)), np.zeros(6)
+            if r is not None:
+                pos[5], vis[5] = (r, 0.0), 1.0
+            g.add(pos, vis, 0.0, act)
+        return g
+    assert feed([0.31, 0.29, 0.26]).arrived(False) is False      # one short reading is not enough
+    assert feed([0.27, 0.27, 0.26]).arrived(False)
+    assert feed([0.29, None, None, None]).arrived(True) and not feed([0.29, None, None, None]).arrived(False)
+    assert not feed([0.60] * 6).arrived(True)                    # map says yes, but the goal is measured far away
+    assert not feed([None] * 6).arrived(True)
+    assert feed([0.25, 0.251, 0.249, 0.25, 0.25]).standstill()
+    assert not feed([0.37, 0.34, 0.31, 0.28, 0.25]).standstill()
+    assert not feed([0.25] * 5, act=TURN_LEFT).standstill()
+    assert not feed([0.80] * 5).standstill()                     # far away a flat reading means nothing
+
+
+def test_pose_memory_is_not_told_about_steps_against_the_board():
+    s = CommandStack(SteerNet(), goal_commands(1), Map((0.5, 0, 0), {0: (0.635, 0)}), "planner")
+    cs = CaptureState(pixel_target_in_pusher=True)
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[5], vis[5] = (0.32, 0.0), 1.0                            # just out of reach, never getting closer
+    for _ in range(12):
+        s.step(pos, vis, 0.0, cs)
+        s.executed(FORWARD)
+    assert s.order.action == "TRANSPORT" and s.still_steps >= 5
+    assert s.pf.pose[0] < 0.5 + 0.03 * 8

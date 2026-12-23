@@ -934,7 +934,8 @@ def run_episode(job):
             st_ = ctl.stack
             if hasattr(st_, "log"):
                 row.update(cmd_log=[list(x) for x in st_.log], cmd_failed=st_.failed, cmd_regrabs=st_.regrabs,
-                           cmd_search_steps=st_.search_steps, cmd_assisted=st_.assisted)
+                           cmd_search_steps=st_.search_steps, cmd_assisted=st_.assisted,
+                           cmd_still_steps=st_.still_steps)
     else:
         gt, ctl = _player(home_p)
         if isinstance(ctl, (_Oracle, _E3aHome)):
