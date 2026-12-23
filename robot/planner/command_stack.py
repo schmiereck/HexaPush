@@ -1,0 +1,261 @@
+"""CommandStack: runs robot-language commands with the existing skills (stage 3 of ProveNet wiki/20).
+
+    text -> resolve() -> order_v1 -> one skill -> check() -> DONE / FAILED + reason -> next command
+
+Drop-in for RLPushStack / PlannerStack (same observe / decide / step / executed, last, expert.phase). E3a and E0 stay as
+they are. Skills:
+    GRAB, TRANSPORT to a goal   RL push net, called exactly as in RLPushStack (its own arrival rule is switched off)
+    TRANSPORT elsewhere         _route + E2 + E1; the net has only ever been trained on the two goals
+    RELEASE                     release_steps backwards
+    GO                          _route + E2 + E1
+    FACE, LOOK                  E2, head
+
+The checker alone decides when a command is finished. `lost` needs evidence: the can has to be seen away from the pusher.
+A silent pusher head proves nothing (live recall 0.06..0.55 while the can was in the pusher, 2026-12-23).
+
+The small sender in here only repeats whole commands: after `lost` it goes back to the GRAB of that can, at most
+max_regrabs times. It never inserts small-step commands (wiki/20 §5 rule 2). `avoid` is resolved but no skill uses it yet.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from robot.language.describe import receive, report, success_statement
+from robot.language.geometry import GRIPPER_AHEAD, body_thing
+from robot.language.resolver import Order, check
+from robot.language.world import CAN_COLORS, WorldState, world_from_e3a
+
+from .contracts import LOOK_LEFT, LOOK_RIGHT, LOOK_SCAN, STOP, CaptureState, E3aState, Subgoal, to_body, wrap
+from .rl_push import RLPushStack
+
+STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1}
+LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
+LOST_STEPS = 3                  # ... in this many sightings
+SEARCH_STEPS = 30               # turn on the spot this long before not_found is reported
+HEAD_MAX_DEG = 45.0
+
+
+def goal_commands(task: int) -> list[str]:
+    """The old fixed task (can = task // 2, goal = task % 2) as sentences, ending in the middle of the field."""
+    color, mark = CAN_COLORS[task // 2], "AB"[task % 2]
+    return [f"<GRAB <can {color} _ _ _ _> _ _>",
+            f"<TRANSPORT _ <in_front_of near _ <goal _ {mark} _ _ _> _> _>",
+            "<RELEASE _ _ _>",
+            "<GO _ <in _ _ <field _ _ middle _ _> _> _>"]
+
+
+class CommandStack:
+    def __init__(self, net, commands: list[str], pose_filter, origin: str, allow_small: bool = False,
+                 fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
+                 max_regrabs: int = 2):
+        self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
+        self.release_steps, self.max_regrabs = int(release_steps), int(max_regrabs)
+        self.rl = RLPushStack(net, 0, pose_filter, fix_pan_max_deg=fix_pan_max_deg, look_head=look_head,
+                              push_tol_m=-1.0, release_steps=release_steps)
+        self.i = 0                          # command being executed
+        self.order: Order | None = None
+        self.steps = 0                      # steps spent on it
+        self.held: int | None = None        # can in the gripper: set by GRAB, cleared by RELEASE or `lost`
+        self.t = 0
+        self.log: list[tuple[int, str]] = []        # (step, report)
+        self.failed: str | None = None
+        self.finished = False
+        self.regrabs = 0
+        self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
+        self.assisted = False               # a small-step command was used: the run is no success (rule 3)
+        self._away = 0
+        self._overshot = False
+        self._last_net = False
+        self._point_tc()
+
+    # -- the interface of the other stacks ---------------------------------------------------------------------------
+    expert = property(lambda self: self.rl.expert)
+    pf = property(lambda self: self.rl.pf)
+    e1 = property(lambda self: self.rl.e1)
+    since_fix = property(lambda self: self.rl.since_fix)
+    last = property(lambda self: self.rl.last)
+
+    def observe(self, pos, vis, pan: float, tilt: float = 0.0) -> bool:
+        return self.rl.observe(pos, vis, pan, tilt)
+
+    def step(self, pos, vis, pan: float, cs: CaptureState, tilt: float = 0.0, safety_bits: int = 0) -> int:
+        self.observe(pos, vis, pan, tilt)
+        return self.decide(pan, cs, safety_bits)
+
+    def executed(self, a: int, cycles: float = 1.0) -> None:
+        self.rl.executed(a, cycles)
+        if not self._last_net and self.last is not None:
+            self.e1.executed(self.last[2], a)
+            if self.e1.escape:
+                self.expert.wp = None
+
+    # -- one step ----------------------------------------------------------------------------------------------------
+    def decide(self, pan: float, cs: CaptureState, safety_bits: int = 0) -> int:
+        self.t += 1
+        if self.held is not None and cs.pixel_target_in_pusher and hasattr(self.pf, "set_carried"):
+            self.pf.set_carried(self.held)
+        pos, vis = self.rl._seen
+        st = self.rl.state(pan, vis, pos)
+        while True:                                         # finished commands take no step of their own
+            if self.finished or self.failed:
+                self.expert.phase = "done"
+                return self._act(Subgoal(np.zeros(2), hold_stop=True, phase_tag="done"), st, cs)
+            if self.order is None:
+                a = self._start(st, cs)
+                if a is not None:
+                    return a
+                continue
+            reason = self._judge(st, cs)
+            if reason == "":
+                break
+            self._close(reason, st, cs)
+        self.steps += 1
+        return self._run(st, cs, pan, safety_bits)
+
+    # -- command bookkeeping -----------------------------------------------------------------------------------------
+    def _point_tc(self) -> None:
+        """The capture vote outside reads expert.tc: name the can of the next GRAB before that order is resolved."""
+        for c in self.commands[self.i:]:
+            k = next((k for k, name in enumerate(CAN_COLORS) if c.startswith(f"<GRAB <can {name} ")), None)
+            if k is not None:
+                self.rl.tc = self.expert.tc = k
+                return
+
+    def _world(self, st: E3aState, cs: CaptureState, seen_only: bool) -> WorldState:
+        """seen_only: the pusher has to confirm the can in this very frame (checks); else the held can counts."""
+        w = world_from_e3a(st, cs, self.rl.tc)
+        if not seen_only:
+            w.carried = self.held
+        return w
+
+    def _start(self, st: E3aState, cs: CaptureState) -> int | None:
+        text = self.commands[self.i]
+        nxt = self.commands[self.i + 1] if self.i + 1 < len(self.commands) else None
+        o, reports = receive(text, self._world(st, cs, False), self.origin, nxt, self.allow_small)
+        if o is None and "FAILED not_found" in reports[0] and self.held is None and self.steps < SEARCH_STEPS:
+            self.steps += 1                                 # look around first, then give up
+            self.search_steps += 1
+            self.expert.phase = "search"
+            return self._act(Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search"), st, cs)
+        self.log += [(self.t, r) for r in reports]
+        if o is None:
+            self.failed = reports[0].split()[1]
+            return None
+        self.order, self.steps, self._away, self._overshot = o, 0, 0, False
+        self.assisted |= o.small
+        self.expert.wp = None
+        if o.action == "GRAB":
+            self.rl.tc = self.expert.tc = o.can
+            aim = o.hint_xy or o.target_xy
+            self._set_goal(st, aim)
+        elif o.action == "TRANSPORT":
+            self._set_goal(st, o.target_xy)
+        return None
+
+    def _set_goal(self, st: E3aState, xy) -> None:
+        self.rl.tg = self.expert.tg = int(np.argmin([math.hypot(g[0] - xy[0], g[1] - xy[1]) for g in st.goals_world_xy]))
+
+    def _judge(self, st: E3aState, cs: CaptureState) -> str | None:
+        """None: fulfilled, "": still running, else the reason for FAILED."""
+        o = self.order
+        if o.action == "RELEASE":
+            if self.steps >= self.release_steps and not cs.pixel_target_in_pusher:
+                return None
+        elif check(o, self._world(st, cs, True)).done:
+            return None
+        if o.action == "TRANSPORT" and self._is_lost(st, cs):
+            return "lost"
+        return "unreachable" if self.steps >= STEP_LIMIT[o.action] else ""
+
+    def _is_lost(self, st: E3aState, cs: CaptureState) -> bool:
+        k = self.held
+        if cs.pixel_target_in_pusher:
+            self._away = 0
+        elif st.pose_valid and st.can_known[k] and int(st.can_age_steps[k]) == 0:
+            g = body_thing("gripper", st.pose_xy_yaw).xy
+            c = st.cans_world_xy[k]
+            self._away = self._away + 1 if math.hypot(c[0] - g[0], c[1] - g[1]) > LOST_DIST_M else 0
+        return self._away >= LOST_STEPS
+
+    def _close(self, reason: str | None, st: E3aState, cs: CaptureState) -> None:
+        o, self.order, self.steps = self.order, None, 0
+        if reason is None:
+            self.held = {"GRAB": o.can, "RELEASE": None}.get(o.action, self.held)
+            self.log.append((self.t, report("DONE", "_", success_statement(o, self._world(st, cs, False)))))
+            self.i += 1
+            self._point_tc()
+            self.finished = self.i >= len(self.commands)
+            return
+        self.log.append((self.t, report("FAILED", reason)))
+        if reason == "lost":
+            can, self.held = self.held, None
+            back = [j for j in range(self.i) if self.commands[j].startswith("<GRAB ")]
+            if back and self.regrabs < self.max_regrabs:
+                self.regrabs += 1
+                self.i = back[-1]
+                self.rl.tc = self.expert.tc = can
+                return
+        self.failed = reason
+
+    # -- skills ------------------------------------------------------------------------------------------------------
+    def _act(self, sg: Subgoal, st: E3aState, cs: CaptureState) -> int:
+        self._last_net = False
+        a0 = self.rl.e2.step(sg, st)
+        a, why = self.e1.filter(a0, sg, st, cs)
+        self.rl.last = (sg, a0, a, why)
+        return a
+
+    def _run(self, st: E3aState, cs: CaptureState, pan: float, safety_bits: int) -> int:
+        o, ex = self.order, self.expert
+        if o.action == "GRAB" or (o.action == "TRANSPORT" and o.goal.anchor.cls == "goal"):
+            self._last_net = True
+            self.rl._push_steps = 0                         # keeps RLPushStack's own arrival rule asleep
+            return self.rl.decide(pan, cs, safety_bits)
+        if o.action == "RELEASE":
+            ex.phase = "release"
+            return self._act(Subgoal(np.array([-0.10, 0.0]), tol_pos_m=0.0, reverse_ok=True, phase_tag="release"), st, cs)
+        if o.action in ("FACE", "LOOK"):
+            ex.phase = "home_face"
+            e = wrap(math.atan2(o.target_xy[1] - st.pose_xy_yaw[1], o.target_xy[0] - st.pose_xy_yaw[0])
+                     - float(st.pose_xy_yaw[2]))
+            if o.action == "LOOK" and abs(math.degrees(e)) <= HEAD_MAX_DEG + 7.5:
+                return self._head(math.degrees(e), pan)
+            return self._act(Subgoal(np.zeros(2), target_yaw_body_rad=e, tol_pos_m=1.0, tol_yaw_rad=math.radians(5),
+                                     phase_tag="home_face"), st, cs)
+        carrying = o.action == "TRANSPORT"
+        ex.phase = "push_point" if carrying else "home"
+        look = ex._look(st)
+        if look is not None:
+            return self._act(look, st, cs)
+        body = np.asarray(o.target_xy, float)
+        if o.subject == "gripper" and o.target_yaw is not None:
+            u = np.array([math.cos(o.target_yaw), math.sin(o.target_yaw)])
+            body = body - GRIPPER_AHEAD * u
+            if math.hypot(*(body - st.pose_xy_yaw[:2])) <= 0.03:
+                return self._act(Subgoal(np.zeros(2), target_yaw_body_rad=wrap(o.target_yaw - float(st.pose_xy_yaw[2])),
+                                         tol_pos_m=1.0, tol_yaw_rad=math.radians(5), phase_tag="home_face"), st, cs)
+        pt, tag = ex._route(st, body, [k for k in range(4) if k != self.held])
+        if carrying:
+            # The can rides ahead of the body: once the target is closer than that it cannot be hit any more. Walk on and
+            # come back, walking backwards would lose the can.
+            d = math.hypot(*(body - st.pose_xy_yaw[:2]))
+            self._overshot = d < (0.30 if self._overshot else GRIPPER_AHEAD - 0.03)
+            rel = np.array([0.30, 0.0]) if self._overshot else to_body(st.pose_xy_yaw, pt)
+            return self._act(Subgoal(rel, tol_pos_m=0.0, maul_freigabe=self.held,
+                                     wand_schieben_ok=True, carrying=True, phase_tag="push_point"), st, cs)
+        near = tag == "direct" and math.hypot(*(body - st.pose_xy_yaw[:2])) <= 0.16
+        return self._act(Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, reverse_ok=near,
+                                 phase_tag="home" if tag == "direct" else "home_detour"), st, cs)
+
+    def _head(self, bearing: float, pan: float) -> int:
+        self._last_net = False
+        want = max(-HEAD_MAX_DEG, min(HEAD_MAX_DEG, bearing))
+        a = LOOK_LEFT if want - pan > 7.5 else LOOK_RIGHT if want - pan < -7.5 else STOP
+        self.rl.last = (Subgoal(np.zeros(2), phase_tag="look"), a, a, None)
+        return a
+
+
+__all__ = ["CommandStack", "goal_commands", "STEP_LIMIT"]

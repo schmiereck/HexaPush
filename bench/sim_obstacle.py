@@ -128,6 +128,14 @@ def in_goal_zone(p, extra=0.06):
     return abs(p[0]) > TABLE_X - 0.18 and abs(p[1]) < GOAL_W / 2 + extra
 
 
+def _goal_gap(p, tg):
+    """(can edge to goal board in cm, delivered as defined in ProveNet wiki/20 §4: at most 10 cm and in front of it)."""
+    from robot.language.geometry import PLACES, gap, margin
+    g = next(t for t in PLACES if t.cls == "goal" and t.mark == "AB"[tg])
+    p = (float(p[0]), float(p[1]))
+    return round(100 * gap(p, CAN_R, g), 1), bool(margin(p, CAN_R, "in_front_of", "near", g, g.normal) >= 0)
+
+
 def in_pusher(pose, p):
     rx, ry = to_robot(pose, p)
     return 0.085 < rx < 0.175 + CAN_R and abs(ry) < 0.05
@@ -650,7 +658,12 @@ class _Stack:
                 assert rw, "stack*_rl player requires --rl-weights <path.pt>"
                 rl_net, _ = load_rl_checkpoint(rw)
                 _W["rl_net"] = rl_net
-            self.stack = RLPushStack(rl_net, self.task, pf, fix_pan_max_deg=pan_eff, look_head=headlook)
+            if "_cmd" in self.variant:                 # the same task as robot-language commands (ProveNet wiki/20)
+                from robot.planner.command_stack import CommandStack, goal_commands
+                self.stack = CommandStack(rl_net, goal_commands(self.task), pf, origin="planner",
+                                          fix_pan_max_deg=pan_eff, look_head=headlook)
+            else:
+                self.stack = RLPushStack(rl_net, self.task, pf, fix_pan_max_deg=pan_eff, look_head=headlook)
             ex = self.stack.expert
         else:
             ex = SingleCanToGoal(self.task, ep, push_to_goal=push_to_goal)
@@ -719,8 +732,9 @@ class _Stack:
             cip = self.sim.can_in_pusher()
             self._last_cip_reported = bool(cip[tc])
             cs = CaptureState(pixel_target_in_pusher=bool(cip[tc]), pixel_any_in_pusher=bool(cip.any()))
+        from robot.planner.command_stack import CommandStack
         from robot.planner.rl_push import RLPushStack
-        if isinstance(self.stack, RLPushStack):
+        if isinstance(self.stack, (RLPushStack, CommandStack)):
             return self.stack.step(pos, vis, float(obs["head_pan_deg"]), cs, float(obs["head_tilt_deg"]),
                                    safety_bits=int(obs["safety_bits"]))
         return self.stack.step(pos, vis, float(obs["head_pan_deg"]), cs, float(obs["head_tilt_deg"]))
@@ -833,6 +847,7 @@ def run_episode(job):
         yaw_prev, turned = sim.robot_pose()[2], 0.0
         pose_errs, yaw_errs = [], []
         hold_done = 0
+        t_release, release_gap_cm, release_ok = None, None, None      # truth at the moment the robot lets go
         default_budget = max(home_steps, 240 if is_push else 160)
         full_steps = int(job[10]) if (len(job) > 10 and job[10] is not None) else default_budget
         for t in range(full_steps):
@@ -856,6 +871,9 @@ def run_episode(job):
                     false_cap_steps += 1
             sg = ctl.stack.last[0]
             looks += int(sg.phase_tag == "look")
+            if t_release is None and sg.phase_tag == "release":
+                t_release = t + 1
+                release_gap_cm, release_ok = _goal_gap(c_pre, tg)
             x = apply_safety_shield_v1(p, obs["safety_bits"])
             blocked += x != p
             head_steps += int(x in (9, 10, 11, 12))
@@ -910,7 +928,13 @@ def run_episode(job):
         )
         if is_push:
             row.update(goal_dist_cm=round(gdist_cm, 1), delivered=bool(delivered),
-                       in_goal=bool(sim.in_goal()[tc, tg]))
+                       in_goal=bool(sim.in_goal()[tc, tg]), t_release=t_release if t_release is not None else -1,
+                       release_gap_cm=release_gap_cm, release_ok=release_ok)
+            row["goal_gap_cm"], row["at_goal"] = _goal_gap(sim.cans_xyz()[tc, :2], tg)
+            st_ = ctl.stack
+            if hasattr(st_, "log"):
+                row.update(cmd_log=[list(x) for x in st_.log], cmd_failed=st_.failed, cmd_regrabs=st_.regrabs,
+                           cmd_search_steps=st_.search_steps, cmd_assisted=st_.assisted)
     else:
         gt, ctl = _player(home_p)
         if isinstance(ctl, (_Oracle, _E3aHome)):
@@ -1040,6 +1064,9 @@ def summarize(family, rows):
                 in_goal_rate=round(float(np.mean([r["in_goal"] for r in rows])), 3),
                 goal_dist_cm_median=round(float(np.median([r["goal_dist_cm"] for r in rows])), 1),
             )
+            rel = [r for r in rows if r["t_release"] > 0]
+            out.update(at_goal_rate=round(float(np.mean([r["at_goal"] for r in rows])), 3), released=len(rel),
+                       false_release=sum(not r["release_ok"] for r in rel))
     else:
         T = np.array([r["turn_rev"] for r in rows])
         out.update(ok_rate=round(float(np.mean([r["ok"] for r in rows])), 3),

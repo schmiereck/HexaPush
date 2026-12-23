@@ -1,0 +1,158 @@
+"""CommandStack: command order, reports and reasons on a small kinematic table without MuJoCo or trained weights."""
+
+import math
+
+import numpy as np
+import pytest
+
+from robot.language.grammar import parse
+from robot.language.resolver import check, resolve
+from robot.language.world import WorldState
+from robot.planner.command_stack import CommandStack, goal_commands
+from robot.planner.contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, LOOK_HOME, LOOK_LEFT, LOOK_RIGHT, TURN_LEFT,
+                                     TURN_RIGHT, CaptureState, to_body)
+
+AHEAD = 0.135
+
+
+class Map:
+    """Perfect map: what E3a would hold."""
+
+    def __init__(self, pose, cans):
+        self.pose, self.cans = np.array(pose, float), {k: np.array(v, float) for k, v in cans.items()}
+        self.cov, self.pose_valid, self.fixes = np.diag([1e-4, 1e-4, 1e-4]), True, 0
+        self.can_age = np.zeros(4, int)
+        self.carried = None
+
+    def cans_world(self):
+        return np.array([self.cans.get(k, (np.nan, np.nan)) for k in range(4)])
+
+    def cans_known(self):
+        return np.array([k in self.cans for k in range(4)])
+
+    def observe(self, *_):
+        self.fixes += 1
+
+    def set_carried(self, k):
+        pass
+
+    def move(self, a, cycles):
+        x, y, th = self.pose
+        v = {FORWARD: .03, BACKWARD: -.03, ARC_LEFT: .025, ARC_RIGHT: .025}.get(a, 0.0)
+        w = {TURN_LEFT: 14, TURN_RIGHT: -14, ARC_LEFT: 5, ARC_RIGHT: -5}.get(a, 0.0)
+        self.pose = np.array([x + v * math.cos(th), y + v * math.sin(th), th + math.radians(w)])
+        for k, c in self.cans.items():
+            rel = to_body(self.pose, c)
+            if v > 0 and 0.05 < rel[0] < AHEAD + 0.01 and abs(rel[1]) < 0.06:
+                self.carried = k
+        if v < 0:
+            self.carried = None
+        if self.carried is not None:
+            th = self.pose[2]
+            self.cans[self.carried] = self.pose[:2] + AHEAD * np.array([math.cos(th), math.sin(th)])
+
+
+class SteerNet:
+    """Stands in for the trained net: steer at the can, then at the goal (obs_v1 layout)."""
+
+    def act_greedy(self, obs, mask=None):
+        b = math.atan2(obs[10], obs[11]) if obs[28] else math.atan2(obs[3], obs[4])
+        if abs(b) > 0.25:
+            return TURN_LEFT if b > 0 else TURN_RIGHT
+        return ARC_LEFT if b > 0.05 else ARC_RIGHT if b < -0.05 else FORWARD
+
+
+class World:
+    def __init__(self, commands, pose=(0, 0, 0), cans=None, origin="planner", **kw):
+        self.m = Map(pose, cans or {0: (-0.35, 0.05)})
+        self.s = CommandStack(SteerNet(), commands, self.m, origin, **kw)
+        self.pan, self.silent = 0.0, False
+        self.actions = []
+
+    def run(self, n=400, each=None):
+        for t in range(n):
+            if each:
+                each(self, t)
+            c = self.m.carried
+            cs = CaptureState(pixel_target_in_pusher=c is not None and c == self.s.expert.tc and not self.silent)
+            a = self.s.step(np.zeros((6, 2)), np.zeros(6), self.pan, cs)
+            self.actions.append(a)
+            if self.s.finished or self.s.failed:
+                break
+            self.pan = {LOOK_LEFT: self.pan + 15, LOOK_RIGHT: self.pan - 15, LOOK_HOME: 0.0}.get(a, self.pan)
+            self.s.executed(a, 1.0)                              # moves the map, which is the truth here
+        return self
+
+    @property
+    def words(self):
+        return [(r.split()[0][1:], r.split()[1].rstrip(">")) for _, r in self.s.log]
+
+
+@pytest.mark.parametrize("task, side", [(0, -1), (1, 1)])
+def test_old_task_as_four_commands(task, side):
+    w = World(goal_commands(task)).run()
+    assert w.s.finished and w.s.failed is None and not w.s.assisted
+    assert w.words == [("RUNNING", "_"), ("DONE", "_")] * 4
+    x, y = w.m.cans[0]
+    assert abs(x - side * 0.75) < 0.14 and abs(y) < 0.105        # delivered, and left there
+    assert np.hypot(*w.m.pose[:2]) <= 0.05
+    for _, r in w.s.log:
+        parse(r)                                                 # every report is a sentence of the language
+
+
+def test_unseen_can_is_searched_then_reported():
+    w = World(goal_commands(4)).run()                            # blue is not on the map
+    assert w.words == [("FAILED", "not_found")] and w.s.search_steps == 30
+    assert set(w.actions[:-1]) == {TURN_LEFT}
+
+
+def test_silent_pusher_head_is_not_lost_but_a_can_seen_elsewhere_is():
+    def mute(w, t):
+        w.silent = w.s.order is not None and w.s.order.action == "TRANSPORT" and t % 5 != 0
+    w = World(goal_commands(0)).run(each=mute)
+    assert w.s.finished and w.s.regrabs == 0
+
+    state = {"n": 0}
+
+    def drop(w, t):
+        if w.s.order is not None and w.s.order.action == "TRANSPORT" and state["n"] == 0 and w.s.steps == 4:
+            state["n"], w.m.carried, w.m.cans[0] = 1, None, np.array([-0.2, 0.25])
+    w = World(goal_commands(0)).run(each=drop)
+    assert ("FAILED", "lost") in w.words and w.s.regrabs == 1 and w.s.finished
+
+
+def test_repeated_loss_ends_the_run():
+    def drop(w, t):
+        if w.m.carried is not None and w.s.order is not None and w.s.order.action == "TRANSPORT":
+            w.m.carried, w.m.cans[0] = None, w.m.cans[0] * [1, 0] + [0, 0.3 * (1 if t % 2 else -1)]
+    w = World(goal_commands(0), max_regrabs=1).run(n=900, each=drop)
+    assert w.s.failed == "lost" and w.words.count(("FAILED", "lost")) == 2
+
+
+def test_small_steps_need_a_human_and_mark_the_run():
+    face = "<FACE _ <at _ _ <goal _ A _ _ _> _> _>"
+    look = "<LOOK _ <at _ _ <can red _ _ _ _> _> _>"
+    assert World([face]).run().s.failed == "not_allowed"
+    w = World([face, look], origin="human").run()
+    assert w.s.finished and w.s.assisted
+    assert abs(math.cos(w.m.pose[2]) + 1) < 0.03
+
+
+def test_transport_to_a_place_that_is_no_goal():
+    w = World([goal_commands(0)[0], "<TRANSPORT _ <in _ _ <field _ _ middle _ _> _> _>", "<RELEASE _ _ _>"]).run()
+    assert w.s.finished and np.hypot(*w.m.cans[0]) < 0.08
+
+
+def test_stop_and_order_of_failures():
+    assert World(["<STOP _ _ _>"]).run().s.finished
+    w = World(["<RELEASE _ _ _>", "<STOP _ _ _>"]).run()
+    assert w.s.failed == "precondition" and len(w.s.log) == 1     # nothing after a failure
+
+
+def test_map_behind_the_goal_board_still_counts_as_arrived():
+    """Live 2026-12-23 (yab2 L2): can in the goal, legs keep walking, the map puts the robot behind the board."""
+    before = WorldState((0.3, 0.0, 0.0), carried=2)
+    o = resolve("<TRANSPORT _ <in_front_of near _ <goal _ B _ _ _> _> _>", before, "planner")
+    assert not check(o, before).done
+    assert check(o, WorldState((0.98, 0.02, 0.1), carried=2)).done
+    assert not check(o, WorldState((0.98, 0.30, 0.1), carried=2)).done       # beside the board stays wrong

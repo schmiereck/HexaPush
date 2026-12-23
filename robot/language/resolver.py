@@ -306,7 +306,11 @@ def resolve(command: str | dict, w: WorldState, origin: str, next_command: str |
 
 
 def _carried_xy(w: WorldState) -> XY:
-    return body_thing("gripper", w.pose).xy
+    """The carried can, limited to the table: a can cannot be behind a rail. While the robot pushes against the goal board
+    its legs keep walking and the map drifts out of the table (live 2026-12-23: up to 0.38 m)."""
+    x, y = body_thing("gripper", w.pose).xy
+    lx, ly = TABLE_X - CAN_R, TABLE_Y - CAN_R
+    return (min(max(x, -lx), lx), min(max(y, -ly), ly))
 
 
 def _hint(next_command, t: Thing, w: WorldState) -> XY | None:
