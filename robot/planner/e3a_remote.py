@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-from robot.target_memory import OBJ_Z, in_view
+from robot.target_memory import MOTION_TRAIN, OBJ_Z, in_view
 
 from .contracts import to_body, wrap
 
@@ -78,6 +78,16 @@ class RemotePose:
         self._cleared = np.zeros(4, bool)
         self._local_can = np.zeros(4, bool)  # True once tracked locally (responsive to moved/pushed cans)
         self._carried_k = -1                 # can carried on the previous decide(); cleared on each observe()
+        self.pending: tuple | None = None    # new pose + sigma the server still has to be told (hexa_e3a_reset)
+
+    def reanchor(self, pose, sigma, cans: dict[int, tuple[float, float]]) -> None:
+        """The robot now knows better where it is: new pose, and only these cans; the old map lies in the wrong place."""
+        self.pose, self.cov, self.pose_valid = np.asarray(pose, float).copy(), np.diag(np.asarray(sigma, float) ** 2), True
+        self.pending = (self.pose.copy(), np.asarray(sigma, float))
+        self._cans[:], self.can_age[:], self._view_miss[:], self._carried_k = np.nan, 10 ** 6, 0, -1
+        self._local_can[:], self._cleared[:] = False, False
+        for k, xy in cans.items():
+            self._cans[k], self.can_age[k], self._local_can[k] = xy, 0, True
 
     def update(self, head: dict, arrays: dict) -> None:
         """One hexa_e3a_step answer (header with pose_valid, arrays E3aState).
@@ -235,7 +245,14 @@ class RemotePose:
                             self._local_can[k] = False
 
     def move(self, action: int, cycles: float = 1.0) -> None:
-        pass
+        """The server gets the action with the next frame. Only a pose it has not been told yet is carried along here: it
+        takes that pose as the one of the next frame."""
+        if self.pending is None:
+            return
+        p, (dx, dy, dyaw) = self.pending[0], (float(v) * cycles for v in MOTION_TRAIN.get(int(action), (0.0, 0.0, 0.0)))
+        c, s = math.cos(p[2]), math.sin(p[2])
+        self.pending = (np.array([p[0] + c * dx - s * dy, p[1] + s * dx + c * dy, wrap(p[2] + math.radians(dyaw))]),
+                        self.pending[1])
 
     def cans_world(self) -> np.ndarray:
         return np.nan_to_num(self._cans, nan=0.0)

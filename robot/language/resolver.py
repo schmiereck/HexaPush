@@ -235,7 +235,7 @@ def resolve(command: str | dict, w: WorldState, origin: str, next_command: str |
         raise ValueError(f"origin must be one of {ORIGINS}")
     act, small = v["action"], is_small(v)
     base = dict(action=act, origin=origin, small=small, command=v)
-    if act == "STOP":                                           # always possible, whatever the robot knows
+    if act in ("STOP", "ORIENT"):                               # always possible, whatever the robot knows
         return Order(**base)
     if small and origin != "human" and not allow_small:
         raise Refusal("not_allowed", f"{act}: small-step commands are for humans only")
@@ -338,6 +338,8 @@ def check(o: Order, w: WorldState) -> Verdict:
     """Is the statement behind the order true now, judged by the robot's own map?"""
     if o.action == "STOP":
         return Verdict(True, True, math.inf)
+    if o.action == "ORIENT":
+        return Verdict(w.pose is not None, True, math.inf)
     if o.action == "GRAB":
         return Verdict(w.carried == o.can, True, math.inf)
     if o.action == "RELEASE":

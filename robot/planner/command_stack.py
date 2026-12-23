@@ -9,6 +9,7 @@ they are. Skills:
     RELEASE                     release_steps backwards
     GO                          _route + E2 + E1
     FACE, LOOK                  E2, head
+    ORIENT                      one turn on the spot, then a new pose for the pose memory (orient.py)
 
 The checker alone decides when a command is finished; at a goal it also asks for the measured distance (arrival.py).
 Steps are told to the pose memory one frame later: only then the picture shows whether the robot moved. `lost` needs evidence: the can has to be seen away from the pusher.
@@ -21,8 +22,9 @@ Small-step commands must not rebuild what GRAB and TRANSPORT are supposed to lea
 free once no GRAB or TRANSPORT follows, e.g. FACE after the way home. Before that only a human may give them, and the run
 counts as assisted.
 
-After FAILED the robot stands still. follow_up() takes the next commands from outside (command_link.py) and the run goes on
-with everything the robot knows; they are resolved on its own map, so a wrong pose stays wrong.
+After FAILED, or when everything is done, the robot stands still. follow_up() takes the next commands from outside (command_link.py) and the run goes on
+with everything the robot knows. They are resolved on its own map: if that is wrong, send its pose along (and the cans, if
+known) or start with ORIENT.
 """
 
 from __future__ import annotations
@@ -31,21 +33,25 @@ import math
 
 import numpy as np
 
-from robot.language.describe import receive, report, success_statement
-from robot.language.geometry import GRIPPER_AHEAD, MeaningError, body_thing
+from robot.language.describe import answer, receive, report, success_statement
+from robot.language.geometry import GRIPPER_AHEAD, TABLE_X, TABLE_Y, MeaningError, body_thing
 from robot.language.grammar import GrammarError
 from robot.language.resolver import Order, Refusal, check, resolve
 from robot.language.world import CAN_COLORS, WorldState, world_from_e3a
 
 from .arrival import GoalRange
-from .contracts import LOOK_LEFT, LOOK_RIGHT, LOOK_SCAN, STOP, CaptureState, E3aState, Subgoal, to_body, wrap
+from robot.target_memory import MOTION_TRAIN
+
+from .contracts import LOOK_HOME, LOOK_LEFT, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, CaptureState, E3aState, Subgoal, to_body, wrap
+from .orient import LAST, SIGMA, Turn
 from .rl_push import RL_ACT_DIM, RLPushStack
 
-STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1}
+STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40}
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
 LOST_STEPS = 3                  # ... in this many sightings
 SEARCH_STEPS = 30               # turn on the spot this long before not_found is reported
 HEAD_MAX_DEG = 45.0
+HINT_SIGMA = (0.03, 0.03, math.radians(5.0))        # a pose told from outside (overhead camera)
 
 
 def goal_commands(task: int) -> list[str]:
@@ -86,6 +92,10 @@ class CommandStack:
         self._last_net = False
         self.follow_ups: list[dict] = []    # command sequences that came from outside after FAILED
         self._now: tuple[E3aState, CaptureState] | None = None
+        self.turn = Turn()                  # running ORIENT
+        self.orients: list[dict] = []       # its answers
+        self._turned = 0.0                  # commanded turn since the last frame
+        self._in_pusher = 0                 # frames since the pusher last confirmed the can
         self._point_tc()
 
     # -- the interface of the other stacks ---------------------------------------------------------------------------
@@ -121,6 +131,7 @@ class CommandStack:
         if 0 <= int(a) < RL_ACT_DIM:
             self.rl._prev_a = int(a)
         self._walk = (int(a), cycles if a in range(1, 9) else 0.0)
+        self._turned = math.radians(MOTION_TRAIN.get(int(a), (0, 0, 0.0))[2]) * self._walk[1]
         if not self._last_net and self.last is not None:
             self.e1.executed(self.last[2], a)
             if self.e1.escape:
@@ -134,6 +145,7 @@ class CommandStack:
         pos, vis = self.rl._seen
         st = self.rl.state(pan, vis, pos)
         self._now = (st, cs)
+        self._in_pusher = 0 if cs.pixel_target_in_pusher else self._in_pusher + 1
         while True:                                         # finished commands take no step of their own
             if self.finished or self.failed:
                 self.expert.phase = "done"
@@ -146,30 +158,69 @@ class CommandStack:
             reason = self._judge(st, cs)
             if reason == "":
                 break
+            if self.order.action == "ORIENT" and reason is None:
+                self.pf.reanchor(self.turn.pose, SIGMA, self.turn.cans())
+                if self._in_pusher > 5:                     # it may have slipped out: better grab again than carry nothing
+                    self.held = None
+                st = self.rl.state(pan, vis, pos)
+                self._now = (st, cs)
             self._close(reason, st, cs)
         self.steps += 1
         return self._run(st, cs, pan, safety_bits)
 
-    # -- the outside after FAILED -------------------------------------------------------------------------------------
-    def follow_up(self, commands: list[str], origin: str) -> None:
-        """Replace what is left of the failed sequence. Raises GrammarError / MeaningError and changes nothing if a sentence
-        is wrong; what the robot cannot do is reported as FAILED when its turn comes."""
-        if not self.failed:
-            raise ValueError("only after FAILED")
+    @property
+    def asks(self) -> bool:
+        """The robot stands and someone outside may say how to go on. Also when all commands are done: whether the can really
+        stands in front of the board and not beside it is easy to see from above, but not for the robot (wiki/20)."""
+        return bool(self.failed) or self.finished
+
+    # -- the outside, once the robot stands ---------------------------------------------------------------------------
+    def follow_up(self, commands: list[str], origin: str, pose=None, cans: dict[str, tuple] | None = None) -> None:
+        """Replace what is left of the sequence. pose (x, y, yaw in rad) and cans {color: (x, y)} are hints from outside,
+        table frame; with a pose the old can map is dropped. Raises GrammarError / MeaningError and changes nothing if a
+        sentence is wrong; what the robot cannot do is reported as FAILED when its turn comes."""
+        if not self.asks:
+            raise ValueError("only after FAILED or when all commands are done")
         w = self._world(*self._now, False)
+        if pose is not None or cans is not None:
+            pose, cans = self._hint(pose, cans)
+            w.pose, w.cans, w.can_sigma = pose, {CAN_COLORS.index(c): xy for c, xy in cans.items()}, {}
+            if self.held in w.cans:                         # someone sees the can lying elsewhere: it is not in the gripper
+                g, c = body_thing("gripper", pose).xy, w.cans[self.held]
+                w.carried = self.held if math.hypot(c[0] - g[0], c[1] - g[1]) <= LOST_DIST_M else None
+        held = w.carried
         for text, nxt in zip(commands, [*commands[1:], None]):
             try:
                 o = resolve(text, w, origin, nxt, True)
                 w.carried = {"GRAB": o.can, "RELEASE": None}.get(o.action, w.carried)
             except Refusal:
                 pass
-        self.follow_ups.append(dict(t=self.t, reason=self.failed, index=self.i, replaced=self.commands[self.i:],
-                                    commands=list(commands), origin=origin))
+        self.follow_ups.append(dict(t=self.t, reason=self.failed or "", index=self.i, replaced=self.commands[self.i:],
+                                    commands=list(commands), origin=origin, pose=pose, cans=cans))
         self.commands = self.commands[:self.i] + list(commands)
-        self.origin, self.failed, self.order, self.steps = origin, None, None, 0
+        self.origin, self.failed, self.finished, self.order, self.steps, self.held = origin, None, False, None, 0, held
         self._regrabs_before = self.regrabs
+        if pose is not None:
+            self.pf.reanchor(pose, HINT_SIGMA, {CAN_COLORS.index(c): xy for c, xy in cans.items()})
+            if self.held is not None:
+                self.pf.set_carried(self.held)
         self.expert.phase = "capture" if self.held is None else "push_goal"
         self._point_tc()
+
+    def _hint(self, pose, cans) -> tuple[tuple, dict]:
+        """Checked hint. Cans without a pose make no sense: they would be put on a map that may be wrong."""
+        if not hasattr(self.pf, "reanchor"):
+            raise ValueError("this pose memory cannot take a pose")
+        try:
+            pose = tuple(float(v) for v in pose)
+            cans = {str(c): (float(x), float(y)) for c, (x, y) in (cans or {}).items()}
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError('hint: "pose": [x, y, yaw], optionally with "cans": {"red": [x, y]}') from None
+        if len(pose) != 3 or not abs(pose[0]) <= TABLE_X or not abs(pose[1]) <= TABLE_Y or not abs(pose[2]) <= math.tau:
+            raise ValueError("pose: x, y in m on the table, yaw in rad")
+        if not all(c in CAN_COLORS and abs(x) <= TABLE_X and abs(y) <= TABLE_Y for c, (x, y) in cans.items()):
+            raise ValueError(f"cans: {', '.join(CAN_COLORS)} with x, y in m on the table")
+        return pose, cans
 
     def give_up(self) -> None:
         """The run is out of steps: end the current command, so that the outside is asked."""
@@ -218,6 +269,8 @@ class CommandStack:
             self.search_steps += 1
             self.expert.phase = "search"
             return self._act(Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search"), st, cs)
+        if o is not None and o.action == "ORIENT" and not hasattr(self.pf, "reanchor"):
+            o, reports = None, [report("FAILED", "precondition")]       # this pose memory cannot be set
         self.log += [(self.t, r) for r in reports]
         if o is None:
             self.failed = reports[0].split()[1]
@@ -232,6 +285,8 @@ class CommandStack:
         elif o.action == "TRANSPORT":
             self._set_goal(st, o.target_xy)
         self.range.reset(self.rl.tg if self._to_goal(o) else None)
+        if o.action == "ORIENT":
+            self.turn, self._turned = Turn(), 0.0
         return None
 
     def _set_goal(self, st: E3aState, xy) -> None:
@@ -245,6 +300,15 @@ class CommandStack:
     def _judge(self, st: E3aState, cs: CaptureState) -> str | None:
         """None: fulfilled, "": still running, else the reason for FAILED."""
         o = self.order
+        if o.action == "ORIENT":
+            self.turn.add(*self.rl._seen, st.head_pan_deg, self._turned)
+            self._turned = 0.0
+            last = self.turn.frames >= LAST or self.steps >= STEP_LIMIT["ORIENT"]
+            done = self.turn.solve(last)
+            if done or last:
+                self.orients.append(dict(t=self.t, frames=self.turn.frames, margin=round(self.turn.margin, 1),
+                                         pose=self.turn.pose.tolist() if done else None))
+            return None if done else "not_found" if last else ""
         if o.action == "RELEASE":
             if self.steps >= self.release_steps and not cs.pixel_target_in_pusher:
                 return None
@@ -272,7 +336,11 @@ class CommandStack:
         o, self.order, self.steps = self.order, None, 0
         if reason is None:
             self.held = {"GRAB": o.can, "RELEASE": None}.get(o.action, self.held)
-            self.log.append((self.t, report("DONE", "_", success_statement(o, self._world(st, cs, False)))))
+            w = self._world(st, cs, False)
+            self.log.append((self.t, report("DONE", "_", success_statement(o, w))))
+            if o.action == "ORIENT":                        # also the heading and what is in the gripper
+                self.log += [(self.t, s) for q in ("<FACES <me _ _ _ _ _> ?>", "<IS ? <in _ _ <gripper _ _ _ _ _> _>>")
+                             for s in answer(q, w)]
             self.i += 1
             self._point_tc()
             self.finished = self.i >= len(self.commands)
@@ -302,6 +370,12 @@ class CommandStack:
             self._last_net = True
             self.rl._push_steps = 0                         # keeps RLPushStack's own arrival rule asleep
             return self.rl.decide(pan, cs, safety_bits)
+        if o.action == "ORIENT":
+            ex.phase = "search" if self.held is None else "push_goal"
+            self._last_net = False
+            a = TURN_LEFT if abs(float(pan)) <= 1.0 else LOOK_HOME
+            self.rl.last = (Subgoal(np.zeros(2), phase_tag="orient"), a, a, None)
+            return a
         if o.action == "RELEASE":
             ex.phase = "release"
             return self._act(Subgoal(np.array([-0.10, 0.0]), tol_pos_m=0.0, reverse_ok=True, phase_tag="release"), st, cs)

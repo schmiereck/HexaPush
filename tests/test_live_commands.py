@@ -17,6 +17,9 @@ from robot.planner.contracts import FORWARD, STOP
 GOAL_R = 0.32       # measured distance to goal A: just out of reach and never getting closer
 
 
+live_resets = []
+
+
 class Bridge:
     def __init__(self, host):
         pass
@@ -41,8 +44,12 @@ def live(tmp_path, monkeypatch):
          "body.2.bias": np.zeros(128), "policy.weight": np.zeros((7, 128)), "policy.bias": np.eye(7)[FORWARD]}
     np.savez(tmp_path / "net.npz", **{f"sd__{k}": v.astype(np.float32) for k, v in w.items()})
     sent = []
+    live_resets.clear()
 
     def call(conn, head, arrays=None):
+        if head["op"] == "hexa_e3a_reset":
+            live_resets.append(head)
+            return {k: head[k] for k in ("pose",) if k in head}, {}
         if head["op"] == "hexa_percept":
             pos, vis = np.zeros((1, 6, 2)), np.zeros((1, 6))
             pos[0, 4], vis[0, 4] = (GOAL_R, 0.0), 1.0
@@ -179,3 +186,24 @@ def test_command_while_running_is_refused(port):
     link = CommandLink(port, 1.0)
     assert ask(port, "/command", {"commands": ["<STOP _ _ _>"]})[0] == 409
     link.close()
+
+
+def test_pose_from_outside_reaches_the_policy_server(live, port):
+    def sender():
+        wait_for(port, "waiting")
+        body = {"commands": ["<RELEASE _ _ _>"], "pose": [0.1, 0.0, 90]}
+        assert "rad" in ask(port, "/command", body)[1]["error"]
+        assert ask(port, "/command", dict(body, pose=[0.1, 0.0, 1.0], cans={"red": [0.2, 0.1]}))[0] == 200
+        for _ in range(500):                                            # RELEASE done: asked again
+            s = ask(port, "/status")[1]
+            if s.get("state") == "waiting" and s["finished"]:
+                break
+            time.sleep(0.02)
+        assert s["finished"] and ask(port, "/end", {})[0] == 200
+    done = outside(sender)
+    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "20")
+    done()
+    assert str(ep["termination_reason"]) == "expert_done"
+    start, hint = live_resets
+    assert "pose" not in start and hint["pose"] == [0.1, 0.0, 1.0] and len(hint["cov"]) == 3
+    assert json.loads(str(ep["cmd_follow_ups"]))[0]["cans"] == {"red": [0.2, 0.1]}

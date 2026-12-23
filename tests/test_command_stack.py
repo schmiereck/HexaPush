@@ -265,3 +265,145 @@ def test_can_in_the_gripper_is_kept_across_failed():
     assert w.s.commands == goal_commands(0)[:3]         # the finished GRAB stays: `lost` can go back to it
     w.run()
     assert w.s.finished and w.s.held is None
+
+
+# -- a robot that is wrong about where it is ------------------------------------------------------------------------------
+class Belief(Map):
+    """Walks like the real robot but starts with a wrong pose; the truth is in .real."""
+
+    def __init__(self, real, pose):
+        super().__init__(pose, {})
+        self.real = real
+
+    def observe(self, pos, vis, *_):
+        x, y, th = self.pose
+        for k in range(4):
+            if vis[k] > 0.5:
+                self.cans[k] = np.array([x + math.cos(th) * pos[k][0] - math.sin(th) * pos[k][1],
+                                         y + math.sin(th) * pos[k][0] + math.cos(th) * pos[k][1]])
+
+    def reanchor(self, pose, sigma, cans):
+        self.pose, self.cans = np.array(pose, float), {k: np.array(c, float) for k, c in cans.items()}
+
+    def set_carried(self, k):
+        self.cans[k] = self.pose[:2] + AHEAD * np.array([math.cos(self.pose[2]), math.sin(self.pose[2])])
+
+    def move(self, a, cycles):
+        self.real.move(a, cycles)
+        super().move(a, cycles)
+
+
+class Lost(World):
+    """Everything the camera sees comes from the real place, everything the robot plans from its belief."""
+
+    def __init__(self, commands, real, belief, cans=None):
+        super().__init__(commands, real, cans)
+        self.b = Belief(self.m, belief)
+        self.s = CommandStack(SteerNet(), commands, self.b, "llm")
+
+    def picture(self):
+        pos, vis = super().picture()
+        for k, c in self.m.cans.items():
+            pos[k] = to_body(self.m.pose, c)
+            vis[k] = float(pos[k][0] > 0.2 and abs(pos[k][1]) < pos[k][0] and not self.blind)
+        return pos, vis
+
+    def error(self):
+        d = self.b.pose - self.m.pose
+        return math.hypot(d[0], d[1]), abs(math.degrees(math.remainder(d[2], math.tau)))
+
+
+ORIENT = "<ORIENT _ _ _>"
+FLIPPED = dict(real=(0.3, 0.1, 1.5), belief=(-0.4, -0.1, 3.0))
+
+
+def test_orient_finds_the_real_place_and_tells_it():
+    w = Lost([ORIENT], **FLIPPED, cans={0: (-0.2, 0.0), 2: (0.1, -0.2)})
+    w.run()
+    assert w.s.finished and set(w.actions[:14]) == {TURN_LEFT} and len(w.actions) <= 33
+    dist, yaw = w.error()
+    assert dist < 0.10 and yaw < 15
+    assert set(w.b.cans) == {0, 2} and math.hypot(*(w.b.cans[0] - w.m.cans[0])) < 0.10
+    texts = [t for _, t in w.s.log]
+    assert "FACES" in texts[-2] and "nothing" in texts[-1]
+    assert parse(texts[1])["statement.object.class"] == "robot" and "goal _ B" in texts[1]
+
+
+def test_llm_may_orient_before_it_delivers():
+    w = Lost([ORIENT, *goal_commands(0)[:3]], **FLIPPED, cans={0: (-0.2, 0.0)})
+    w.run()
+    assert w.s.finished and not w.s.assisted
+    x, y = w.m.cans[0]
+    assert -0.75 < x < -0.55 and abs(y) < 0.13
+
+
+def test_orient_admits_that_it_does_not_know():
+    w = Lost([ORIENT], **FLIPPED)
+    w.blind = True
+    w.run()
+    assert w.s.failed == "not_found" and w.s.orients[0]["pose"] is None and tuple(w.b.pose[:2]) == (-0.4, -0.1)
+
+
+@pytest.mark.parametrize("silent", [True, False])
+def test_orient_with_a_can_checks_whether_it_is_still_there(silent):
+    w = Lost([goal_commands(0)[0], ORIENT], real=(0, 0, 0), belief=(0, 0, 0))
+    w.b.cans = {0: np.array([-0.35, 0.05])}
+
+    def each(w, t):
+        w.silent = silent and w.s.i == 1
+    w.run(each=each)
+    assert w.s.finished and w.s.held == (None if silent else 0)
+
+
+def test_pose_from_outside():
+    w = Lost(goal_commands(0)[:1], **FLIPPED, cans={0: (-0.2, 0.0)})
+    w.blind = True
+    w.run()
+    assert w.s.failed == "not_found"
+    w.blind = False
+    for bad in (dict(pose=(0.3, 0.1)), dict(pose=(0.3, 0.1, 90.0)), dict(pose=(2, 0, 0)), dict(cans={"red": (0, 0)}),
+                dict(pose=(0, 0, 0), cans={"pink": (0, 0)})):
+        with pytest.raises(ValueError):
+            w.s.follow_up(goal_commands(0)[:3], "llm", **bad)
+    assert w.s.failed and w.error()[0] > 0.5
+    w.s.follow_up(goal_commands(0)[:3], "llm", pose=(*w.m.pose[:2], math.remainder(w.m.pose[2], math.tau)), cans={"red": (-0.2, 0.0)})
+    assert w.error()[0] < 1e-6
+    w.run()
+    assert w.s.finished and -0.75 < w.m.cans[0][0] < -0.55
+
+
+def test_orient_needs_a_pose_memory_that_can_be_set():
+    w = World([ORIENT])
+    w.run()
+    assert w.s.failed == "precondition"
+
+
+def test_new_pose_is_carried_along_until_the_server_knows_it():
+    from robot.planner.e3a_remote import RemotePose
+    rp = RemotePose()
+    rp._cans[1], rp._local_can[1] = (0.3, 0.3), True
+    rp.reanchor((0.1, 0.0, math.pi / 2), (0.03, 0.03, 0.1), {0: (0.2, 0.1)})
+    assert rp.pose_valid and list(rp.cans_known()) == [True, False, False, False]
+    rp.move(FORWARD, 1.0)
+    rp.move(TURN_LEFT, 1.0)
+    p = rp.pending[0]
+    assert p[:2] == pytest.approx([0.1, 0.035]) and math.degrees(p[2]) == pytest.approx(90 - 1.7 + 16.15)
+    assert tuple(rp.pose[:2]) == (0.1, 0.0)
+
+
+def test_the_outside_may_go_on_after_done():
+    w = Lost([ORIENT], **FLIPPED, cans={0: (-0.2, 0.0)})
+    w.run()
+    assert w.s.finished and w.s.asks
+    w.s.follow_up(goal_commands(0)[:3], "llm")
+    w.run()
+    assert w.s.finished and w.s.follow_ups[0]["reason"] == ""
+
+
+@pytest.mark.parametrize("where, held", [((0.3, 0.3), None), ((0.13, 0.0), 0)])
+def test_hint_tells_whether_the_can_is_still_in_the_gripper(where, held):
+    w = Lost(goal_commands(0)[:2], **FLIPPED)
+    w.s.held, w.s.failed = 0, "unreachable"
+    w.s._now = (w.s.rl.state(0.0), CaptureState())
+    w.s.follow_up(["<RELEASE _ _ _>"], "llm", pose=(0, 0, 0), cans={"red": where})
+    assert w.s.held == held

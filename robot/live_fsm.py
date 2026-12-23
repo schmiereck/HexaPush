@@ -396,7 +396,7 @@ def main() -> None:
                          "ProveNet wiki/20): GRAB, TRANSPORT, RELEASE, GO Mitte, FACE anderes Tor. Losgelassen wird erst, "
                          "wenn das Tor nah gemessen ist. Bei FAILED bleibt der Roboter stehen (kein Heimweg)")
     ap.add_argument("--command-port", type=int, default=0,
-                    help="--commands: bei FAILED nicht enden, sondern stehen bleiben und auf Folgebefehle von aussen warten "
+                    help="--commands: bei FAILED und nach dem letzten Befehl nicht enden, sondern stehen bleiben und auf Folgebefehle von aussen warten "
                          "(HTTP auf 127.0.0.1: GET /status, POST /command, POST /end; robot/planner/command_link.py). "
                          "Je Befehlsfolge gelten --steps + --home-steps Schritte; 0 = aus")
     ap.add_argument("--command-wait", type=float, default=300.0,
@@ -644,6 +644,13 @@ def main() -> None:
                 cmd_still.append(stack.settle(pc_pos, pc_vis, pan_deg))
                 if cmd_still[-1]:       # pushes against the board: the pose memory must not count this step
                     prev_e3a, cyc_e3a = ACTION_STOP, 1.0
+                if getattr(stack.pf, "pending", None) is not None:      # new pose from ORIENT or from outside
+                    p_new, s_new = stack.pf.pending
+                    h_new = _call(conn, {"op": "hexa_e3a_reset", "yaw0": float(p_new[2]), "pose": p_new.tolist(),
+                                         "cov": s_new.tolist()})[0]
+                    if "pose" not in h_new:
+                        raise RuntimeError("policy_server zu alt: hexa_e3a_reset kennt keine Pose")
+                    stack.pf.pending = None
             if stack is not None and args.home_e3a != "pf":
                 h_e3a, a_e3a = _call(conn, {"op": "hexa_e3a_step"},
                                      {"fov": arrs["fov"], "per": arrs["per"], "head": arrs["head"],
@@ -944,14 +951,15 @@ def main() -> None:
                 act = ACTION_STOP
                 reason = "expert_done" if (args.full_stack and stack is not None and stack.last is not None
                                            and stack.last[0].phase_tag == "done") else "home_done"
-                if args.commands and stack.failed:
-                    reason = f"command_failed_{stack.failed}"
-                    if link is not None:
+                if args.commands:
+                    if stack.failed:
+                        reason = f"command_failed_{stack.failed}"
+                    if link is not None and stack.asks:
                         bridge.apply_action(ACTION_STOP)
-                        print(f"[live_fsm] FAILED {stack.failed}: warte bis zu {args.command_wait:.0f} s auf einen "
+                        print(f"[live_fsm] {'FAILED ' + stack.failed if stack.failed else 'Alle Befehle fertig'}: warte bis zu {args.command_wait:.0f} s auf einen "
                               f"Folgebefehl", flush=True)
                         t_wait = time.monotonic()
-                        if link.wait(lambda cmds: stack.follow_up(cmds, ORIGIN), stop_key):
+                        if link.wait(lambda cmds, **hints: stack.follow_up(cmds, ORIGIN, **hints), stop_key):
                             stack.follow_ups[-1]["wait_s"] = round(time.monotonic() - t_wait, 1)
                             print("[live_fsm] Folgebefehle:\n  " + "\n  ".join(stack.follow_ups[-1]["commands"]), flush=True)
                             quit_req, reason, home_done = False, "steps_done", 0
@@ -1114,6 +1122,7 @@ def main() -> None:
             cmd_standstill=np.asarray(cmd_still[:len(phases)], bool),
             cmd_regrabs=np.asarray(int(stack.regrabs), np.int16),
             cmd_search_steps=np.asarray(int(stack.search_steps), np.int16),
+            cmd_orients=np.asarray(json.dumps(stack.orients)),
         )
         if link is not None:
             payload.update(cmd_follow_ups=np.asarray(json.dumps(stack.follow_ups)))

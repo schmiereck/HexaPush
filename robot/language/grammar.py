@@ -27,7 +27,7 @@ REPORT = ["status", "reason", ("statement", STATEMENT)]
 BLOCKS = {"action": COMMAND, "predicate": STATEMENT, "status": REPORT}
 
 CORE = {
-    "action": ["GO", "FACE", "LOOK", "GRAB", "TRANSPORT", "RELEASE", "STOP"],
+    "action": ["GO", "FACE", "LOOK", "GRAB", "TRANSPORT", "RELEASE", "STOP", "ORIENT"],
     "predicate": ["IS", "LOOKS", "FACES"],                  # place, camera, body
     "status": ["DONE", "RUNNING", "FAILED"],
     "reason": ["not_found", "ambiguous", "unreachable", "precondition", "lost", "not_allowed"],
@@ -51,6 +51,7 @@ SYNONYMS = {"class": {"you": "robot", "me": "robot", "pusher": "gripper"}}
 RULES = {
     "GO": ("body", "yes"), "FACE": ("no", "yes"), "LOOK": ("no", "yes"), "GRAB": ("yes", "no"),
     "TRANSPORT": ("opt", "yes"), "RELEASE": ("opt", "no"), "STOP": ("no", "no"),
+    "ORIENT": ("no", "no"),                                 # find out where you are and tell me
 }
 MEASURE = re.compile(r"(\d+(?:\.\d+)?)(mm|cm|m)")
 METERS = {"mm": 0.001, "cm": 0.01, "m": 1.0}

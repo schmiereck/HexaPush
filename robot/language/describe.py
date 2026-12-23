@@ -66,6 +66,8 @@ def report(status: str, reason: str = "_", stmt: dict[str, str] | None = None) -
 
 def success_statement(o: Order, w: WorldState) -> dict[str, str]:
     """The statement that is true after the order, in the sender's own words (concept §7)."""
+    if o.action == "ORIENT":
+        return statement(body_thing("robot", w.pose), w)
     if o.action == "RELEASE":
         return fill("predicate", predicate="IS", object__class="nothing", target__relation="in",
                     target__anchor__class="gripper")
@@ -93,7 +95,7 @@ def receive(text: str, w: WorldState, origin: str, next_text: str | None = None,
         o = resolve(text, w, origin, next_text, allow_small)
     except Refusal as e:
         return None, [report("FAILED", e.reason, statement(t, w)) for t in e.candidates] or [report("FAILED", e.reason)]
-    if o.action == "STOP":
+    if o.action in ("STOP", "ORIENT"):
         return o, [report("RUNNING")]
     t = can_thing(o.can, w.cans[o.can]) if o.can is not None and o.can in w.cans else body_thing("robot", w.pose)
     return o, [report("RUNNING", "_", statement(t, w))]
