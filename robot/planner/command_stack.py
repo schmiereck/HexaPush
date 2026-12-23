@@ -20,6 +20,9 @@ max_regrabs times. It never inserts small-step commands (wiki/20 §5 rule 2). `a
 Small-step commands must not rebuild what GRAB and TRANSPORT are supposed to learn (user 2026-12-23). They are therefore
 free once no GRAB or TRANSPORT follows, e.g. FACE after the way home. Before that only a human may give them, and the run
 counts as assisted.
+
+After FAILED the robot stands still. follow_up() takes the next commands from outside (command_link.py) and the run goes on
+with everything the robot knows; they are resolved on its own map, so a wrong pose stays wrong.
 """
 
 from __future__ import annotations
@@ -29,8 +32,9 @@ import math
 import numpy as np
 
 from robot.language.describe import receive, report, success_statement
-from robot.language.geometry import GRIPPER_AHEAD, body_thing
-from robot.language.resolver import Order, check
+from robot.language.geometry import GRIPPER_AHEAD, MeaningError, body_thing
+from robot.language.grammar import GrammarError
+from robot.language.resolver import Order, Refusal, check, resolve
 from robot.language.world import CAN_COLORS, WorldState, world_from_e3a
 
 from .arrival import GoalRange
@@ -71,6 +75,7 @@ class CommandStack:
         self.failed: str | None = None
         self.finished = False
         self.regrabs = 0
+        self._regrabs_before = 0            # those of earlier sequences do not count against max_regrabs
         self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
         self.assisted = False               # small-step command before the last GRAB / TRANSPORT: no success (rule 3)
         self.range = GoalRange()
@@ -79,6 +84,8 @@ class CommandStack:
         self._away = 0
         self._overshot = False
         self._last_net = False
+        self.follow_ups: list[dict] = []    # command sequences that came from outside after FAILED
+        self._now: tuple[E3aState, CaptureState] | None = None
         self._point_tc()
 
     # -- the interface of the other stacks ---------------------------------------------------------------------------
@@ -126,6 +133,7 @@ class CommandStack:
             self.pf.set_carried(self.held)
         pos, vis = self.rl._seen
         st = self.rl.state(pan, vis, pos)
+        self._now = (st, cs)
         while True:                                         # finished commands take no step of their own
             if self.finished or self.failed:
                 self.expert.phase = "done"
@@ -141,6 +149,43 @@ class CommandStack:
             self._close(reason, st, cs)
         self.steps += 1
         return self._run(st, cs, pan, safety_bits)
+
+    # -- the outside after FAILED -------------------------------------------------------------------------------------
+    def follow_up(self, commands: list[str], origin: str) -> None:
+        """Replace what is left of the failed sequence. Raises GrammarError / MeaningError and changes nothing if a sentence
+        is wrong; what the robot cannot do is reported as FAILED when its turn comes."""
+        if not self.failed:
+            raise ValueError("only after FAILED")
+        w = self._world(*self._now, False)
+        for text, nxt in zip(commands, [*commands[1:], None]):
+            try:
+                o = resolve(text, w, origin, nxt, True)
+                w.carried = {"GRAB": o.can, "RELEASE": None}.get(o.action, w.carried)
+            except Refusal:
+                pass
+        self.follow_ups.append(dict(t=self.t, reason=self.failed, index=self.i, replaced=self.commands[self.i:],
+                                    commands=list(commands), origin=origin))
+        self.commands = self.commands[:self.i] + list(commands)
+        self.origin, self.failed, self.order, self.steps = origin, None, None, 0
+        self._regrabs_before = self.regrabs
+        self.expert.phase = "capture" if self.held is None else "push_goal"
+        self._point_tc()
+
+    def give_up(self) -> None:
+        """The run is out of steps: end the current command, so that the outside is asked."""
+        if not (self.failed or self.finished):
+            self.log.append((self.t, report("FAILED", "unreachable")))
+            self.failed, self.order = "unreachable", None
+
+    def status(self) -> dict:
+        """What the robot itself believes, for someone outside."""
+        seen = [s for s in self.range.seen if s is not None]
+        known, xy = self.pf.cans_known(), self.pf.cans_world()
+        return dict(commands=self.commands, index=self.i, failed=self.failed, finished=self.finished, log=self.log,
+                    held=None if self.held is None else CAN_COLORS[self.held], pose=self.pf.pose,
+                    pose_valid=bool(self.pf.pose_valid), sigma=np.sqrt(np.diag(self.pf.cov)),
+                    cans={c: xy[k] for k, c in enumerate(CAN_COLORS) if known[k]},
+                    goal_range=seen[-1][0] if seen else None)
 
     # -- command bookkeeping -----------------------------------------------------------------------------------------
     def _point_tc(self) -> None:
@@ -162,7 +207,12 @@ class CommandStack:
         text = self.commands[self.i]
         nxt = self.commands[self.i + 1] if self.i + 1 < len(self.commands) else None
         work_left = self.held is not None or any(c.startswith(("<GRAB ", "<TRANSPORT ")) for c in self.commands[self.i:])
-        o, reports = receive(text, self._world(st, cs, False), self.origin, nxt, self.allow_small or not work_left)
+        try:
+            o, reports = receive(text, self._world(st, cs, False), self.origin, nxt, self.allow_small or not work_left)
+        except (GrammarError, MeaningError):
+            if not self.follow_ups:
+                raise
+            o, reports = None, [report("FAILED", "not_allowed")]    # sense changed since follow_up() checked it
         if o is None and "FAILED not_found" in reports[0] and self.held is None and self.steps < SEARCH_STEPS:
             self.steps += 1                                 # look around first, then give up
             self.search_steps += 1
@@ -231,7 +281,7 @@ class CommandStack:
         if reason == "lost":
             can, self.held = self.held, None
             back = [j for j in range(self.i) if self.commands[j].startswith("<GRAB ")]
-            if back and self.regrabs < self.max_regrabs:
+            if back and self.regrabs - self._regrabs_before < self.max_regrabs:
                 self.regrabs += 1
                 self.i = back[-1]
                 self.rl.tc = self.expert.tc = can

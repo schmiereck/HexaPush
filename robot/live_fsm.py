@@ -32,6 +32,7 @@ Aufruf (ProveNet-venv, dort sind cv2 + zmq):
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 from multiprocessing.connection import Client
@@ -394,12 +395,20 @@ def main() -> None:
                     help="--rl-weights: derselbe Auftrag als Befehle der Robotersprache (robot/planner/command_stack.py, "
                          "ProveNet wiki/20): GRAB, TRANSPORT, RELEASE, GO Mitte, FACE anderes Tor. Losgelassen wird erst, "
                          "wenn das Tor nah gemessen ist. Bei FAILED bleibt der Roboter stehen (kein Heimweg)")
+    ap.add_argument("--command-port", type=int, default=0,
+                    help="--commands: bei FAILED nicht enden, sondern stehen bleiben und auf Folgebefehle von aussen warten "
+                         "(HTTP auf 127.0.0.1: GET /status, POST /command, POST /end; robot/planner/command_link.py). "
+                         "Je Befehlsfolge gelten --steps + --home-steps Schritte; 0 = aus")
+    ap.add_argument("--command-wait", type=float, default=300.0,
+                    help="--command-port: so viele Sekunden auf einen Folgebefehl warten, dann endet der Lauf")
     args = ap.parse_args()
     use_stack = bool(args.home_stack or args.full_stack)
     if args.rl_weights and not args.full_stack:
         ap.error("--rl-weights braucht --full-stack")
     if args.commands and not args.rl_weights:
         ap.error("--commands braucht --rl-weights")
+    if args.command_port and not args.commands:
+        ap.error("--command-port braucht --commands")
     if args.home_e3a != "pf" and not use_stack:
         ap.error("--home-e3a braucht --home-stack oder --full-stack")
     if use_stack and args.home_overhead:
@@ -493,6 +502,7 @@ def main() -> None:
     can_guard = CanGuard() if args.can_guard and not (args.home_overhead or use_stack) else None
     home_ovh = HomeOverhead(args.task % 2) if args.home_overhead else None
     stack = None
+    link = None
     fix_pan = 7.5
     if use_stack:
         from robot.planner.e2_compass import Compass, CompassParams
@@ -567,13 +577,27 @@ def main() -> None:
         overhead.reset(args.task // 2)
         gt = DeferredStates(overhead)   # GT erst abfragen, wenn das passende Deckenbild verarbeitet ist
 
+    if args.command_port:
+        from robot.planner.command_link import ORIGIN, CommandLink
+        link = CommandLink(args.command_port, args.command_wait)
+        print(f"[live_fsm] Folgebefehle: http://127.0.0.1:{link.port} (/status, /command, /end)", flush=True)
+
+    def stop_key() -> None:
+        if not args.no_gui:
+            import cv2
+
+            if (cv2.waitKey(1) & 0xFF) in (27, ord("x")):
+                raise KeyboardInterrupt
+
     bridge = RaspClawsHardwareBridge(host=args.host)
     prev_exec = ACTION_STOP
     prev_exec_gru = 13
     t0 = time.monotonic()
     reason = "steps_done"
     try:
-        for step in range(total_steps):
+        for step in itertools.count():
+            if step >= total_steps:
+                break
             step_t0 = time.monotonic()
             rgb, frame_age = bridge.capture_rgb()
             if overhead is not None:   # nur Messung: der Schnappschuss geht nirgends in die Steuerung
@@ -712,6 +736,9 @@ def main() -> None:
                     target_in_pusher = votes >= args.capture_votes
                 cs_live = CaptureState(pixel_target_in_pusher=target_in_pusher, pixel_any_in_pusher=px_any)
                 n_log = len(stack.log) if args.commands else 0
+                if link is not None and step + 1 == total_steps and not stack.finished:
+                    stack.give_up()             # out of steps: ask outside instead of just ending
+                    total_steps += 5
                 if args.rl_weights:
                     prop = stack.decide(pan_deg, cs_live, safety_bits=sb)
                 else:
@@ -919,6 +946,16 @@ def main() -> None:
                                            and stack.last[0].phase_tag == "done") else "home_done"
                 if args.commands and stack.failed:
                     reason = f"command_failed_{stack.failed}"
+                    if link is not None:
+                        bridge.apply_action(ACTION_STOP)
+                        print(f"[live_fsm] FAILED {stack.failed}: warte bis zu {args.command_wait:.0f} s auf einen "
+                              f"Folgebefehl", flush=True)
+                        t_wait = time.monotonic()
+                        if link.wait(lambda cmds: stack.follow_up(cmds, ORIGIN), stop_key):
+                            stack.follow_ups[-1]["wait_s"] = round(time.monotonic() - t_wait, 1)
+                            print("[live_fsm] Folgebefehle:\n  " + "\n  ".join(stack.follow_ups[-1]["commands"]), flush=True)
+                            quit_req, reason, home_done = False, "steps_done", 0
+                            total_steps = step + 1 + args.steps + args.home_steps
 
             last = quit_req or step + 1 == total_steps
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
@@ -961,6 +998,10 @@ def main() -> None:
             prev_exec = act
             prev_exec_gru = act
             prev_cyc = cycles
+            if link is not None:
+                w = stack.status()
+                link.publish(state="running", step=step, episode=ep_id, task=args.task, head_deg=[pan_deg, tilt_deg],
+                             pusher=learned_ps[-1], **w)
             if quit_req:
                 break
             if act in LOCOMOTION:
@@ -989,6 +1030,8 @@ def main() -> None:
             bridge.apply_action(ACTION_STOP)
         finally:
             bridge.close()
+            if link is not None:
+                link.close()
             if not args.no_gui:
                 try:
                     import cv2
@@ -1072,6 +1115,8 @@ def main() -> None:
             cmd_regrabs=np.asarray(int(stack.regrabs), np.int16),
             cmd_search_steps=np.asarray(int(stack.search_steps), np.int16),
         )
+        if link is not None:
+            payload.update(cmd_follow_ups=np.asarray(json.dumps(stack.follow_ups)))
     snaps = gt.finish() if gt is not None else []
     if overhead is not None and snaps:
         n = len(phases)

@@ -213,3 +213,55 @@ def test_pose_memory_is_not_told_about_steps_against_the_board():
         s.executed(FORWARD)
     assert s.order.action == "TRANSPORT" and s.still_steps >= 5
     assert s.pf.pose[0] < 0.5 + 0.03 * 8
+
+# -- follow-up commands after FAILED ------------------------------------------------------------------------------------
+GRAB_BLUE = "<GRAB <can blue _ _ _ _> _ _>"
+
+
+def failed_world():
+    """Blue is unknown: the robot searches, reports not_found and stands."""
+    w = World([GRAB_BLUE], cans={0: (-0.35, 0.05)})
+    w.run()
+    assert w.s.failed == "not_found"
+    return w
+
+
+def test_follow_up_replaces_the_rest_and_the_run_goes_on():
+    w = failed_world()
+    w.s.follow_up(goal_commands(0)[:3], "llm")
+    assert w.s.failed is None and w.s.commands == goal_commands(0)[:3] and w.s.expert.tc == 0
+    w.run()
+    assert w.s.finished and not w.s.assisted
+    f, = w.s.follow_ups
+    assert (f["reason"], f["index"], f["replaced"], f["origin"]) == ("not_found", 0, [GRAB_BLUE], "llm")
+
+
+@pytest.mark.parametrize("bad", ["<GRAB red>", "<GRAB <goal _ A _ _ _> _ _>", "<DONE _ _>"])
+def test_wrong_follow_up_changes_nothing(bad):
+    w = failed_world()
+    with pytest.raises(ValueError):
+        w.s.follow_up([bad, goal_commands(0)[0]], "llm")
+    assert w.s.failed == "not_found" and w.s.commands == [GRAB_BLUE] and not w.s.follow_ups
+
+
+def test_follow_up_only_after_failed():
+    w = World(goal_commands(0))
+    with pytest.raises(ValueError):
+        w.s.follow_up(goal_commands(0), "llm")
+
+
+def test_follow_up_from_llm_may_not_use_small_steps_before_a_transport():
+    w = failed_world()
+    w.s.follow_up(["<FACE _ <at _ _ <goal _ B _ _ _> _> _>", *goal_commands(0)[:2]], "llm")
+    w.run()
+    assert w.s.failed == "not_allowed"
+
+
+def test_can_in_the_gripper_is_kept_across_failed():
+    w = World(goal_commands(0)[:2])
+    w.run(each=lambda w, t: w.s.held is not None and w.s.give_up())
+    assert w.s.failed == "unreachable" and w.s.held == 0
+    w.s.follow_up(goal_commands(0)[1:3], "llm")
+    assert w.s.commands == goal_commands(0)[:3]         # the finished GRAB stays: `lost` can go back to it
+    w.run()
+    assert w.s.finished and w.s.held is None

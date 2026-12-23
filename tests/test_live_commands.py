@@ -1,7 +1,12 @@
 """live_fsm --commands from start to saved episode, with a fake robot and a fake policy server."""
 
 import json
+import socket
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 
 import numpy as np
 import pytest
@@ -92,3 +97,85 @@ def test_switch_only_adds_fields_and_reports_standstill_to_the_pose_memory(live)
         assert sent_cmd[t] == ((STOP, 1.0) if still[t] else (int(cmd["action_id"][t - 1]), 1.0))
     assert int(cmd["cmd_index"][-1]) == 1 and str(cmd["cmd_failed"]) == ""
     assert sum("DONE" in text for _, text in json.loads(str(cmd["cmd_log"]))) == 1      # grabbed, goal never within reach
+
+def ask(port, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data), timeout=5) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+    except OSError:
+        return 0, {}
+
+
+def wait_for(port, state):
+    for _ in range(600):
+        s = ask(port, "/status")[1]
+        if s.get("state") == state:
+            return s
+        time.sleep(0.02)
+    raise AssertionError(f"never {state}: {s}")
+
+
+@pytest.fixture
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def outside(target):
+    """Run the sender beside live_fsm; its errors fail the test."""
+    err = []
+
+    def body():
+        try:
+            target()
+        except BaseException as e:      # noqa: BLE001
+            err.append(e)
+    t = threading.Thread(target=body, daemon=True)
+    t.start()
+
+    def finish():
+        t.join(10)
+        assert not t.is_alive() and not err, err
+    return finish
+
+
+def test_waits_for_follow_up_after_failed(live, port):
+    transport = "<TRANSPORT _ <in_front_of near _ <goal _ A _ _ _> _> _>"
+
+    def sender():
+        s = wait_for(port, "waiting")
+        assert s["failed"] == "unreachable" and s["held"] == "red" and s["pose"][0] == -0.43 and s["wait_left_s"] > 0
+        assert ask(port, "/command", {"commands": ["<GRAB red>"]})[0] == 400
+        assert ask(port, "/command", {"commands": []})[0] == 400
+        assert ask(port, "/status")[1]["state"] == "waiting"            # a bad sentence costs nothing
+        assert ask(port, "/command", {"commands": [transport]})[0] == 200
+        while len(ask(port, "/status")[1].get("log", [])) <= len(s["log"]):
+            time.sleep(0.01)
+        wait_for(port, "waiting")                                       # the goal never gets closer: asked again
+        assert ask(port, "/end", {})[0] == 200
+    done = outside(sender)
+    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "20")
+    done()
+    f, = json.loads(str(ep["cmd_follow_ups"]))
+    assert f["commands"] == [transport] and f["origin"] == "llm" and f["reason"] == "unreachable" and f["wait_s"] >= 0
+    assert str(ep["termination_reason"]) == "command_failed_unreachable"
+    assert len(ep["cmd_index"]) == len(ep["action_id"]) == len(ep["phase"]) > 28        # one episode, both sequences
+    acts = [int(a) for a in ep["action_id"]]
+    assert acts[12:17] == [FORWARD, STOP, STOP, STOP, FORWARD]          # stands while it waits, then walks on
+
+
+def test_no_answer_ends_the_run(live, port):
+    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "0.1")
+    assert str(ep["termination_reason"]) == "command_failed_unreachable" and json.loads(str(ep["cmd_follow_ups"])) == []
+    assert ask(port, "/status")[0] == 0
+
+
+def test_command_while_running_is_refused(port):
+    from robot.planner.command_link import CommandLink
+    link = CommandLink(port, 1.0)
+    assert ask(port, "/command", {"commands": ["<STOP _ _ _>"]})[0] == 409
+    link.close()
