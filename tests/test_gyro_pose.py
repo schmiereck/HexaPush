@@ -120,3 +120,21 @@ def test_new_pose_from_outside():
     q.gyro(10.0)
     q.observe(*NONE)
     assert np.hypot(*(q.pose[:2] - (0.3, -0.1))) == pytest.approx(0.0315, abs=1e-3)
+
+
+def test_bearing_head_replaces_the_bearing_of_one_frame():
+    true = (0.2, 0.15, 0.1)
+    pos, vis = sight(true, goals=(1,))
+    right = math.degrees(math.atan2(pos[5, 1], pos[5, 0]))
+    d = math.hypot(*pos[5])
+    pos[5] = d, 0.0                                         # position head: squeezed to the middle
+    plain, helped, half = GyroPose(), GyroPose(), GyroPose()
+    for q in (plain, helped, half):
+        q.reanchor((0.2, 0.0, 0.1), (0.15, 0.15, 0.03), {})
+        for t in range(20):
+            q.gyro(0.0)
+            if q is helped or (q is half and t == 0):
+                q.bearing((float("nan"), right))            # goal A not usable: must not matter
+            q.observe(pos, vis)
+    assert abs(helped.pose[1] - 0.15) < 0.03 < abs(plain.pose[1] - 0.15)
+    assert abs(half.pose[1] - 0.15) > 0.03                  # one frame only

@@ -35,6 +35,9 @@ class GyroPoseParams:
     # Goal board seen by the encoder. Its bearing is poor: a board at the edge of the picture or close by is reported 20 to
     # 30 deg too far in the middle (vd6_1), so the gyro is trusted more.
     bearing_sd_deg: float = 18.0
+    # With the separate bearing head of NetResearch (b1, `bearing()`): 4 instead of 14 deg off with a can in the pusher, but it
+    # reports its own error too small, so a fixed value (stored live runs: 6 to 18 make little difference).
+    head_bearing_sd_deg: float = 9.0
     range_sd_m: float = 0.05        # + range_rel * distance
     range_rel: float = 0.12
     goal_pan_max_deg: float = 7.5   # goals seen with the head turned further do not count
@@ -59,11 +62,17 @@ class GyroPose(RemotePose):
         self._angle: float | None = None    # last gyro angle, deg
         self._next: float | None = None     # the one of the coming frame
         self._doubt = 0
+        self._bearing = None                # goals A, B of the coming frame from the separate bearing head, deg
         self.blind = 0                      # frames without a gyro value
 
     def gyro(self, angle_deg: float | None) -> None:
         """Angle turned so far (deg, left positive, not wrapped) at the time of the coming frame; None = no value."""
         self._next = None if angle_deg is None or not math.isfinite(angle_deg) else float(angle_deg)
+
+    def bearing(self, goals_deg) -> None:
+        """Bearings of goals A and B (deg from the robot centre, left positive) in the coming frame from the separate bearing
+        head; None = take those of the position head. Whether a goal is seen at all still comes from vis."""
+        self._bearing = None if goals_deg is None else [float(v) for v in goals_deg]
 
     def standing(self, angle_deg: float | None) -> None:
         """The pose just given was measured now, not at the last frame: forget what the legs turned since then."""
@@ -110,9 +119,12 @@ class GyroPose(RemotePose):
         r = math.sqrt(r2)
         if r < 0.12 or d < 0.05:
             return True
-        z = np.array([wrap(math.atan2(seen[1], seen[0]) - wrap(math.atan2(ey, ex) - self.pose[2])), d - r])
+        b, sd = math.atan2(seen[1], seen[0]), p.bearing_sd_deg
+        if self._bearing is not None and math.isfinite(self._bearing[g]):
+            b, sd = math.radians(self._bearing[g]), p.head_bearing_sd_deg
+        z = np.array([wrap(b - wrap(math.atan2(ey, ex) - self.pose[2])), d - r])
         H = np.array([[ey / r2, -ex / r2, -1.0], [-ex / r, -ey / r, 0.0]])
-        R = np.diag([math.radians(p.bearing_sd_deg) ** 2, (p.range_sd_m + p.range_rel * d) ** 2])
+        R = np.diag([math.radians(sd) ** 2, (p.range_sd_m + p.range_rel * d) ** 2])
         Si = np.linalg.inv(H @ self.cov @ H.T + R)
         if z @ Si @ z > p.gate:
             return False
@@ -133,6 +145,7 @@ class GyroPose(RemotePose):
                 if self._doubt >= self.p.doubt:
                     self.cov = self.cov + np.diag([0.15 ** 2, 0.15 ** 2, math.radians(30.0) ** 2])
                     self._doubt = 0
+        self._bearing = None
         super().observe(pos, vis, pan, tilt)
 
 

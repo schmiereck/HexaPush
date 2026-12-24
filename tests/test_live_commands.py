@@ -293,6 +293,41 @@ def test_pose_with_the_gyro_of_the_robot(live, monkeypatch, new_software):
     assert abs(yaw[0]) < 0.01
 
 
+@pytest.mark.parametrize("server", ["new", "old", "off"])
+def test_bearing_head(live, monkeypatch, server):
+    """Goal A straight ahead for the position head, 10 deg to the left for the bearing head."""
+    class Robot:
+        def last_status(self):
+            return f"INFO:50 3 40 7.4 | 0:300 | G:0.10,-0.20,0.00 A:0.00,0.10,9.81 Y:0.00,{time.monotonic():.3f},1; V:10,0,0,1,1;"
+
+    loads = []
+
+    def call(conn, head, arrays=None, old=L._call):
+        h, a = old(conn, head, arrays)
+        loads.extend([head.get("bearing")] if head["op"] == "hexa_load" else [])
+        if head["op"] == "hexa_percept" and server == "new":
+            a = dict(a, bear_deg=np.full((1, 6), 10.0, np.float32), bear_sd_deg=np.full((1, 6), 3.0, np.float32))
+        return h, a
+    monkeypatch.setattr(L, "_call", call)
+    monkeypatch.setattr(Bridge, "robot", Robot(), raising=False)
+    monkeypatch.setattr(Bridge, "capture_rgb", lambda self: (time.sleep(0.03), np.full((480, 640, 3), 90, np.uint8))[1:] + (0.0,))
+    got = []
+    from robot.planner.gyro_pose import GyroPose
+    monkeypatch.setattr(GyroPose, "bearing", lambda self, b: got.append(list(b)))
+    args = ["--commands", "--home-e3a", "gyro", "--gyro-still", "0.5"] + ["--bearing-head", "b1@0"] * (server != "off")
+    if server == "old":
+        with pytest.raises(SystemExit, match="policy_server"):
+            live(*args)
+        return
+    ep, _ = live(*args)
+    if server == "off":
+        assert loads == [None] and not got and "percept_bearing" not in ep
+        return
+    n = len(ep["action_id"])
+    assert loads == ["b1@0"] and got[0] == [10.0, 10.0] and ep["percept_bearing"].shape == (n, 2, 6)
+    assert np.allclose(ep["percept_bearing"][:, 1], 3.0)
+
+
 FAR = "<GO _ <in _ _ <field _ _ middle _ _> _> _>"
 
 

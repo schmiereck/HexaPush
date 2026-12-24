@@ -396,6 +396,9 @@ def main() -> None:
                          "Adeept_RaspClaws ab FT55, Heimstart wie h1, schreibt gyro_log mit); "
                          "h1 / b1 = NetResearch E3aH1/H2 / E3aB1 im policy_server (Heimstart: Roboter steht in der "
                          "Mitte mit Blick +x bei geraden, -x bei ungeraden Aufgaben; h1 fuer --encoder v17t)")
+    ap.add_argument("--bearing-head", default=None, metavar="b1@0",
+                    help="--home-e3a gyro: Richtung der Tore aus dem eigenen Richtungskopf von NetResearch statt aus dem "
+                         "Positionskopf (hexa_load bearing); None = aus")
     ap.add_argument("--home-e3a-weights", default=None,
                     help="--home-e3a h1: optionaler Pfad auf E3aH1/H2-Gewichte (.pt) fuer hexa_load e3a_weights")
     ap.add_argument("--home-e3a-yaw-var-scale", type=float, default=None,
@@ -441,6 +444,8 @@ def main() -> None:
         ap.error("--command-port braucht --commands")
     if args.lost_alarm is not None and (not args.commands or args.home_e3a == "pf"):
         ap.error("--lost-alarm braucht --commands und --home-e3a h1|b1|gyro")
+    if args.bearing_head and args.home_e3a != "gyro":
+        ap.error("--bearing-head braucht --home-e3a gyro")
     if args.home_e3a != "pf" and not use_stack:
         ap.error("--home-e3a braucht --home-stack oder --full-stack")
     if use_stack and args.home_overhead:
@@ -511,6 +516,8 @@ def main() -> None:
             e3a_opts["e3a_weights"] = args.home_e3a_weights
         if args.home_e3a_yaw_var_scale is not None:
             e3a_opts["e3a_yaw_var_scale"] = float(args.home_e3a_yaw_var_scale)
+    if args.bearing_head:
+        e3a_opts["bearing"] = args.bearing_head
     _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None,
                  "cip_encoder": args.cip_encoder, **e3a_opts})
     yaw_start = 0.0 if args.task % 2 == 0 else math.pi      # home start: facing +x (goal B) for target goal A tasks, -x else
@@ -598,6 +605,7 @@ def main() -> None:
     home_stops, home_left = 0, args.home_steps
     check_states: list[str] = []
     pc_dists: list[np.ndarray] = []
+    pc_bears: list[np.ndarray] = []         # --bearing-head: bearing and its sd, deg, 4 cans + 2 goals
     phases: list[str] = []
     mirrors: list[bool] = []
     amounts: list[float] = []
@@ -697,6 +705,11 @@ def main() -> None:
                         raise SystemExit(f"--range-head {args.range_head}: Encoder {args.encoder} hat keinen Entfernungs-Kopf")
                     pc_dist = np.asarray(a_pc[range_key][0], np.float32)
                     pc_pos = with_range(pc_pos, pc_dist)
+                if args.bearing_head:
+                    if "bear_deg" not in a_pc:
+                        raise SystemExit("--bearing-head: policy_server zu alt, bitte neu starten (hexa_percept ohne bear_deg)")
+                    pc_bears.append(np.stack([a_pc["bear_deg"][0], a_pc["bear_sd_deg"][0]]).astype(np.float32))
+                    stack.pf.bearing(pc_bears[-1][0, 4:6])
             pc_dists.append(pc_dist)
             prev_e3a, cyc_e3a = (prev_exec if step > 0 else 13), prev_cyc
             if args.commands:
@@ -1206,6 +1219,8 @@ def main() -> None:
         payload.update(gyro_log=gyro_rows, gyro_step_t=np.asarray(gyro_step_t[:len(phases)]))
         print(f"[live_fsm] Gyro: {len(gyro_rows)} Werte" + ("" if len(gyro_rows) else " (der Roboter schickt keine)"))
         if gyro_angle:
+            if pc_bears:
+                payload.update(percept_bearing=np.asarray(pc_bears[:len(phases)], np.float32))
             payload.update(gyro_angle=np.asarray([np.nan if v is None else v for v in gyro_angle[:len(phases)]], float))
             print(f"[live_fsm] Gyro: {sum(v is None for v in gyro_angle)} Schritte ohne Winkel")
     snaps = gt.finish() if gt is not None else []

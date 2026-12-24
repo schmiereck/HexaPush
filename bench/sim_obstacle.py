@@ -316,7 +316,7 @@ _W = {}
 
 
 def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_scale=None, spec="sim_s1_v5",
-          rl_weights=None, cip_encoder=None, capture_pixel_gate=0.1, capture_head_votes=2):
+          rl_weights=None, cip_encoder=None, capture_pixel_gate=0.1, capture_head_votes=2, bearing=None):
     import inspect
     import torch
     torch.set_num_threads(threads)
@@ -331,6 +331,8 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_sca
         _W["reader"] = Reader(encoder, seed, pan_map=pan_map) if "pan_map" in sig else Reader(encoder, seed)
     else:
         _W["reader"] = None
+    if bearing:                                        # separate bearing head for the goals, used by _gyro players only
+        _W["reader"].load_bearing(bearing, encoder)
     if cip_encoder and cip_encoder != encoder:
         _W["cip_reader"] = Reader(cip_encoder, seed, pan_map=pan_map) if "pan_map" in sig else Reader(cip_encoder, seed)
     else:
@@ -721,6 +723,11 @@ class _Stack:
         from robot.planner.contracts import CaptureState
         if hasattr(self.stack.pf, "gyro"):
             self.stack.pf.gyro(self._gyro())
+            rd = _W.get("reader")
+            if getattr(rd, "Bh", None) is not None:
+                b, _ = rd.bearing(obs["fovea_rgb"][None], obs["periph_rgb"][None],
+                                  np.array([[obs["head_pan_deg"], obs["head_tilt_deg"]]], np.float32))
+                self.stack.pf.bearing(b[0, 4:6])
         tc = int(getattr(self.stack.expert, "tc", self.task // 2))
         if self.real_capture:
             from robot.live_fsm import capture_vote, head_votes_fire
@@ -810,6 +817,7 @@ def run_episode(job):
     real_eval = len(job) > 9 and bool(job[9])
     real_slip = len(job) > 11 and bool(job[11])
     real_capture = len(job) > 12 and bool(job[12])
+    foreign_goes_on = len(job) > 13 and bool(job[13])
     sc = make_scene(family, seed, e)
     rand = Randomization(
         can_bands_p=0.0, can_rubber_p=1.0, can_real_rgb_p=1.0, can_light_lid_p=0.0, can_rim_p=0.9,
@@ -885,6 +893,7 @@ def run_episode(job):
         yaw_prev, turned = sim.robot_pose()[2], 0.0
         pose_errs, yaw_errs = [], []
         hold_done = 0
+        foreign_in_goal = False
         t_release, release_gap_cm, release_ok = None, None, None      # truth at the moment the robot lets go
         default_budget = max(home_steps, 240 if is_push else 160)
         full_steps = int(job[10]) if (len(job) > 10 and job[10] is not None) else default_budget
@@ -936,7 +945,9 @@ def run_episode(job):
             else:
                 hold_done = 0
             # In push_goal / push_cross, entering the goal zone ("success") must NOT abort before release + homing.
-            if done and not (is_push and term_reason == "success"):
+            foreign_in_goal |= term_reason == "wrong_can_in_goal"
+            if done and not (is_push and (term_reason == "success"
+                                          or (foreign_goes_on and term_reason == "wrong_can_in_goal"))):
                 break
         rx, ry, ryaw = sim.robot_pose()
         perr = 100 * math.hypot(rx, ry)
@@ -954,7 +965,7 @@ def run_episode(job):
             false_cap_first=bool(t_cap_rep is not None and first_rep_dist_cm > 15.0),
             false_cap_steps=int(false_cap_steps),
             gt_cip_steps=int(gt_cip_steps), rep_on_gt_cip_steps=int(rep_on_gt_cip_steps),
-            wrong_capture=wrong,
+            wrong_capture=wrong, foreign_in_goal=foreign_in_goal,
             ok=((delivered if is_push else (t_cap is not None)) and perr <= TOL_CM and yerr <= TOL_DEG),
             pos_cm=round(perr, 1), yaw_deg=round(yerr, 1), own_moved_cm=round(own_cm, 1),
             turn_rev=round(turned / (2 * math.pi), 2),
@@ -1131,7 +1142,7 @@ def evaluate(a):
     init = (a.encoder, a.seed, a.threads, a.netresearch, getattr(a, "e3a_weights", None),
             getattr(a, "e3a_yaw_var_scale", None), a.spec, getattr(a, "rl_weights", None),
             getattr(a, "cip_encoder", None), getattr(a, "capture_pixel_gate", 0.1),
-            getattr(a, "capture_head_votes", 2))
+            getattr(a, "capture_head_votes", 2), getattr(a, "bearing", None))
     full_steps = getattr(a, "full_steps", None)
     real_slip = bool(getattr(a, "real_slip", False))
     real_capture = bool(getattr(a, "real_capture", False))
@@ -1152,13 +1163,15 @@ def evaluate(a):
                 cap = pl if fam in CAPTURE_FAMILIES else None
                 home = pl if fam in (HOME_FAMILIES + FULL_FAMILIES) else None
                 jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard, a.real_eval,
-                         full_steps, real_slip, real_capture)
+                         full_steps, real_slip, real_capture, getattr(a, "foreign_goes_on", False))
                         for e in ep_ids]
                 rows = _pool_map(pool, _run_job, jobs)
                 s = summarize(fam, rows)
                 print(fam, pl, "can_guard" if a.can_guard else "", json.dumps(s), flush=True)
                 res.append({"kind": "sim_obstacle_eval", "bench": BENCH_VERSION, "family": fam, "player": pl,
-                            "encoder": a.encoder, "cip_encoder": getattr(a, "cip_encoder", None),
+                            "encoder": a.encoder, "bearing": getattr(a, "bearing", None),
+                            "cip_encoder": getattr(a, "cip_encoder", None),
+                            "foreign_goes_on": bool(getattr(a, "foreign_goes_on", False)),
                             "scene_seed": a.scene_seed, "steps": a.steps,
                             "home_steps": a.home_steps, "sim": a.spec, "can_guard": a.can_guard, "summary": s,
                             "episodes": rows})
@@ -1178,6 +1191,10 @@ def main(argv=None):
     ap.add_argument("--home-players", nargs="+", default=[f"fsm:{HEXAPUSH / 'exports' / 'hexapush_home_h3bc3.npz'}"],
                     help="homing/full_trip players (h0 or stack[gt][_h1|_b1|_b1u])")
     ap.add_argument("--encoder", default="v8live")
+    ap.add_argument("--foreign-goes-on", action="store_true",
+                    help="push_goal / push_cross: go on when another can rolls into a goal, as live; without it the sim stops")
+    ap.add_argument("--bearing", default=None,
+                    help="optional separate bearing head for the goals, e.g. b1@0 (_gyro players only)")
     ap.add_argument("--cip-encoder", default=None,
                     help="optional separate encoder for reader.cip under --real-capture (as live_fsm --cip-encoder)")
     ap.add_argument("--capture-pixel-gate", type=float, default=0.1,
