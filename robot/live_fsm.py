@@ -286,6 +286,9 @@ def main() -> None:
     ap.add_argument("--raw-dir", type=Path, default=None,
                     help="jedes Kamerabild in voller Aufloesung (JPEG) hier ablegen, eine Datei je Lauf, z. B. "
                          "data/raw/live_fsm (von git ignoriert: die Bilder zeigen den Raum)")
+    ap.add_argument("--gyro-log", action="store_true",
+                    help="Gyro-Werte aus den Statuszeilen des Roboters mitschreiben (gyro_log in der Episode, "
+                         "robot/gyro_log.py); steuert nichts")
     ap.add_argument("--no-gui", action="store_true")
     ap.add_argument("--home-npz", type=Path, default=None, help="Heim-FSM (Code h0), z. B. exports/hexapush_home_h2.npz")
     ap.add_argument("--home-steps", type=int, default=120)
@@ -625,12 +628,17 @@ def main() -> None:
     prev_exec = ACTION_STOP
     prev_exec_gru = 13
     t0 = time.monotonic()
+    gyro, gyro_step_t = None, []            # gyro_step_t: when the picture of each step was asked for, same clock as gyro_log
+    if args.gyro_log:
+        from robot.gyro_log import GyroLog
+        gyro = GyroLog(bridge.robot.last_status, t0).start()
     reason = "steps_done"
     try:
         for step in itertools.count():
             if step >= total_steps:
                 break
             step_t0 = time.monotonic()
+            gyro_step_t.append(step_t0 - t0)
             rgb, frame_age = bridge.capture_rgb()
             if raw is not None:
                 raw.add(step, rgb, frame_age)
@@ -1171,6 +1179,10 @@ def main() -> None:
             payload.update(cmd_alarms=np.asarray(json.dumps(stack.alarms)), cmd_self_orients=np.asarray(int(stack.self_orients), np.int16))
         if link is not None:
             payload.update(cmd_follow_ups=np.asarray(json.dumps(stack.follow_ups)))
+    if gyro is not None:
+        gyro_rows = gyro.stop()
+        payload.update(gyro_log=gyro_rows, gyro_step_t=np.asarray(gyro_step_t[:len(phases)]))
+        print(f"[live_fsm] Gyro: {len(gyro_rows)} Werte" + ("" if len(gyro_rows) else " (der Roboter schickt keine)"))
     snaps = gt.finish() if gt is not None else []
     if overhead is not None and snaps:
         n = len(phases)

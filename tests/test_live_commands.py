@@ -243,6 +243,25 @@ def test_raw_pictures_only_with_the_switch(live, tmp_path):
     assert [s for s, _ in got] == list(range(len(ep["action_id"]))) and got[0][1].shape == (480, 640, 3)
 
 
+@pytest.mark.parametrize("on", [False, True])
+def test_gyro_is_only_written_down_with_the_switch(live, monkeypatch, on):
+    class Robot:
+        n = 0
+
+        def last_status(self):
+            self.n += 1
+            return f"INFO:50 3 40 7.4 | 0:300 | G:0.10,-0.20,{self.n}.00 A:0.00,0.10,9.81"
+    monkeypatch.setattr(Bridge, "robot", Robot(), raising=False)
+    monkeypatch.setattr(Bridge, "capture_rgb", lambda self: (time.sleep(0.03), np.full((480, 640, 3), 90, np.uint8))[1:] + (0.0,))
+    ep, _ = live("--commands", *["--gyro-log"] * on)
+    assert ("gyro_log" in ep) == ("gyro_step_t" in ep) == on
+    if not on:
+        return
+    g = ep["gyro_log"]
+    assert len(g) and g.shape[1] == 7 and np.all(np.diff(g[:, 0]) > 0) and g[0, 6] == 9.81
+    assert len(ep["gyro_step_t"]) == len(ep["action_id"])
+
+
 FAR = "<GO _ <in _ _ <field _ _ middle _ _> _> _>"
 
 
