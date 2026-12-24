@@ -263,6 +263,36 @@ def test_gyro_is_only_written_down_with_the_switch(live, monkeypatch, on):
     assert ep["gyro_step_t"][0] >= 0.5 and (g[:, 0] < ep["gyro_step_t"][0]).sum() > 5         # stood still first
 
 
+@pytest.mark.parametrize("new_software", [True, False])
+def test_pose_with_the_gyro_of_the_robot(live, monkeypatch, new_software):
+    """Task 0 starts facing goal B (yaw 0). The net only ever walks forward, the robot says it turns by 20 deg/s."""
+    class Robot:
+        t0 = time.monotonic()
+
+        def last_status(self):
+            t = time.monotonic() - self.t0
+            tail = f" Y:{20 * t:.2f},{900 + t:.3f},1; V:10,0,0,1,1;" if new_software else ""
+            return f"INFO:50 3 40 7.4 | 0:300 | G:0.10,-0.20,20.00 A:0.00,0.10,9.81{tail}"
+
+    def call(conn, head, arrays=None, old=L._call):
+        assert not head["op"].startswith("hexa_e3a") and "e3a" not in head         # no pose net on the server
+        h, a = old(conn, head, arrays)
+        return h, dict(a, vis=np.zeros((1, 6))) if head["op"] == "hexa_percept" else a
+    monkeypatch.setattr(L, "_call", call)
+    monkeypatch.setattr(Bridge, "robot", Robot(), raising=False)
+    monkeypatch.setattr(Bridge, "capture_rgb", lambda self: (time.sleep(0.03), np.full((480, 640, 3), 90, np.uint8))[1:] + (0.0,))
+    args = "--commands", "--home-e3a", "gyro", "--gyro-still", "0.5"
+    if not new_software:
+        with pytest.raises(SystemExit, match="Drehwinkel"):
+            live(*args)
+        return
+    ep, sent = live(*args)
+    n, angle, yaw = len(ep["action_id"]), ep["gyro_angle"], np.unwrap(ep["stack_pose_xy_yaw"][:, 2])
+    assert not sent and len(angle) == n and np.isfinite(angle).all() and len(ep["gyro_log"])
+    assert angle[-1] - angle[0] > 5 and np.allclose(np.degrees(yaw - yaw[0]), angle - angle[0], atol=0.1)
+    assert abs(yaw[0]) < 0.01
+
+
 FAR = "<GO _ <in _ _ <field _ _ middle _ _> _> _>"
 
 

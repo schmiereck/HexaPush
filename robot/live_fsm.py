@@ -390,8 +390,10 @@ def main() -> None:
     ap.add_argument("--stack-look-head", action="store_true",
                     help="--home-stack/--full-stack: Kopfschwenk-Blicke (Compass look_head=True + kurze "
                          "Mittel-Schiebe-Blicke im Experten; fuer Kamerarahmen-Encoder ab v18c + E3aH)")
-    ap.add_argument("--home-e3a", choices=["pf", "h1", "b1"], default="pf",
+    ap.add_argument("--home-e3a", choices=["pf", "h1", "b1", "gyro"], default="pf",
                     help="--home-stack/--full-stack: Posequelle. pf = HexaPush-PoseFilter (unverankert, Standard); "
+                         "gyro = Drehung vom Gyro des Roboters + gesehene Tore (planner/gyro_pose.py, braucht "
+                         "Adeept_RaspClaws ab FT55, Heimstart wie h1, schreibt gyro_log mit); "
                          "h1 / b1 = NetResearch E3aH1/H2 / E3aB1 im policy_server (Heimstart: Roboter steht in der "
                          "Mitte mit Blick +x bei geraden, -x bei ungeraden Aufgaben; h1 fuer --encoder v17t)")
     ap.add_argument("--home-e3a-weights", default=None,
@@ -438,7 +440,7 @@ def main() -> None:
     if args.command_port and not args.commands:
         ap.error("--command-port braucht --commands")
     if args.lost_alarm is not None and (not args.commands or args.home_e3a == "pf"):
-        ap.error("--lost-alarm braucht --commands und --home-e3a h1|b1")
+        ap.error("--lost-alarm braucht --commands und --home-e3a h1|b1|gyro")
     if args.home_e3a != "pf" and not use_stack:
         ap.error("--home-e3a braucht --home-stack oder --full-stack")
     if use_stack and args.home_overhead:
@@ -502,7 +504,8 @@ def main() -> None:
 
     conn, srv = connect_policy_server(args.port, args.start_server)
     e3a_opts = {}
-    if args.home_e3a != "pf":
+    server_e3a = args.home_e3a in ("h1", "b1")
+    if server_e3a:
         e3a_opts["e3a"] = args.home_e3a
         if args.home_e3a_weights:
             e3a_opts["e3a_weights"] = args.home_e3a_weights
@@ -510,8 +513,9 @@ def main() -> None:
             e3a_opts["e3a_yaw_var_scale"] = float(args.home_e3a_yaw_var_scale)
     _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": "mem_v4" if args.gru else None,
                  "cip_encoder": args.cip_encoder, **e3a_opts})
-    if args.home_e3a != "pf":   # home start: facing +x (goal B) for target goal A tasks, -x else (NetResearch yaw0)
-        _call(conn, {"op": "hexa_e3a_reset", "yaw0": 0.0 if args.task % 2 == 0 else math.pi})
+    yaw_start = 0.0 if args.task % 2 == 0 else math.pi      # home start: facing +x (goal B) for target goal A tasks, -x else
+    if server_e3a:                                          # (NetResearch yaw0)
+        _call(conn, {"op": "hexa_e3a_reset", "yaw0": yaw_start})
     if args.gru:
         _call(conn, {"op": "hexa_reset"})
     range_key = {"cls": "dist_cls", "geo": "dist_geo"}.get(args.range_head)
@@ -543,6 +547,9 @@ def main() -> None:
         # unanchored start (12 heading hypotheses near the midpoint), motion table calibrated on the train split
         if args.home_e3a == "pf":
             pose_src = PoseFilter(PoseParams(motion=MOTION_TRAIN))
+        elif args.home_e3a == "gyro":
+            from robot.planner.gyro_pose import GyroPose
+            pose_src = GyroPose(pan_max=fix_pan, yaw0=yaw_start)
         else:
             from robot.planner.e3a_remote import RemotePose
             pose_src = RemotePose(pan_max=fix_pan)
@@ -554,7 +561,8 @@ def main() -> None:
                 stack = CommandStack(
                     rl_net, args.command or goal_commands(args.task), pose_src,
                     origin="llm" if args.command else "planner", fix_pan_max_deg=fix_pan,
-                    look_head=bool(args.stack_look_head), release_steps=int(args.release_steps), turn_on_deg=TURN_ON_DEG,
+                    look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
+                    turn_on_deg=0.0 if args.home_e3a == "gyro" else TURN_ON_DEG,        # the gyro sees that turn itself
                     lost_alarm=None if args.lost_alarm is None else "ask" if args.command_port else "orient",
                 )
                 print("[live_fsm] Befehle:\n  " + "\n  ".join(stack.commands), flush=True)
@@ -630,12 +638,17 @@ def main() -> None:
     prev_exec = ACTION_STOP
     prev_exec_gru = 13
     t0 = time.monotonic()
-    gyro, gyro_step_t = None, []            # gyro_step_t: when the picture of each step was asked for, same clock as gyro_log
-    if args.gyro_log:
+    gyro, gyro_angle = None, []             # gyro_angle: what the pose estimate got, None = no value
+    gyro_step_t = []                        # when the picture of each step was asked for, same clock as gyro_log
+    if args.gyro_log or args.home_e3a == "gyro":
         from robot.gyro_log import GyroLog
         gyro = GyroLog(bridge.robot.last_status, t0).start()
         print(f"[live_fsm] Gyro: {args.gyro_still:.0f} s Stillstand", flush=True)
         time.sleep(max(0.0, args.gyro_still))
+        if args.home_e3a == "gyro" and gyro.angle(time.monotonic() - t0) is None:
+            bridge.close()
+            raise SystemExit("--home-e3a gyro: der Roboter schickt keinen Drehwinkel (Adeept_RaspClaws ab FT55 noetig, "
+                             "und er muss am Anfang still stehen)")
     reason = "steps_done"
     try:
         for step in itertools.count():
@@ -697,7 +710,10 @@ def main() -> None:
                     if "pose" not in h_new:
                         raise RuntimeError("policy_server zu alt: hexa_e3a_reset kennt keine Pose")
                     stack.pf.pending = None
-            if stack is not None and args.home_e3a != "pf":
+            if stack is not None and args.home_e3a == "gyro":
+                gyro_angle.append(gyro.angle(step_t0 - t0 - 0.1))        # 0.1 s: fits the overhead camera best (vg3)
+                stack.pf.gyro(gyro_angle[-1])
+            if stack is not None and server_e3a:
                 h_e3a, a_e3a = _call(conn, {"op": "hexa_e3a_step"},
                                      {"fov": arrs["fov"], "per": arrs["per"], "head": arrs["head"],
                                       "prev": np.array([prev_e3a], np.int64),
@@ -1010,6 +1026,8 @@ def main() -> None:
                               f"Folgebefehl", flush=True)
                         t_wait = time.monotonic()
                         if link.wait(lambda cmds, **hints: stack.follow_up(cmds, ORIGIN, **hints), stop_key, wait_s):
+                            if args.home_e3a == "gyro" and stack.follow_ups[-1]["pose"] is not None:
+                                stack.pf.standing(gyro.angle(time.monotonic() - t0))
                             stack.follow_ups[-1]["wait_s"] = round(time.monotonic() - t_wait, 1)
                             print("[live_fsm] Folgebefehle:\n  " + "\n  ".join(stack.follow_ups[-1]["commands"]), flush=True)
                             quit_req, reason, home_done = False, "steps_done", 0
@@ -1187,6 +1205,9 @@ def main() -> None:
         gyro_rows = gyro.stop()
         payload.update(gyro_log=gyro_rows, gyro_step_t=np.asarray(gyro_step_t[:len(phases)]))
         print(f"[live_fsm] Gyro: {len(gyro_rows)} Werte" + ("" if len(gyro_rows) else " (der Roboter schickt keine)"))
+        if gyro_angle:
+            payload.update(gyro_angle=np.asarray([np.nan if v is None else v for v in gyro_angle[:len(phases)]], float))
+            print(f"[live_fsm] Gyro: {sum(v is None for v in gyro_angle)} Schritte ohne Winkel")
     snaps = gt.finish() if gt is not None else []
     if overhead is not None and snaps:
         n = len(phases)

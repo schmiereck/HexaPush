@@ -1,0 +1,128 @@
+"""Where is the robot: turn from its gyro, way from the executed action, corrected by the goal boards it sees.
+
+A plain filter (EKF over x, y, yaw), no net. The point is the turn: without a goal in the picture every other estimate has
+to believe the commanded turn, which is wrong as soon as the robot slips or is stuck (ProveNet wiki/20: after 154 steps the
+commanded turn was off by 215 deg, the gyro by 2 deg). The angle summed up on the robot (Adeept_RaspClaws FT55) does not drift
+noticeably, so its error is small and does not grow with every step.
+
+The can map is the one of RemotePose. Without a gyro value the commanded turn is used, with matching uncertainty."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from robot.target_memory import MOTION_TRAIN
+
+from .contracts import wrap
+from .e3a_remote import RemotePose
+from .orient import GOALS
+
+WALK = frozenset(range(1, 9))
+
+
+@dataclass
+class GyroPoseParams:
+    start_m: float = 0.06           # uncertainty of the start pose
+    start_deg: float = 8.0
+    way: float = 0.9                # real way / commanded way
+    way_sd: float = 0.015           # per walking step, m
+    rest_sd: float = 0.002          # per other step, m
+    turn_sd_deg: float = 0.7        # per step with a gyro
+    blind_turn_sd_deg: float = 7.0  # per walking step without one
+    bearing_sd_deg: float = 8.0     # goal board seen by the encoder
+    range_sd_m: float = 0.05        # + range_rel * distance
+    range_rel: float = 0.12
+    goal_pan_max_deg: float = 7.5   # goals seen with the head turned further do not count
+    gate: float = 12.0              # chi2: a sighting further off is not this goal ...
+    doubt: int = 5                  # ... but so many in a row mean the pose is wrong: widen it
+
+
+class GyroPose(RemotePose):
+    def __init__(self, pan_max: float = 7.5, yaw0: float = 0.0, params: GyroPoseParams | None = None, **kw):
+        super().__init__(pan_max=pan_max, **kw)
+        self.p = p = params or GyroPoseParams()
+        self.pose = np.array([0.0, 0.0, wrap(float(yaw0))])
+        self.cov = np.diag([p.start_m ** 2, p.start_m ** 2, math.radians(p.start_deg) ** 2])
+        self.pose_valid = True
+        self._todo = (0, 0.0)               # executed action not yet in the pose
+        self._angle: float | None = None    # last gyro angle, deg
+        self._next: float | None = None     # the one of the coming frame
+        self._doubt = 0
+        self.blind = 0                      # frames without a gyro value
+
+    def gyro(self, angle_deg: float | None) -> None:
+        """Angle turned so far (deg, left positive, not wrapped) at the time of the coming frame; None = no value."""
+        self._next = None if angle_deg is None or not math.isfinite(angle_deg) else float(angle_deg)
+
+    def standing(self, angle_deg: float | None) -> None:
+        """The pose just given was measured now, not at the last frame: forget what the legs turned since then."""
+        self._todo = (0, 0.0)
+        self._angle = None if angle_deg is None or not math.isfinite(angle_deg) else float(angle_deg)
+
+    def move(self, action: int, cycles: float = 1.0) -> None:
+        self._todo = (int(action), float(cycles))
+
+    def reanchor(self, pose, sigma, cans) -> None:
+        super().reanchor(pose, sigma, cans)
+        self.pending = None                 # nobody else to tell
+        self._doubt = 0
+
+    def _predict(self) -> None:
+        p, (a, cyc) = self.p, self._todo
+        self._todo = (0, 0.0)
+        walks = a in WALK and cyc > 0
+        dx, dy, dyaw = (float(v) * cyc for v in MOTION_TRAIN.get(a, (0.0, 0.0, 0.0)))
+        if self._next is not None and self._angle is not None:
+            turn, sd = math.radians(self._next - self._angle), math.radians(p.turn_sd_deg)
+        else:
+            turn, sd = math.radians(dyaw), math.radians(p.blind_turn_sd_deg if walks else 0.5)
+            self.blind += 1
+        # a frame without a value keeps no old angle: the turn of that frame was already taken from the command
+        self._angle, self._next = self._next, None
+        th = self.pose[2] + turn / 2
+        c, s = math.cos(th), math.sin(th)
+        dx, dy = dx * p.way, dy * p.way
+        F = np.eye(3)
+        F[0, 2], F[1, 2] = -s * dx - c * dy, c * dx - s * dy
+        way = p.way_sd if walks else p.rest_sd
+        self.pose = np.array([self.pose[0] + c * dx - s * dy, self.pose[1] + s * dx + c * dy, wrap(self.pose[2] + turn)])
+        self.cov = F @ self.cov @ F.T + np.diag([way ** 2, way ** 2, sd ** 2])
+
+    def _goal(self, g: int, seen) -> bool:
+        """One goal sighting (robot frame). False if it does not fit the pose."""
+        p, (ex, ey) = self.p, (GOALS[g][0] - self.pose[0], GOALS[g][1] - self.pose[1])
+        r2, d = ex * ex + ey * ey, math.hypot(float(seen[0]), float(seen[1]))
+        r = math.sqrt(r2)
+        if r < 0.12 or d < 0.05:
+            return True
+        z = np.array([wrap(math.atan2(seen[1], seen[0]) - wrap(math.atan2(ey, ex) - self.pose[2])), d - r])
+        H = np.array([[ey / r2, -ex / r2, -1.0], [-ex / r, -ey / r, 0.0]])
+        R = np.diag([math.radians(p.bearing_sd_deg) ** 2, (p.range_sd_m + p.range_rel * d) ** 2])
+        Si = np.linalg.inv(H @ self.cov @ H.T + R)
+        if z @ Si @ z > p.gate:
+            return False
+        K = self.cov @ H.T @ Si
+        self.pose = self.pose + K @ z
+        self.pose[2] = wrap(self.pose[2])
+        self.cov = (np.eye(3) - K @ H) @ self.cov
+        self.cov = (self.cov + self.cov.T) / 2
+        return True
+
+    def observe(self, pos, vis, pan: float = 0.0, tilt: float = 0.0) -> None:
+        self._predict()
+        if vis is not None and pos is not None and abs(float(pan)) < self.p.goal_pan_max_deg:
+            fits = [self._goal(g, pos[4 + g]) for g in (0, 1) if vis[4 + g] > self.vis_min]
+            if fits:
+                self._doubt = 0 if any(fits) else self._doubt + 1
+                if self._doubt >= self.p.doubt:
+                    self.cov = self.cov + np.diag([0.15 ** 2, 0.15 ** 2, math.radians(30.0) ** 2])
+                    self._doubt = 0
+        self.pose[0] = float(np.clip(self.pose[0], -0.70, 0.70))        # the rails keep the robot in here
+        self.pose[1] = float(np.clip(self.pose[1], -0.35, 0.35))
+        super().observe(pos, vis, pan, tilt)
+
+
+__all__ = ["GyroPose", "GyroPoseParams"]

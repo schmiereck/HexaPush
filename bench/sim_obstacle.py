@@ -646,6 +646,14 @@ class _Stack:
             pf = _LocalE3a(h1, pan_max=pan_eff)
             from netresearch.hexa_e3a import default_weights
             pf.weights = _W.get("e3a_weights") or str(default_weights(_W.get("encoder") or "v17t"))
+        elif "_gyro" in self.variant:                  # turn from the robot's gyro, no net (planner/gyro_pose.py)
+            from robot.planner.gyro_pose import GyroPose
+            pan_eff = pan_override if pan_override is not None else (65.0 if (cam_frame or headlook) else 7.5)
+            pf = GyroPose(pan_max=pan_eff, yaw0=init[2])
+            if not home_start:
+                pf.reanchor(init, (sd[0], sd[0], math.radians(sd[1])), {})
+            self._gyro_rng, self._gyro_yaw, self._gyro_angle, self._gyro_n = \
+                np.random.default_rng([self.seed, 77]), self.sim.robot_pose()[2], 0.0, 0
         elif use_b1 or use_b1u:
             from netresearch.hexa_e3a import E3aB1
             pan_eff = pan_override if pan_override is not None else (65.0 if (cam_frame or headlook) else 7.5)
@@ -701,8 +709,18 @@ class _Stack:
         if self.real_capture and self.sim is not None:
             self.sim.tracker.target_can = self._prev_tc
 
+    def _gyro(self) -> float:
+        """Angle the robot would send: the true turn with the faults measured live (vg3, ProveNet wiki/20): 1 deg that does
+        not add up, and a slow drift."""
+        yaw = float(self.sim.robot_pose()[2])
+        self._gyro_angle += math.degrees(math.remainder(yaw - self._gyro_yaw, math.tau)) + float(self._gyro_rng.normal(0, 0.15))
+        self._gyro_yaw = yaw
+        return self._gyro_angle + float(self._gyro_rng.normal(0, 1.0))
+
     def act(self, pos, vis, obs):
         from robot.planner.contracts import CaptureState
+        if hasattr(self.stack.pf, "gyro"):
+            self.stack.pf.gyro(self._gyro())
         tc = int(getattr(self.stack.expert, "tc", self.task // 2))
         if self.real_capture:
             from robot.live_fsm import capture_vote, head_votes_fire

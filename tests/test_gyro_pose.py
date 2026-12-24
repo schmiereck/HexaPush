@@ -1,0 +1,107 @@
+import math
+
+import numpy as np
+import pytest
+
+from robot.planner.gyro_pose import GyroPose
+from robot.planner.orient import GOALS
+
+FWD, TL = 1, 3
+NONE = np.zeros((6, 2)), np.zeros(6)
+
+
+def sight(true, goals=(0, 1)):
+    """What the encoder would say about the goals from this true pose."""
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    c, s = math.cos(true[2]), math.sin(true[2])
+    for g in goals:
+        dx, dy = GOALS[g][0] - true[0], GOALS[g][1] - true[1]
+        pos[4 + g], vis[4 + g] = (c * dx + s * dy, -s * dx + c * dy), 1.0
+    return pos, vis
+
+
+def test_stuck_robot_does_not_turn_in_its_mind():
+    with_gyro, without = GyroPose(yaw0=0.0), GyroPose(yaw0=0.0)
+    for q, angle in ((with_gyro, 40.0), (without, None)):
+        q.gyro(angle)                       # the first frame comes before the first action, as live
+        q.observe(*NONE)
+        for t in range(15):
+            q.move(TL, 1.0)
+            q.gyro(angle)
+            q.observe(*NONE)
+    assert math.degrees(with_gyro.pose[2]) == pytest.approx(0.0, abs=0.1)
+    assert abs(math.degrees(without.pose[2])) > 90 and without.blind == 16 and with_gyro.blind == 1
+    assert with_gyro.cov[2, 2] < without.cov[2, 2] / 5
+
+
+def test_turn_is_taken_from_the_gyro_across_360():
+    q = GyroPose(yaw0=math.pi)
+    for t in range(31):
+        q.gyro(12.0 * t)
+        q.move(TL if t else 0, 1.0)
+        q.observe(*NONE)
+    assert abs(math.remainder(q.pose[2] - math.pi - math.radians(360.0), math.tau)) < 1e-6
+
+
+def test_missing_values_do_not_count_a_turn_twice():
+    q = GyroPose(yaw0=0.0)
+    q.gyro(0.0)
+    q.observe(*NONE)
+    for angle in (None, 32.0, 48.0):        # truth turns 16 deg a step; the second step has no value
+        q.move(TL, 1.0)
+        q.gyro(angle)
+        q.observe(*NONE)
+    assert math.degrees(q.pose[2]) == pytest.approx(16.15 + 16.15 + 16.0, abs=0.1)
+
+
+def test_goals_correct_place_and_heading():
+    true = np.array([0.2, 0.15, 0.1])
+    q = GyroPose()
+    q.reanchor((0.05, 0.0, -0.1), (0.15, 0.15, 0.3), {})
+    for t in range(12):
+        q.gyro(5.0)
+        q.observe(*sight(true, (1,)))
+        q.gyro(5.0)
+    assert np.hypot(*(q.pose[:2] - true[:2])) < 0.08 and abs(q.pose[2] - true[2]) < 0.15
+    assert q.fixes == 12
+
+
+def test_sighting_far_off_is_refused_until_it_repeats():
+    q = GyroPose(yaw0=0.0)
+    wrong = sight((0.0, 0.0, 2.0), (0,))
+    before = q.pose.copy()
+    q.gyro(0.0)
+    q.observe(*wrong)
+    assert np.allclose(q.pose, before)
+    for _ in range(40):
+        q.gyro(0.0)
+        q.observe(*wrong)
+    assert abs(math.remainder(q.pose[2] - 2.0, math.tau)) < 0.4
+
+
+def test_goals_with_turned_head_do_not_count():
+    q = GyroPose(pan_max=65.0)
+    q.gyro(0.0)
+    q.observe(*sight((0.3, 0.0, 0.5)), pan=30.0)
+    assert np.allclose(q.pose, 0.0)
+
+
+def test_turn_between_last_frame_and_outside_pose_is_not_added():
+    q = GyroPose(yaw0=0.0)
+    q.gyro(0.0)
+    q.observe(*NONE)
+    q.reanchor((0.0, 0.0, 1.0), (0.03, 0.03, 0.09), {})     # waiting: the last step turned on by 7 deg after the frame
+    q.standing(7.0)
+    q.gyro(7.0)
+    q.observe(*NONE)
+    assert q.pose[2] == pytest.approx(1.0)
+
+
+def test_new_pose_from_outside():
+    q = GyroPose()
+    q.reanchor((0.3, -0.1, 1.0), (0.03, 0.03, 0.09), {2: (0.1, 0.2)})
+    assert q.pending is None and np.allclose(q.pose, (0.3, -0.1, 1.0)) and list(q.cans_known()) == [False, False, True, False]
+    q.move(FWD, 1.0)
+    q.gyro(10.0)
+    q.observe(*NONE)
+    assert np.hypot(*(q.pose[:2] - (0.3, -0.1))) == pytest.approx(0.0315, abs=1e-3)

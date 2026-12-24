@@ -24,5 +24,21 @@ def test_each_line_once():
     assert a[:, 0].tolist() == [0.5, 1.5, 2.5] and a[:, 3].tolist() == [12.5, 13.0, 14.0]
 
 
+def test_angle():
+    now = [0.0]
+    log = GyroLog(lambda: line, t0=100.0, clock=lambda: 100.0 + now[0])
+    assert log.angle(0.0) is None
+    for i in range(10):                 # the robot's clock starts at 500, lines need 30 to 80 ms; 20 deg/s
+        now[0], z = 0.2 * i + (0.03 if i % 3 else 0.08), int(i > 1)
+        line = f"INFO:1 | s | G:0.00,0.00,20.00 A:0.00,0.00,9.81 Y:{4.0 * i:.2f},{500 + 0.2 * i:.3f},{z}; V:10,0,0,1,1;"
+        log.look()
+    assert abs(log.angle(1.5 + 0.03) - 30.0) < 0.1          # between two lines, travel time taken out
+    assert abs(log.angle(1.9) - 36.0) < 0.1                 # after the last line: its value
+    assert log.angle(3.5) is None                           # too old
+    old = GyroLog(lambda: LINE, 0.0, clock=lambda: 1.0)     # robot software without the angle
+    old.look()
+    assert len(old.rows) == 1 and old.angle(1.0) is None
+
+
 def test_empty():
     assert GyroLog(lambda: "", 0.0).stop().shape == (0, 10) and np.asarray(GyroLog(lambda: "", 0.0).start().stop()).size == 0

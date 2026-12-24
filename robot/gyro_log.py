@@ -1,4 +1,4 @@
-"""Writes down the gyro of the robot (MPU6050) during a live run; nothing else uses it yet.
+"""The gyro of the robot (MPU6050) during a live run: written down, and the turned angle for planner/gyro_pose.py.
 
 The robot sends a status line about five times a second: "INFO:... | <servos> | G:x,y,z A:x,y,z", or "MPU:N/A" without the
 sensor. z points up, left is positive (measured against the overhead camera, ProveNet wiki/20). Two versions:
@@ -8,6 +8,7 @@ sensor. z points up, left is positive (measured against the overhead camera, Pro
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -32,6 +33,7 @@ class GyroLog:
         self._last_status, self._t0, self._clock = last_status, t0, clock
         self._old = ""
         self.rows: list[tuple[float, ...]] = []         # COLUMNS; t = seconds since t0 (as timestamp_sec)
+        self._offset = float("inf")                     # robot clock -> t: the line that travelled fastest
         self._end = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
@@ -45,7 +47,19 @@ class GyroLog:
             self._old = line
             v = parse(line)
             if v is not None:
-                self.rows.append((self._clock() - self._t0, *v))
+                t = self._clock() - self._t0
+                self.rows.append((t, *v))
+                if math.isfinite(v[7]):
+                    self._offset = min(self._offset, t - v[7])
+
+    def angle(self, t: float, max_age: float = 1.0) -> float | None:
+        """Turned angle in deg (left positive, not wrapped) at time t: between two lines interpolated, after the last one
+        its value (carrying on with the rate is worse, the gait wobbles). None without a value from around that time or
+        while the zero point is unknown."""
+        last = [(r[8] + self._offset, r[7]) for r in self.rows[-6:] if r[9] == 1.0]
+        if not last or t - last[-1][0] > max_age or t < last[0][0] - max_age:
+            return None
+        return float(np.interp(t, [r[0] for r in last], [r[1] for r in last]))
 
     def _loop(self) -> None:
         while not self._end.wait(0.01):
