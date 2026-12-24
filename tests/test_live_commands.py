@@ -241,3 +241,45 @@ def test_raw_pictures_only_with_the_switch(live, tmp_path):
     (f,) = (tmp_path / "raw").iterdir()
     got = list(load(f))
     assert [s for s, _ in got] == list(range(len(ep["action_id"]))) and got[0][1].shape == (480, 640, 3)
+
+
+FAR = "<GO _ <in _ _ <field _ _ middle _ _> _> _>"
+
+
+@pytest.mark.parametrize("how", ["pose", "nobody", "end", "no link"])
+def test_lost_alarm(live, port, monkeypatch, how):
+    """Goal A is measured straight ahead; a pose that looks at goal B from the middle cannot be right."""
+    call = L._call
+
+    def wrong_pose(conn, head, arrays=None):
+        h, a = call(conn, head, arrays)
+        if head["op"] == "hexa_e3a_step" and not any("pose" in r for r in live_resets):
+            a = dict(a, pose_xy_yaw=np.array([0.1, 0.25, -0.35]))
+        return h, a
+    monkeypatch.setattr(L, "_call", wrong_pose)
+
+    def sender():
+        s = wait_for(port, "waiting")
+        assert s["failed"] == "pose_unknown"
+        if how == "end":
+            assert ask(port, "/end", {})[0] == 200
+        elif how == "pose":
+            assert ask(port, "/command", {"commands": [FAR], "pose": [-0.43, 0.0, 3.14]})[0] == 200
+            ask(port, "/end", {}) if wait_for(port, "waiting") else None
+    done = outside(sender) if how in ("pose", "end") else lambda: None
+    link = [] if how == "no link" else ["--command-port", str(port), "--command-wait", "5"]
+    ep, _ = live("--commands", "--command", FAR, *link, "--lost-alarm", "0.3" if how == "nobody" else "20", "--steps", "60")
+    done()
+    alarms, orients = json.loads(str(ep["cmd_alarms"])), json.loads(str(ep["cmd_orients"]))
+    assert len(alarms) >= 1 and alarms[0]["t"] == 3
+    if how == "end":
+        assert str(ep["termination_reason"]) == "command_failed_pose_unknown" and not orients
+    elif how == "pose":
+        assert json.loads(str(ep["cmd_follow_ups"]))[0]["reason"] == "pose_unknown" and int(ep["cmd_self_orients"]) == 0
+    else:
+        assert int(ep["cmd_self_orients"]) >= 1 and orients and TURN_LEFT in ep["action_id"]
+
+
+def test_lost_alarm_needs_commands(live):
+    with pytest.raises(SystemExit):
+        live("--lost-alarm", "5")

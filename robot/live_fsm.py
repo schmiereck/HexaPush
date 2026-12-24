@@ -409,6 +409,11 @@ def main() -> None:
                          "Je Befehlsfolge gelten --steps + --home-steps Schritte; 0 = aus")
     ap.add_argument("--command-wait", type=float, default=300.0,
                     help="--command-port: so viele Sekunden auf einen Folgebefehl warten, dann endet der Lauf")
+    ap.add_argument("--lost-alarm", type=float, default=None, metavar="SEC",
+                    help="--commands: der Roboter bleibt stehen, wenn er merkt, dass seine Pose nicht stimmen kann (Tor muesste im "
+                         "Bild sein, ist es aber nicht; robot/planner/lost_alarm.py), meldet FAILED pose_unknown und wartet "
+                         "SEC Sekunden auf eine Pose von aussen (--command-port). Kommt keine, orientiert er sich selbst "
+                         "(ORIENT, hoechstens 2x je Lauf) und macht weiter. Standard: aus")
     args = ap.parse_args()
     use_stack = bool(args.home_stack or args.full_stack)
     if args.rl_weights and not args.full_stack:
@@ -427,6 +432,8 @@ def main() -> None:
                 ap.error(f"--command {text}: {e}")
     if args.command_port and not args.commands:
         ap.error("--command-port braucht --commands")
+    if args.lost_alarm is not None and (not args.commands or args.home_e3a == "pf"):
+        ap.error("--lost-alarm braucht --commands und --home-e3a h1|b1")
     if args.home_e3a != "pf" and not use_stack:
         ap.error("--home-e3a braucht --home-stack oder --full-stack")
     if use_stack and args.home_overhead:
@@ -543,6 +550,7 @@ def main() -> None:
                     rl_net, args.command or goal_commands(args.task), pose_src,
                     origin="llm" if args.command else "planner", fix_pan_max_deg=fix_pan,
                     look_head=bool(args.stack_look_head), release_steps=int(args.release_steps), turn_on_deg=TURN_ON_DEG,
+                    lost_alarm=None if args.lost_alarm is None else "ask" if args.command_port else "orient",
                 )
                 print("[live_fsm] Befehle:\n  " + "\n  ".join(stack.commands), flush=True)
             else:
@@ -984,14 +992,21 @@ def main() -> None:
                         reason = f"command_failed_{stack.failed}" if stack.failed else "command_stopped"
                     if link is not None and stack.asks:
                         bridge.apply_action(ACTION_STOP)
-                        print(f"[live_fsm] {'FAILED ' + stack.failed if stack.failed else 'STOP' if stack.stopped else 'Alle Befehle fertig'}: warte bis zu {args.command_wait:.0f} s auf einen "
+                        no_pose = stack.failed == "pose_unknown"
+                        wait_s = args.lost_alarm if no_pose else args.command_wait
+                        print(f"[live_fsm] {'FAILED ' + stack.failed if stack.failed else 'STOP' if stack.stopped else 'Alle Befehle fertig'}: warte bis zu {wait_s:.0f} s auf einen "
                               f"Folgebefehl", flush=True)
                         t_wait = time.monotonic()
-                        if link.wait(lambda cmds, **hints: stack.follow_up(cmds, ORIGIN, **hints), stop_key):
+                        if link.wait(lambda cmds, **hints: stack.follow_up(cmds, ORIGIN, **hints), stop_key, wait_s):
                             stack.follow_ups[-1]["wait_s"] = round(time.monotonic() - t_wait, 1)
                             print("[live_fsm] Folgebefehle:\n  " + "\n  ".join(stack.follow_ups[-1]["commands"]), flush=True)
                             quit_req, reason, home_done = False, "steps_done", 0
                             total_steps = step + 1 + args.steps + args.home_steps
+                        elif no_pose and not link.ended:
+                            print("[live_fsm] Keine Pose von aussen: der Roboter orientiert sich selbst", flush=True)
+                            stack.orient_self()
+                            quit_req, reason, home_done = False, "steps_done", 0
+                            total_steps += 45           # standing and one turn
 
             last = quit_req or step + 1 == total_steps
             rec.record_step(fovea, periph, pan_deg, tilt_deg, act, sb, time.monotonic() - t0, done=last)
@@ -1152,6 +1167,8 @@ def main() -> None:
             cmd_search_steps=np.asarray(int(stack.search_steps), np.int16),
             cmd_orients=np.asarray(json.dumps(stack.orients)),
         )
+        if args.lost_alarm is not None:
+            payload.update(cmd_alarms=np.asarray(json.dumps(stack.alarms)), cmd_self_orients=np.asarray(int(stack.self_orients), np.int16))
         if link is not None:
             payload.update(cmd_follow_ups=np.asarray(json.dumps(stack.follow_ups)))
     snaps = gt.finish() if gt is not None else []

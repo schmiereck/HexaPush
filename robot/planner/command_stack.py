@@ -25,6 +25,9 @@ counts as assisted.
 After FAILED, or when everything is done, the robot stands still. follow_up() takes the next commands from outside (command_link.py) and the run goes on
 with everything the robot knows. They are resolved on its own map: if that is wrong, send its pose along (and the cans, if
 known) or start with ORIENT.
+
+lost_alarm (off by default, lost_alarm.py): the robot notices that its pose cannot be right. "ask": it stands and reports
+FAILED pose_unknown, the outside sends the pose; if nobody answers the caller uses orient_self(). "orient": it does so at once.
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from .arrival import GoalRange
 from robot.target_memory import MOTION_TRAIN
 
 from .contracts import LOOK_HOME, LOOK_LEFT, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, CaptureState, E3aState, Subgoal, to_body, wrap
+from .lost_alarm import LostAlarm
 from .orient import LAST, SIGMA, Turn
 from .rl_push import RL_ACT_DIM, RLPushStack
 
@@ -50,6 +54,7 @@ STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 4
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
 LOST_STEPS = 3                  # ... in this many sightings
 SEARCH_STEPS = 30               # turn on the spot this long before not_found is reported
+MAX_SELF_ORIENTS = 2            # per run; after that the robot goes on with the pose it has
 HEAD_MAX_DEG = 45.0
 HINT_SIGMA = (0.03, 0.03, math.radians(5.0))        # a pose told from outside (overhead camera)
 
@@ -67,7 +72,9 @@ def goal_commands(task: int) -> list[str]:
 class CommandStack:
     def __init__(self, net, commands: list[str], pose_filter, origin: str, allow_small: bool = False,
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
-                 max_regrabs: int = 2, turn_on_deg: float = 0.0):
+                 max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None):
+        if lost_alarm not in (None, "ask", "orient"):
+            raise ValueError(f"lost_alarm: {lost_alarm}")
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
         self.release_steps, self.max_regrabs = int(release_steps), int(max_regrabs)
         self.rl = RLPushStack(net, 0, pose_filter, fix_pan_max_deg=fix_pan_max_deg, look_head=look_head,
@@ -98,6 +105,11 @@ class CommandStack:
         self.orients: list[dict] = []       # its answers
         self._turned = 0.0                  # commanded turn since the last frame
         self._in_pusher = 0                 # frames since the pusher last confirmed the can
+        self.lost_alarm = lost_alarm
+        self.alarm = LostAlarm()
+        self.alarms: list[dict] = []        # when, and what the robot believed
+        self.self_orients = 0
+        self._own = 0                       # commands put in by orient_self() that are still to do
         self._point_tc()
 
     # -- the interface of the other stacks ---------------------------------------------------------------------------
@@ -148,6 +160,13 @@ class CommandStack:
         st = self.rl.state(pan, vis, pos)
         self._now = (st, cs)
         self._in_pusher = 0 if cs.pixel_target_in_pusher else self._in_pusher + 1
+        if self.lost_alarm and self.alarm.add(st.pose_xy_yaw, pos, vis, pan) and self.self_orients < MAX_SELF_ORIENTS \
+                and self.order is not None and self.order.action in ("GRAB", "TRANSPORT", "GO", "FACE"):
+            self.alarms.append(dict(t=self.t, index=self.i, pose=[round(float(v), 3) for v in st.pose_xy_yaw]))
+            self.log.append((self.t, report("FAILED", "pose_unknown")))
+            self.failed, self.order = "pose_unknown", None
+            if self.lost_alarm == "orient":
+                self.orient_self()
         while True:                                         # finished commands take no step of their own
             if self.asks:
                 self.expert.phase = "done"
@@ -163,6 +182,7 @@ class CommandStack:
             if self.order.action == "ORIENT" and reason is None:
                 x, y, yaw = self.turn.pose
                 self.pf.reanchor((x, y, wrap(yaw + self.turn_on)), SIGMA, self.turn.cans())
+                self.alarm.reset()
                 if self._in_pusher > 5:                     # it may have slipped out: better grab again than carry nothing
                     self.held = None
                 st = self.rl.state(pan, vis, pos)
@@ -209,6 +229,8 @@ class CommandStack:
             if self.held is not None:
                 self.pf.set_carried(self.held)
         self.expert.phase = "capture" if self.held is None else "push_goal"
+        self._own = 0
+        self.alarm.reset()
         self._point_tc()
 
     def _hint(self, pose, cans) -> tuple[tuple, dict]:
@@ -231,6 +253,17 @@ class CommandStack:
         if not self.asks:
             self.log.append((self.t, report("DONE")))
             self.stopped, self.order = True, None
+
+    def orient_self(self) -> None:
+        """After pose_unknown, when nobody outside helps: find out the pose, then go on with the command that was running.
+        A can is set down first and grabbed again afterwards: a turn on the spot loses it (43 of 43 in the pixel sim)."""
+        if self.failed != "pose_unknown":
+            raise ValueError("only after pose_unknown")
+        own = (["<RELEASE _ _ _>"] if self.held is not None else []) + ["<ORIENT _ _ _>"]
+        self.commands[self.i:self.i] = own
+        self.failed, self.order, self.steps = None, None, 0
+        self.self_orients += 1
+        self._own = len(own)
 
     def give_up(self) -> None:
         """The run is out of steps: end the current command, so that the outside is asked."""
@@ -351,20 +384,40 @@ class CommandStack:
             if o.action == "ORIENT":                        # also the heading and what is in the gripper
                 self.log += [(self.t, s) for q in ("<FACES <me _ _ _ _ _> ?>", "<IS ? <in _ _ <gripper _ _ _ _ _> _>>")
                              for s in answer(q, w)]
+            if self._own:
+                return self._own_done()
             self.i += 1
             self._point_tc()
             self.finished = self.i >= len(self.commands)
             return
         self.log.append((self.t, report("FAILED", reason)))
+        if self._own:                                       # no answer: the old pose is all there is
+            return self._own_done()
         if reason == "lost":
             can, self.held = self.held, None
-            back = [j for j in range(self.i) if self.commands[j].startswith("<GRAB ")]
-            if back and self.regrabs - self._regrabs_before < self.max_regrabs:
-                self.regrabs += 1
-                self.i = back[-1]
-                self.rl.tc = self.expert.tc = can
+            if self._regrab(can):
                 return
         self.failed = reason
+
+    def _own_done(self) -> None:
+        """One command of orient_self() is over, well or not. It goes out of the sequence: a later new GRAB must not repeat it."""
+        del self.commands[self.i]
+        self._own -= 1
+        if self._own == 0:
+            self.alarm.reset()
+            if self.held is None and self.commands[self.i].startswith("<TRANSPORT "):
+                self._regrabs_before += 1                   # planned, does not count against max_regrabs
+                self._regrab(self.rl.tc)
+
+    def _regrab(self, can: int) -> bool:
+        """Back to the last GRAB, if there is one and it was not repeated too often."""
+        back = [j for j in range(self.i) if self.commands[j].startswith("<GRAB ")]
+        if not back or self.regrabs - self._regrabs_before >= self.max_regrabs:
+            return False
+        self.regrabs += 1
+        self.i = back[-1]
+        self.rl.tc = self.expert.tc = can
+        return True
 
     # -- skills ------------------------------------------------------------------------------------------------------
     def _act(self, sg: Subgoal, st: E3aState, cs: CaptureState) -> int:

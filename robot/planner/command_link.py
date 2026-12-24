@@ -52,6 +52,7 @@ class CommandLink:
         self.wait_sec = float(wait_sec)
         self._status: dict = {"state": "running"}
         self._waiting = False
+        self.ended = False                  # /end came in: nobody wants the run to go on
         self._stop = threading.Event()
         self._deadline = 0.0
         self._box: queue.Queue = queue.Queue()
@@ -120,14 +121,14 @@ class CommandLink:
         was, _ = self._stop.is_set(), self._stop.clear()
         return was
 
-    def wait(self, accept, idle=None) -> bool:
+    def wait(self, accept, idle=None, sec: float | None = None) -> bool:
         """Block until accept(commands, **hints) took a sequence (True) or /end or the time limit came (False).
 
         accept raises ValueError for a bad sentence: the sender gets the text and may try again.
-        idle() runs about 20 times a second (window, stop key)."""
+        idle() runs about 20 times a second (window, stop key). sec: other time limit for this one time."""
         self._refuse_late()
         self._stop.clear()
-        self._deadline = time.monotonic() + self.wait_sec
+        self._deadline = time.monotonic() + (self.wait_sec if sec is None else float(sec))
         self._waiting = True
         try:
             while time.monotonic() < self._deadline:
@@ -138,6 +139,7 @@ class CommandLink:
                 except queue.Empty:
                     continue
                 if cmds is None:
+                    self.ended = True
                     reply.put((200, {"ok": True, "state": "ended"}))
                     return False
                 try:

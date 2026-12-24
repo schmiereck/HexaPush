@@ -496,6 +496,21 @@ class _LocalE3a:
         self._rp = RemotePose(vis_min=vis_min, pan_max=pan_max, clear_misses=clear_misses)
         self._prev_a = 13           # hexa_e3a.START
         self._prev_c = 0.0
+        self.weights = None         # E3aH1 weights file, needed by reanchor()
+        self.yaw_var_scale = getattr(e3a, "yaw_var_scale", 1.0)
+
+    def reanchor(self, pose, sigma, cans) -> None:
+        self._rp.reanchor(pose, sigma, cans)        # E3a itself follows with the next frame, as in live_fsm
+
+    def _tell_e3a(self) -> None:
+        """What policy_server does for hexa_e3a_reset with a pose."""
+        (pose, sigma), self._rp.pending = self._rp.pending, None
+        if self.weights is not None:
+            from netresearch.hexa_e3a import E3aBridge
+            self.e3a = E3aBridge(self.weights, [float(v) for v in pose], [float(v) for v in sigma],
+                                 yaw_var_scale=self.yaw_var_scale)
+        else:
+            self.e3a.h[0].x, self.e3a.h[0].P = pose.copy(), np.diag(sigma ** 2)
 
     @property
     def pose(self):
@@ -518,6 +533,8 @@ class _LocalE3a:
         return self._rp.can_age
 
     def observe(self, pos, vis, pan: float = 0.0, tilt: float = 0.0) -> None:
+        if self._rp.pending is not None:
+            self._tell_e3a()
         s = self.e3a.step({
             "pos": pos, "vis_prob": vis, "dist_cls": None,
             "prev_action_id": self._prev_a, "prev_amount_cycles": self._prev_c,
@@ -627,6 +644,8 @@ class _Stack:
                 h1.b1.h[0].P = np.diag([sd[0] ** 2, sd[0] ** 2, math.radians(sd[1]) ** 2])
                 h1.b1.h[0].valid = True
             pf = _LocalE3a(h1, pan_max=pan_eff)
+            from netresearch.hexa_e3a import default_weights
+            pf.weights = _W.get("e3a_weights") or str(default_weights(_W.get("encoder") or "v17t"))
         elif use_b1 or use_b1u:
             from netresearch.hexa_e3a import E3aB1
             pan_eff = pan_override if pan_override is not None else (65.0 if (cam_frame or headlook) else 7.5)
@@ -661,7 +680,8 @@ class _Stack:
             if "_cmd" in self.variant:                 # the same task as robot-language commands (ProveNet wiki/20)
                 from robot.planner.command_stack import CommandStack, goal_commands
                 self.stack = CommandStack(rl_net, goal_commands(self.task), pf, origin="planner",
-                                          fix_pan_max_deg=pan_eff, look_head=headlook)
+                                          fix_pan_max_deg=pan_eff, look_head=headlook,
+                                          lost_alarm="orient" if "_alarm" in self.variant else None)
             else:
                 self.stack = RLPushStack(rl_net, self.task, pf, fix_pan_max_deg=pan_eff, look_head=headlook)
             ex = self.stack.expert
@@ -936,6 +956,8 @@ def run_episode(job):
                 row.update(cmd_log=[list(x) for x in st_.log], cmd_failed=st_.failed, cmd_regrabs=st_.regrabs,
                            cmd_search_steps=st_.search_steps, cmd_assisted=st_.assisted,
                            cmd_still_steps=st_.still_steps)
+                if st_.lost_alarm:
+                    row.update(cmd_alarms=st_.alarms, cmd_orients=st_.orients)
     else:
         gt, ctl = _player(home_p)
         if isinstance(ctl, (_Oracle, _E3aHome)):

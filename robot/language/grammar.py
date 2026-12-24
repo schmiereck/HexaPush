@@ -30,7 +30,8 @@ CORE = {
     "action": ["GO", "FACE", "LOOK", "GRAB", "TRANSPORT", "RELEASE", "STOP", "ORIENT"],
     "predicate": ["IS", "LOOKS", "FACES"],                  # place, camera, body
     "status": ["DONE", "RUNNING", "FAILED"],
-    "reason": ["not_found", "ambiguous", "unreachable", "precondition", "lost", "not_allowed"],
+    "reason": ["not_found", "ambiguous", "unreachable", "precondition", "lost", "not_allowed",
+               "pose_unknown"],                         # the robot no longer knows where it is (lost: the can is gone)
     "class": ["robot", "gripper", "nothing"],               # nothing: statements only
     "color": ["red", "green", "yellow", "blue"],
     "mark": [],

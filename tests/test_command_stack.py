@@ -10,6 +10,7 @@ from robot.language.resolver import check, resolve
 from robot.language.world import WorldState
 from robot.planner.arrival import GoalRange
 from robot.planner.command_stack import CommandStack, goal_commands
+from robot.planner.lost_alarm import PAUSE, LostAlarm
 from robot.planner.contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, LOOK_HOME, LOOK_LEFT, LOOK_RIGHT, TURN_LEFT,
                                      TURN_RIGHT, CaptureState, to_body)
 
@@ -426,3 +427,84 @@ def test_orient_adds_what_the_robot_turns_on():
     b.s.turn_on = math.radians(7)
     a.run(), b.run()
     assert math.degrees(math.remainder(b.b.pose[2] - a.b.pose[2], math.tau)) == pytest.approx(7, abs=0.01)
+
+
+# -- the robot notices that its pose cannot be right -----------------------------------------------------------------------
+
+def frame(pose, seen=()):
+    """Picture taken at the origin looking along +x: goals at the given (bearing deg, distance)."""
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    for g, b, r in seen:
+        pos[4 + g], vis[4 + g] = (r * math.cos(math.radians(b)), r * math.sin(math.radians(b))), 1.0
+    return np.array(pose, float), pos, vis
+
+
+def test_lost_alarm_rule():
+    empty, fits = frame((0, 0, 0)), frame((0, 0, 0), [(1, 10, 0.75)])
+    a = LostAlarm()
+    assert [a.add(*empty, 0.0) for _ in range(4)] == [False, False, True, False]         # goal B must be there, starts anew
+    a = LostAlarm()
+    assert not any(a.add(*x, 0.0) for x in (empty, empty, fits, empty, empty))           # a fitting sighting confirms the pose
+    a = LostAlarm()
+    assert not any(a.add(*x, p) for x, p in ((empty, 15.0),) * 9)                        # head turned
+    for pose in ((0, 0, 1.0), (0.5, 0, 0), (-0.6, 0, 0)):                                # beside the picture, too close, too far
+        assert not any(a.add(*frame(pose), 0.0) for _ in range(9))
+    assert not any(a.add(np.zeros(3), None, None, 0.0) for _ in range(9))
+    a.reset()
+    assert [a.add(*empty, 0.0) for _ in range(PAUSE + 3)].index(True) == PAUSE + 2       # trusts a fresh pose for a while
+
+
+def alarmed(mode, commands=None, **kw):
+    # believes to walk towards goal B, in truth it looks at the long side
+    w = Lost(commands or goal_commands(1), **dict(dict(real=(0.0, -0.1, 1.5), belief=(-0.3, 0.0, 0.0)), **kw), cans={0: (0.35, 0.05)})
+    w.s = CommandStack(SteerNet(), w.s.commands, w.b, "llm", lost_alarm=mode)
+    w.b.cans = {0: np.array([0.5, 0.0])}
+    return w
+
+
+def test_alarm_is_off_by_default():
+    w = alarmed(None).run(8)
+    assert not w.s.failed and not w.s.alarms
+
+
+def test_alarm_stands_and_asks_for_the_pose():
+    w = alarmed("ask").run(20)
+    assert w.s.failed == "pose_unknown" and w.s.asks and len(w.s.alarms) == 1 and w.s.i == 0
+    assert "FAILED pose_unknown" in w.s.log[-1][1] and parse(w.s.log[-1][1])["reason"] == "pose_unknown"
+    w.s.follow_up(goal_commands(1), "llm", pose=tuple(w.m.pose))
+    w.run()
+    assert w.s.finished and len(w.s.alarms) == 1 and w.m.cans[0][0] > 0.55 and not w.s.self_orients
+
+
+def test_without_help_it_orients_itself_and_goes_on():
+    asked = alarmed("ask").run(20)
+    asked.s.orient_self()
+    asked.run()
+    for w in (asked, alarmed("orient").run()):
+        assert w.s.finished and w.s.self_orients == 1 and len(w.s.orients) == 1 and w.m.cans[0][0] > 0.55
+        assert w.s.commands == goal_commands(1) and w.error()[0] < 0.15
+    with pytest.raises(ValueError):
+        asked.s.orient_self()
+
+
+def test_alarm_while_carrying_sets_the_can_down_first():
+    w = alarmed("orient", real=(0, 0, 0), belief=(0, 0, 0))
+    w.b.cans = {0: np.array([0.35, 0.05])}
+
+    def each(w, t):
+        if w.s.held == 0 and not w.s.alarms and w.s.order is not None and w.s.order.action == "TRANSPORT":
+            w.b.pose = np.array([-0.3, 0.0, 0.0])           # flips while it carries: looks away from every goal in truth
+            w.m.pose[2] = 1.5
+    w.run(each=each)
+    assert len(w.s.alarms) == 1 and w.s.alarms[0]["index"] == 1 and w.s.finished
+    t = w.s.alarms[0]["t"]
+    assert w.actions[t - 1:t + 2] == [BACKWARD] * 3 and TURN_LEFT in w.actions[t + 2:t + 5]
+    assert w.s.regrabs == 1 and w.s.commands == goal_commands(1) and w.m.cans[0][0] > 0.55
+
+
+def test_no_answer_from_orient_keeps_the_old_pose_and_stops_asking():
+    w = alarmed("orient")
+    w.blind = True                                          # never sees a goal: every ORIENT fails
+    w.run(300)
+    assert w.s.self_orients == len(w.s.alarms) == 2 and all(o["pose"] is None for o in w.s.orients)
+    assert w.s.failed != "pose_unknown"
