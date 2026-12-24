@@ -258,7 +258,7 @@ def test_gyro_is_only_written_down_with_the_switch(live, monkeypatch, on):
     if not on:
         return
     g = ep["gyro_log"]
-    assert len(g) and g.shape[1] == 7 and np.all(np.diff(g[:, 0]) > 0) and g[0, 6] == 9.81
+    assert len(g) and g.shape[1] == 10 and np.all(np.diff(g[:, 0]) > 0) and g[0, 6] == 9.81
     assert len(ep["gyro_step_t"]) == len(ep["action_id"])
     assert ep["gyro_step_t"][0] >= 0.5 and (g[:, 0] < ep["gyro_step_t"][0]).sum() > 5         # stood still first
 
