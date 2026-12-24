@@ -215,6 +215,34 @@ def test_pose_memory_is_not_told_about_steps_against_the_board():
     assert s.order.action == "TRANSPORT" and s.still_steps >= 5
     assert s.pf.pose[0] < 0.5 + 0.03 * 8
 
+
+@pytest.mark.parametrize("side, y, extra", [(12, 0.12, 12), (0, 0.12, 0), (12, 0.08, 0)])
+def test_can_beside_the_board_is_pushed_on_for_a_few_steps(side, y, extra):
+    """The goal is measured within reach, but by the own pose the can is y beside its middle: go on, but not for ever."""
+    m = Map((0.55, y, 0.0), {0: (0.685, y)})
+    s = CommandStack(SteerNet(), goal_commands(1), m, "planner", side_steps=side)
+    cs, pos, vis = CaptureState(pixel_target_in_pusher=True), np.zeros((6, 2)), np.zeros(6)
+    pos[5], vis[5] = (0.22, -y), 1.0
+    transport = 0
+    for _ in range(30):
+        s.step(pos, vis, 0.0, cs)
+        s._walk = None                                          # the robot does not get anywhere
+        s.range.add(pos, vis, 0.0, FORWARD)
+        if s.order is None or s.order.action == "RELEASE":
+            break
+        transport += s.order.action == "TRANSPORT"
+    assert s.order.action == "RELEASE" and len(s.side_log) == extra
+    assert all(v == (pytest.approx(y, abs=1e-3)) for _, v in s.side_log) and transport >= extra
+
+
+def test_side_check_starts_anew_with_the_next_transport():
+    s = CommandStack(SteerNet(), goal_commands(1), Map((0.55, 0.12, 0.0), {0: (0.685, 0.12)}), "planner", side_steps=2)
+    st = s.rl.state(0.0, np.zeros(6), np.zeros((6, 2)))
+    assert [s._beside(st) for _ in range(3)] == [True, True, False]
+    s.held, s.i = 0, 1
+    s._start(st, CaptureState(pixel_target_in_pusher=True))
+    assert s.order.action == "TRANSPORT" and s._beside(st)
+
 # -- follow-up commands after FAILED ------------------------------------------------------------------------------------
 GRAB_BLUE = "<GRAB <can blue _ _ _ _> _ _>"
 

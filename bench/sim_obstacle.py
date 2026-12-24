@@ -691,7 +691,8 @@ class _Stack:
                 from robot.planner.command_stack import CommandStack, goal_commands
                 self.stack = CommandStack(rl_net, goal_commands(self.task), pf, origin="planner",
                                           fix_pan_max_deg=pan_eff, look_head=headlook,
-                                          lost_alarm="orient" if "_alarm" in self.variant else None)
+                                          lost_alarm="orient" if "_alarm" in self.variant else None,
+                                          side_steps=12 if "_side" in self.variant else 0)
             else:
                 self.stack = RLPushStack(rl_net, self.task, pf, fix_pan_max_deg=pan_eff, look_head=headlook)
             ex = self.stack.expert

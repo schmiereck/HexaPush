@@ -56,6 +56,7 @@ LOST_STEPS = 3                  # ... in this many sightings
 SEARCH_STEPS = 30               # turn on the spot this long before not_found is reported
 MAX_SELF_ORIENTS = 2            # per run; after that the robot goes on with the pose it has
 HEAD_MAX_DEG = 45.0
+SIDE_MAX_M = 0.095              # carried can further beside the middle of the board than this: not there yet (board: 0.105)
 HINT_SIGMA = (0.03, 0.03, math.radians(5.0))        # a pose told from outside (overhead camera)
 
 
@@ -72,7 +73,7 @@ def goal_commands(task: int) -> list[str]:
 class CommandStack:
     def __init__(self, net, commands: list[str], pose_filter, origin: str, allow_small: bool = False,
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
-                 max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None):
+                 max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None, side_steps: int = 0):
         if lost_alarm not in (None, "ask", "orient"):
             raise ValueError(f"lost_alarm: {lost_alarm}")
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
@@ -94,6 +95,11 @@ class CommandStack:
         self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
         self.assisted = False               # small-step command before the last GRAB / TRANSPORT: no success (rule 3)
         self.range = GoalRange()
+        # The measured distance says "arrived", but the own pose says the can is beside the board: walk on for at most this
+        # many steps. Needs a good sideways position (GyroPose, best with the bearing head); 0 = off.
+        self.side_steps = int(side_steps)
+        self._side = 0                      # spent on the running command
+        self.side_log: list[tuple[int, float]] = []         # (step, y of the can in m)
         self.still_steps = 0                # walking steps the pose memory was not told about: standstill at the board
         self._walk: tuple[int, float] | None = None         # last executed action, not yet told to the pose memory
         self._away = 0
@@ -318,7 +324,7 @@ class CommandStack:
         if o is None:
             self.failed = reports[0].split()[1]
             return None
-        self.order, self.steps, self._away, self._overshot = o, 0, 0, False
+        self.order, self.steps, self._away, self._overshot, self._side = o, 0, 0, False, 0
         self.assisted |= o.small and work_left
         self.expert.wp = None
         if o.action == "GRAB":
@@ -358,12 +364,20 @@ class CommandStack:
         else:
             done = check(o, self._world(st, cs, True)).done
             if self._to_goal(o):
-                done = cs.pixel_target_in_pusher and self.range.arrived(done)
+                done = cs.pixel_target_in_pusher and self.range.arrived(done) and not self._beside(st)
             if done:
                 return None
         if o.action == "TRANSPORT" and self._is_lost(st, cs):
             return "lost"
         return "unreachable" if self.steps >= STEP_LIMIT[o.action] else ""
+
+    def _beside(self, st: E3aState) -> bool:
+        y = body_thing("gripper", st.pose_xy_yaw).xy[1]
+        if self._side >= self.side_steps or not st.pose_valid or abs(y) <= SIDE_MAX_M:
+            return False
+        self._side += 1
+        self.side_log.append((self.t, round(float(y), 3)))
+        return True
 
     def _is_lost(self, st: E3aState, cs: CaptureState) -> bool:
         k = self.held
