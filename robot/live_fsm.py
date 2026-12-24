@@ -289,6 +289,8 @@ def main() -> None:
     ap.add_argument("--gyro-log", action="store_true",
                     help="Gyro-Werte aus den Statuszeilen des Roboters mitschreiben (gyro_log in der Episode, "
                          "robot/gyro_log.py); steuert nichts")
+    ap.add_argument("--gyro-still", type=float, default=5.0,
+                    help="mit --gyro-log: so viele Sekunden steht der Roboter vor dem ersten Schritt still (Nullpunkt des Gyros)")
     ap.add_argument("--no-gui", action="store_true")
     ap.add_argument("--home-npz", type=Path, default=None, help="Heim-FSM (Code h0), z. B. exports/hexapush_home_h2.npz")
     ap.add_argument("--home-steps", type=int, default=120)
@@ -632,6 +634,8 @@ def main() -> None:
     if args.gyro_log:
         from robot.gyro_log import GyroLog
         gyro = GyroLog(bridge.robot.last_status, t0).start()
+        print(f"[live_fsm] Gyro: {args.gyro_still:.0f} s Stillstand", flush=True)
+        time.sleep(max(0.0, args.gyro_still))
     reason = "steps_done"
     try:
         for step in itertools.count():
