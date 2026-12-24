@@ -79,6 +79,21 @@ def test_sighting_far_off_is_refused_until_it_repeats():
     assert abs(math.remainder(q.pose[2] - 2.0, math.tau)) < 0.4
 
 
+def test_rail_stops_the_robot():
+    q = GyroPose()
+    q.reanchor((0.0, 0.25, math.pi / 2), (0.03, 0.03, 0.09), {})
+    for t in range(20):                                     # pushes into the side rail
+        q.gyro(0.0)
+        q.observe(*NONE)
+        q.move(FWD, 1.0)
+        assert t != 1 or q.pose[1] == pytest.approx(0.25 + 0.0315 / 2, abs=1e-3)
+    assert q.pose[1] == pytest.approx(0.28) and abs(q.pose[0]) < 0.01
+    q.reanchor((0.0, 0.27, -math.pi / 2), (0.03, 0.03, 0.09), {})
+    q.gyro(0.0)
+    q.observe(*NONE)                                        # away from it: the whole way
+    assert q.pose[1] == pytest.approx(0.27 - 0.0315, abs=1e-3)
+
+
 def test_goals_with_turned_head_do_not_count():
     q = GyroPose(pan_max=65.0)
     q.gyro(0.0)

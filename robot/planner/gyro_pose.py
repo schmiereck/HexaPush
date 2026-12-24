@@ -30,12 +30,20 @@ class GyroPoseParams:
     way: float = 0.9                # real way / commanded way
     way_sd: float = 0.015           # per walking step, m
     rest_sd: float = 0.002          # per other step, m
-    turn_sd_deg: float = 0.7        # per step with a gyro
+    turn_sd_deg: float = 0.5        # per step with a gyro (drift in vd6_1: 17 deg in 600 steps)
     blind_turn_sd_deg: float = 7.0  # per walking step without one
-    bearing_sd_deg: float = 8.0     # goal board seen by the encoder
+    # Goal board seen by the encoder. Its bearing is poor: a board at the edge of the picture or close by is reported 20 to
+    # 30 deg too far in the middle (vd6_1), so the gyro is trusted more.
+    bearing_sd_deg: float = 18.0
     range_sd_m: float = 0.05        # + range_rel * distance
     range_rel: float = 0.12
     goal_pan_max_deg: float = 7.5   # goals seen with the head turned further do not count
+    # The rails: the robot's centre never gets further out than this (99 % of ~11000 steps under the overhead camera), and
+    # pushing towards a rail from close by it makes only part of the way.
+    reach_x: float = 0.64
+    reach_y: float = 0.28
+    rail_band: float = 0.05
+    rail_way: float = 0.5
     gate: float = 12.0              # chi2: a sighting further off is not this goal ...
     doubt: int = 5                  # ... but so many in a row mean the pose is wrong: widen it
 
@@ -88,7 +96,11 @@ class GyroPose(RemotePose):
         F = np.eye(3)
         F[0, 2], F[1, 2] = -s * dx - c * dy, c * dx - s * dy
         way = p.way_sd if walks else p.rest_sd
-        self.pose = np.array([self.pose[0] + c * dx - s * dy, self.pose[1] + s * dx + c * dy, wrap(self.pose[2] + turn)])
+        go = np.array([c * dx - s * dy, s * dx + c * dy])
+        reach = np.array([p.reach_x, p.reach_y])
+        if np.any((np.abs(self.pose[:2]) > reach - p.rail_band) & (go * self.pose[:2] > 0)):
+            go *= p.rail_way
+        self.pose = np.array([*np.clip(self.pose[:2] + go, -reach, reach), wrap(self.pose[2] + turn)])
         self.cov = F @ self.cov @ F.T + np.diag([way ** 2, way ** 2, sd ** 2])
 
     def _goal(self, g: int, seen) -> bool:
@@ -106,7 +118,8 @@ class GyroPose(RemotePose):
             return False
         K = self.cov @ H.T @ Si
         self.pose = self.pose + K @ z
-        self.pose[2] = wrap(self.pose[2])
+        self.pose = np.array([np.clip(self.pose[0], -p.reach_x, p.reach_x), np.clip(self.pose[1], -p.reach_y, p.reach_y),
+                              wrap(self.pose[2])])
         self.cov = (np.eye(3) - K @ H) @ self.cov
         self.cov = (self.cov + self.cov.T) / 2
         return True
@@ -120,8 +133,6 @@ class GyroPose(RemotePose):
                 if self._doubt >= self.p.doubt:
                     self.cov = self.cov + np.diag([0.15 ** 2, 0.15 ** 2, math.radians(30.0) ** 2])
                     self._doubt = 0
-        self.pose[0] = float(np.clip(self.pose[0], -0.70, 0.70))        # the rails keep the robot in here
-        self.pose[1] = float(np.clip(self.pose[1], -0.35, 0.35))
         super().observe(pos, vis, pan, tilt)
 
 
