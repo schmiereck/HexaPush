@@ -23,6 +23,7 @@ from robot.overhead_oracle import (
     OracleTracker,
     TableGeometry,
     _detect_aruco_robot,
+    crop_bev_around,
     detect_can_candidates_bev,
     from_robot_frame,
     generate_aruco_printable,
@@ -768,3 +769,48 @@ def test_can_candidates_carry_axes_and_radial_deviation() -> None:
         assert abs(lying["r_nadir_mm"] - math.hypot(u_l - nu, v_l - nv)) < 5.0
         devs.append(lying["radial_dev_deg"])
     assert devs[0] < 8.0 and devs[1] > 82.0
+
+
+def test_crop_bev_around_and_http_crop() -> None:
+    """Bildbeleg fuer die Umfall-Pruefung an Ereignissen (HighLevel 2026-12-25): Ausschnitt um einen Tischpunkt, am Rand
+    schwarz aufgefuellt; /crop liefert ihn als JPEG."""
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+
+    geom = TableGeometry(OverheadCalib())
+    bev = np.full((BEV_H, BEV_W, 3), 120, dtype=np.uint8)
+    u, v = geom.world_to_bev_px(0.20, -0.10, height_m=0.0)
+    cv2.circle(bev, (int(round(u)), int(round(v))), 10, (0, 0, 255), -1)
+    crop = crop_bev_around(bev, geom, (0.20, -0.10), 100)
+    assert crop.shape == (200, 200, 3)
+    assert tuple(int(c) for c in crop[100, 100]) == (0, 0, 255)
+    edge = crop_bev_around(bev, geom, (0.75, 0.40), 100)            # Tischecke: Haelfte ausserhalb -> schwarz
+    black = float((edge.sum(axis=2) == 0).mean())
+    assert edge.shape == (200, 200, 3) and 0.70 < black < 0.80
+    assert crop_bev_around(bev, geom, None).shape == bev.shape
+
+    calls = []
+
+    def _on_crop(q):
+        calls.append(q)
+        if q.get("can") == "3":
+            return None
+        ok, buf = cv2.imencode(".jpg", crop_bev_around(bev, geom, (float(q["x"]), float(q["y"])), int(q["half_mm"])))
+        return buf.tobytes()
+
+    srv = start_overhead_http_server(OverheadHistory(maxlen=4), host="127.0.0.1", port=0, on_crop=_on_crop)
+    port = srv.server_address[1]
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/crop?x=0.2&y=-0.1&half_mm=100", timeout=2.0) as resp:
+            assert resp.headers["Content-Type"] == "image/jpeg"
+            img = cv2.imdecode(np.frombuffer(resp.read(), np.uint8), cv2.IMREAD_COLOR)
+        assert img.shape == (200, 200, 3)
+        try:
+            urlopen(f"http://127.0.0.1:{port}/crop?can=3", timeout=2.0)
+            assert False, "unsichtbare Dose muss 404 geben"
+        except HTTPError as e:
+            assert e.code == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert calls[0] == {"x": "0.2", "y": "-0.1", "half_mm": "100"}

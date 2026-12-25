@@ -2118,13 +2118,28 @@ class OverheadHistory:
         }
 
 
+def crop_bev_around(bev: np.ndarray, geom: TableGeometry, xy: tuple[float, float] | None, half_mm: int = 130) -> np.ndarray:
+    """Ausschnitt der Draufsicht (1 px = 1 mm) um einen Tischpunkt (Bodenhoehe), mit schwarzem Rand ausserhalb;
+    `xy=None` -> ganze Draufsicht. Fuer Bildbelege (z. B. liegt die Zieldose?), nicht fuer die Erkennung."""
+    if xy is None:
+        return bev.copy()
+    h = int(max(20, min(400, half_mm)))
+    u, v = geom.world_to_bev_px(float(xy[0]), float(xy[1]), height_m=0.0)
+    u = int(round(min(max(u, -h), bev.shape[1] + h)))
+    v = int(round(min(max(v, -h), bev.shape[0] + h)))
+    pad = cv2.copyMakeBorder(bev, h, h, h, h, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+    return pad[v:v + 2 * h, u:u + 2 * h].copy()
+
+
 def start_overhead_http_server(
     history: OverheadHistory,
     host: str = DEFAULT_HTTP_HOST,
     port: int = DEFAULT_HTTP_PORT,
     on_reset: Any = None,
+    on_crop: Any = None,
 ) -> ThreadingHTTPServer:
-    """Startet einen nicht-blockierenden HTTP-JSON-Server (`GET /health`, `/state`, `/state?t=...`, `/events`, `/reset`)."""
+    """Startet einen nicht-blockierenden HTTP-JSON-Server (`GET /health`, `/state`, `/state?t=...`, `/events`, `/reset`,
+    `/crop?x=..&y=..&half_mm=..` bzw. `/crop?can=i` oder `/crop` (ganzer Tisch) -> JPEG der aktuellen Draufsicht)."""
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -2158,6 +2173,26 @@ def start_overhead_http_server(
                     self._send_json(503, {"error": "oracle warming up", "schema": OVERHEAD_API_SCHEMA})
                     return
                 self._send_json(200, snap)
+                return
+            if parsed.path == "/crop":
+                if on_crop is None:
+                    self._send_json(404, {"error": "crop not available"})
+                    return
+                try:
+                    q = {k: v[0] for k, v in qs.items() if v}
+                    jpg = on_crop(q)
+                except (ValueError, KeyError) as exc:
+                    self._send_json(400, {"error": f"invalid crop parameters: {exc}"})
+                    return
+                if jpg is None:
+                    self._send_json(404, {"error": "no frame or can not seen"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpg)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(jpg)
                 return
             if parsed.path == "/events":
                 since_t = 0.0
@@ -2349,7 +2384,28 @@ def main(argv: list[str] | None = None) -> int:
                     oracle.tracker.target_can_id = tc
                 oracle.tracker.reset()
 
-            http_server = start_overhead_http_server(history, host=args.host, port=args.port, on_reset=_on_reset)
+            latest: dict[str, Any] = {}
+            latest_lock = threading.Lock()
+
+            def _on_crop(q: dict[str, str]) -> bytes | None:
+                with latest_lock:
+                    bev_l, state_l = latest.get("bev"), latest.get("state")
+                if bev_l is None:
+                    return None
+                half = int(q.get("half_mm", "130"))
+                xy: tuple[float, float] | None = None
+                if "can" in q:
+                    c = (state_l or {}).get("cans", {}).get(CAN_NAMES[int(q["can"])])
+                    if c is None:
+                        return None
+                    xy = (float(c["x_m"]), float(c["y_m"]))
+                elif "x" in q and "y" in q:
+                    xy = (float(q["x"]), float(q["y"]))
+                ok, buf = cv2.imencode(".jpg", crop_bev_around(bev_l, oracle.geom, xy, half), [cv2.IMWRITE_JPEG_QUALITY, 92])
+                return buf.tobytes() if ok else None
+
+            http_server = start_overhead_http_server(history, host=args.host, port=args.port, on_reset=_on_reset,
+                                                     on_crop=_on_crop)
             actual_port = http_server.server_address[1]
             print(
                 f"Overhead-Orakel HTTP-Server bereit: http://{args.host}:{actual_port}/state  "
@@ -2369,6 +2425,9 @@ def main(argv: list[str] | None = None) -> int:
                 t0 = time.monotonic()
                 state, bev = oracle.step()
                 history.push(state)
+                if http_server is not None:
+                    with latest_lock:
+                        latest["bev"], latest["state"] = bev, state
                 if log_fh is not None:
                     log_fh.write(json.dumps(format_api_snapshot(state), ensure_ascii=False) + "\n")
                     log_fh.flush()
