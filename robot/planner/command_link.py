@@ -2,7 +2,8 @@
 after FAILED or when all commands are done.
 
     GET  /status    {"state": "running|waiting", ...}: what the robot itself believes, never the overhead camera;
-                    no answer at all = the run has ended
+                    no answer at all = the run has ended. "act" = action sent to the robot in "step", "gyro" = turned
+                    angle in deg (left positive) at the picture of that step, so BEFORE "act"; null without a gyro pose
     POST /command   {"commands": ["<...>", ...]}  only while waiting (else 409); 400 + text for a bad sentence
                     exception: {"commands": ["<STOP _ _ _>"]} works while the robot is running; it stands, then waits
                     optional hints, table frame of the overhead camera: "pose": [x, y, yaw in rad], "cans": {"red": [x, y]}

@@ -209,6 +209,16 @@ def test_pose_from_outside_reaches_the_policy_server(live, port):
     assert json.loads(str(ep["cmd_follow_ups"]))[0]["cans"] == {"red": [0.2, 0.1]}
 
 
+def test_status_tells_the_action_and_the_gyro_angle(live, port, monkeypatch):
+    from robot.planner.command_link import CommandLink
+    told, old = [], CommandLink.publish
+    monkeypatch.setattr(CommandLink, "publish", lambda self, **kw: (told.append(kw), old(self, **kw))[1])
+    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "1")
+    run = {kw["step"]: kw["act"] for kw in told if "act" in kw}
+    assert all(kw["gyro"] is None for kw in told if "act" in kw)        # no gyro pose in this run
+    assert len(run) > 5 and all(L.ACTION_NAMES[int(ep["action_id"][s])] == name for s, name in run.items())
+
+
 def test_own_first_commands(live):
     ep, _ = live("--commands", "--command", "<ORIENT _ _ _>")
     assert list(ep["cmd_texts"]) == ["<ORIENT _ _ _>"] and TURN_LEFT in ep["action_id"] and FORWARD not in ep["action_id"]
@@ -264,7 +274,7 @@ def test_gyro_is_only_written_down_with_the_switch(live, monkeypatch, on):
 
 
 @pytest.mark.parametrize("new_software", [True, False])
-def test_pose_with_the_gyro_of_the_robot(live, monkeypatch, new_software):
+def test_pose_with_the_gyro_of_the_robot(live, port, monkeypatch, new_software):
     """Task 0 starts facing goal B (yaw 0). The net only ever walks forward, the robot says it turns by 20 deg/s."""
     class Robot:
         t0 = time.monotonic()
@@ -286,7 +296,13 @@ def test_pose_with_the_gyro_of_the_robot(live, monkeypatch, new_software):
         with pytest.raises(SystemExit, match="Drehwinkel"):
             live(*args)
         return
-    ep, sent = live(*args, "--side-steps", "12", "--capture-map", "--cable-twist", "-30")
+    from robot.planner.command_link import CommandLink
+    told, old = {}, CommandLink.publish
+    monkeypatch.setattr(CommandLink, "publish",
+                        lambda self, **kw: (told.update({kw["step"]: kw["gyro"]} if "act" in kw else {}), old(self, **kw))[1])
+    ep, sent = live(*args, "--side-steps", "12", "--capture-map", "--cable-twist", "-30",
+                    "--command-port", str(port), "--command-wait", "1")
+    assert len(told) > 5 and all(ep["gyro_angle"][s] == pytest.approx(a) for s, a in told.items())
     assert json.loads(str(ep["cmd_side_steps"])) == [] and int(ep["cmd_map_holds"]) == 0
     n, angle, yaw = len(ep["action_id"]), ep["gyro_angle"], np.unwrap(ep["stack_pose_xy_yaw"][:, 2])
     assert not sent and len(angle) == n and np.isfinite(angle).all() and len(ep["gyro_log"])

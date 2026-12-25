@@ -1112,7 +1112,7 @@ def main() -> None:
             if link is not None:
                 w = stack.status()
                 link.publish(state="running", step=step, episode=ep_id, task=args.task, head_deg=[pan_deg, tilt_deg],
-                             pusher=learned_ps[-1], **w)
+                             pusher=learned_ps[-1], act=ACTION_NAMES[act], gyro=gyro_angle[-1] if gyro_angle else None, **w)
             if quit_req:
                 break
             if act in LOCOMOTION:
