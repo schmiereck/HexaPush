@@ -33,6 +33,7 @@ FAILED pose_unknown, the outside sends the pose; if nobody answers the caller us
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 
@@ -57,6 +58,7 @@ SEARCH_STEPS = 30               # turn on the spot this long before not_found is
 MAX_SELF_ORIENTS = 2            # per run; after that the robot goes on with the pose it has
 HEAD_MAX_DEG = 45.0
 SIDE_MAX_M = 0.095              # carried can further beside the middle of the board than this: not there yet (board: 0.105)
+MAP_HOLD_M = 0.10               # capture_map: the target can is on the own map this close to the pusher centre
 HINT_SIGMA = (0.03, 0.03, math.radians(5.0))        # a pose told from outside (overhead camera)
 
 
@@ -73,7 +75,8 @@ def goal_commands(task: int) -> list[str]:
 class CommandStack:
     def __init__(self, net, commands: list[str], pose_filter, origin: str, allow_small: bool = False,
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
-                 max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None, side_steps: int = 0):
+                 max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None, side_steps: int = 0,
+                 capture_map: bool = False):
         if lost_alarm not in (None, "ask", "orient"):
             raise ValueError(f"lost_alarm: {lost_alarm}")
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
@@ -100,6 +103,11 @@ class CommandStack:
         self.side_steps = int(side_steps)
         self._side = 0                      # spent on the running command
         self.side_log: list[tuple[int, float]] = []         # (step, y of the can in m)
+        # A held can also counts as "in the pusher" when the picture shows some can there and the map has the target can there.
+        # The pusher head misses yellow (live 23 % of the frames, vd7_2 5 %), and the net then turns back or backs off.
+        # Remembering the grab for longer than the frame does not pay: a can that slipped out goes unnoticed (wiki/20).
+        self.capture_map = bool(capture_map)
+        self.map_holds = 0                  # frames in which only this rule said so
         self.still_steps = 0                # walking steps the pose memory was not told about: standstill at the board
         self._walk: tuple[int, float] | None = None         # last executed action, not yet told to the pose memory
         self._away = 0
@@ -160,6 +168,9 @@ class CommandStack:
     # -- one step ----------------------------------------------------------------------------------------------------
     def decide(self, pan: float, cs: CaptureState, safety_bits: int = 0) -> int:
         self.t += 1
+        if self.capture_map and not cs.pixel_target_in_pusher and self._held_by_map(cs):
+            cs = replace(cs, pixel_target_in_pusher=True)
+            self.map_holds += 1
         if self.held is not None and cs.pixel_target_in_pusher and hasattr(self.pf, "set_carried"):
             self.pf.set_carried(self.held)
         pos, vis = self.rl._seen
@@ -196,6 +207,12 @@ class CommandStack:
             self._close(reason, st, cs)
         self.steps += 1
         return self._run(st, cs, pan, safety_bits)
+
+    def _held_by_map(self, cs: CaptureState) -> bool:
+        if self.held is None or not cs.pixel_any_in_pusher or not self.pf.cans_known()[self.held]:
+            return False
+        g, c = body_thing("gripper", self.pf.pose).xy, self.pf.cans_world()[self.held]
+        return math.hypot(c[0] - g[0], c[1] - g[1]) < MAP_HOLD_M
 
     @property
     def asks(self) -> bool:

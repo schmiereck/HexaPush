@@ -399,6 +399,9 @@ def main() -> None:
     ap.add_argument("--side-steps", type=int, default=0,
                     help="--commands: steht die Dose laut eigener Pose noch neben der Torplatte, so viele Schritte weiterschieben, "
                          "bevor TRANSPORT fertig ist (Simulator: 12); 0 = aus, sinnvoll mit --home-e3a gyro")
+    ap.add_argument("--capture-map", action="store_true",
+                    help="--commands: eine gegriffene Dose gilt auch dann als im Schieber, wenn das Pixel-Bit irgendeine Dose dort "
+                         "zeigt und die eigene Karte die Zieldose dort hat (der Schieber-Kopf uebersieht Gelb oft)")
     ap.add_argument("--bearing-head", default=None, metavar="b1@0",
                     help="--home-e3a gyro: Richtung der Tore aus dem eigenen Richtungskopf von NetResearch statt aus dem "
                          "Positionskopf (hexa_load bearing); None = aus")
@@ -449,6 +452,8 @@ def main() -> None:
         ap.error("--lost-alarm braucht --commands und --home-e3a h1|b1|gyro")
     if args.side_steps and not args.commands:
         ap.error("--side-steps braucht --commands")
+    if args.capture_map and not args.commands:
+        ap.error("--capture-map braucht --commands")
     if args.bearing_head and args.home_e3a != "gyro":
         ap.error("--bearing-head braucht --home-e3a gyro")
     if args.home_e3a != "pf" and not use_stack:
@@ -576,7 +581,7 @@ def main() -> None:
                     look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
                     turn_on_deg=0.0 if args.home_e3a == "gyro" else TURN_ON_DEG,        # the gyro sees that turn itself
                     lost_alarm=None if args.lost_alarm is None else "ask" if args.command_port else "orient",
-                    side_steps=int(args.side_steps),
+                    side_steps=int(args.side_steps), capture_map=bool(args.capture_map),
                 )
                 print("[live_fsm] Befehle:\n  " + "\n  ".join(stack.commands), flush=True)
             else:
@@ -1218,6 +1223,8 @@ def main() -> None:
         )
         if args.side_steps:
             payload.update(cmd_side_steps=np.asarray(json.dumps(stack.side_log)))
+        if args.capture_map:
+            payload.update(cmd_map_holds=np.asarray(int(stack.map_holds), np.int32))
         if args.lost_alarm is not None:
             payload.update(cmd_alarms=np.asarray(json.dumps(stack.alarms)), cmd_self_orients=np.asarray(int(stack.self_orients), np.int16))
         if link is not None:

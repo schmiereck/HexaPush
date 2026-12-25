@@ -243,6 +243,29 @@ def test_side_check_starts_anew_with_the_next_transport():
     s._start(st, CaptureState(pixel_target_in_pusher=True))
     assert s.order.action == "TRANSPORT" and s._beside(st)
 
+
+@pytest.mark.parametrize("on, some_can, y, held", [(True, True, 0.05, True), (True, True, 0.15, False),
+                                                    (True, False, 0.05, False), (False, True, 0.05, False)])
+def test_map_confirms_a_held_can_the_pusher_head_misses(on, some_can, y, held):
+    """y: how far beside the pusher the own map has the can."""
+    m = Map((0.0, 0.0, 0.0), {3: (0.135, 0.0)})
+    s = CommandStack(SteerNet(), goal_commands(7), m, "planner", capture_map=on)
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    for _ in range(3):
+        s.step(pos, vis, 0.0, CaptureState(pixel_target_in_pusher=True))
+    assert s.held == 3 and s.map_holds == 0
+    s.pf.cans[3] = (float(s.pf.pose[0]) + 0.135, y)
+    s.decide(0.0, CaptureState(pixel_any_in_pusher=some_can))
+    assert (s.expert.phase == "push_goal") == held and s.map_holds == held
+
+
+def test_map_alone_is_no_grab():
+    s = CommandStack(SteerNet(), goal_commands(7), Map((0.0, 0.0, 0.0), {3: (0.135, 0.0)}), "planner", capture_map=True)
+    for _ in range(3):
+        s.step(np.zeros((6, 2)), np.zeros(6), 0.0, CaptureState(pixel_any_in_pusher=True))
+    assert s.held is None and s.map_holds == 0
+
+
 # -- follow-up commands after FAILED ------------------------------------------------------------------------------------
 GRAB_BLUE = "<GRAB <can blue _ _ _ _> _ _>"
 

@@ -48,7 +48,9 @@ class GyroPoseParams:
     rail_band: float = 0.05
     rail_way: float = 0.5
     gate: float = 12.0              # chi2: a sighting further off is not this goal ...
-    doubt: int = 5                  # ... but so many in a row mean the pose is wrong: widen it
+    # ... but so many in a row mean the pose is wrong: widen it. With 5 it gave in to boards that were not in the picture
+    # at all (vd7_3, stuck in a corner: 32 of 61 sightings of goal B were impossible, pose off by up to 1.1 m).
+    doubt: int = 8
 
 
 class GyroPose(RemotePose):
