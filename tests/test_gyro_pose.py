@@ -73,10 +73,18 @@ def test_sighting_far_off_is_refused_until_it_repeats():
     q.gyro(0.0)
     q.observe(*wrong)
     assert np.allclose(q.pose, before)
-    for _ in range(40):
+    for _ in range(30):
         q.gyro(0.0)
-        q.observe(*wrong)
-    assert abs(math.remainder(q.pose[2] - 2.0, math.tau)) < 0.4
+        q.observe(*sight((0.0, 0.0, 2.0)))
+    assert abs(math.remainder(q.pose[2] - 2.0, math.tau)) < 0.1
+
+
+def test_one_false_board_needs_long_to_turn_a_heading_the_gyro_confirms():
+    q = GyroPose(yaw0=0.0)
+    for _ in range(15):                                     # the first doubt (8 frames) is not enough any more
+        q.gyro(0.0)
+        q.observe(*sight((0.0, 0.0, 2.0), (0,)))
+    assert abs(math.degrees(q.pose[2])) < 5
 
 
 def test_rail_stops_the_robot():

@@ -266,6 +266,66 @@ def test_map_alone_is_no_grab():
     assert s.held is None and s.map_holds == 0
 
 
+# -- turning: cable and hopeless search -----------------------------------------------------------------------------------
+class SearchNet(SteerNet):
+    """Like the trained net: turns left while it does not know where the can is."""
+
+    def act_greedy(self, obs, mask=None):
+        return super().act_greedy(obs, mask) if obs[5] or obs[28] else TURN_LEFT
+
+
+def searching(twist, known=True):
+    """GRAB red is running, then the map forgets the can."""
+    w = World(goal_commands(0), cans={0: (0.5, 0.0)}, cable_twist=twist)
+    w.s.rl.net = SearchNet()
+    w.run(2)
+    assert w.s.order.action == "GRAB"
+    del w.m.cans[0]
+    return w
+
+
+@pytest.mark.parametrize("twist, want", [(None, TURN_LEFT), (0.0, TURN_LEFT), (80.0, TURN_LEFT), (300.0, TURN_RIGHT), (-300.0, TURN_LEFT)])
+def test_search_turns_the_way_that_unwinds_the_cable(twist, want):
+    w = searching(twist)
+    w.actions.clear()
+    w.run(25)
+    turns = [a for a in w.actions if a in (TURN_LEFT, TURN_RIGHT)]
+    assert len(turns) > 15 and set(turns) == {want}         # keeps to it, also when it passes the threshold
+    assert (w.s.unwinds > 0) == (want == TURN_RIGHT)
+
+
+def test_search_ends_after_one_and_a_half_turns():
+    w = searching(0.0).run(100)
+    assert w.words[-1] == ("FAILED", "not_found")
+    assert 540 <= w.s.wound < 540 + 20 and w.s.wound_range[1] == w.s.wound
+
+
+def test_turning_with_the_can_in_sight_is_no_search():
+    s = CommandStack(SteerNet(), goal_commands(0), Map((0, 0, 0), {0: (0.5, 0.0)}), "planner")
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    for _ in range(60):
+        s.step(pos, vis, 0.0, CaptureState())
+        s.executed(TURN_LEFT, 1.0)
+    assert s.wound > 540 and s.order.action == "GRAB" and not s.failed
+
+
+@pytest.mark.parametrize("twist, want", [(None, TURN_LEFT), (0.0, TURN_LEFT), (200.0, TURN_RIGHT), (-200.0, TURN_LEFT)])
+def test_half_turn_on_the_way_home_unwinds(twist, want):
+    w = World(["<GO _ <in _ _ <field _ _ middle _ _> _> _>"], pose=(0.5, 0.0, math.radians(20)), cans={0: (-0.6, 0.25)}, cable_twist=twist).run(100)
+    assert w.s.finished and next(a for a in w.actions if a in (TURN_LEFT, TURN_RIGHT)) == want
+    assert abs(w.s.wound - (twist or 0)) < 300              # half a turn and some steering, not round and round
+
+
+def test_cable_twist_counts_the_gyro_not_the_commands():
+    m = Map((0, 0, 0), {0: (0.5, 0.0)})
+    s = CommandStack(SteerNet(), goal_commands(0), m, "planner", cable_twist=100.0)
+    for t in range(10):
+        m.angle = 744.0 + 5 * t                             # the robot's own count starts anywhere
+        s.step(np.zeros((6, 2)), np.zeros(6), 0.0, CaptureState())
+        s.executed(TURN_LEFT, 1.0)
+    assert s.wound == pytest.approx(145.0) and s.status()["twist"] == 145.0
+
+
 # -- follow-up commands after FAILED ------------------------------------------------------------------------------------
 GRAB_BLUE = "<GRAB <can blue _ _ _ _> _ _>"
 

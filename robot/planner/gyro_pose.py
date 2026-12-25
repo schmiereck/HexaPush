@@ -51,6 +51,10 @@ class GyroPoseParams:
     # ... but so many in a row mean the pose is wrong: widen it. With 5 it gave in to boards that were not in the picture
     # at all (vd7_3, stuck in a corner: 32 of 61 sightings of goal B were impossible, pose off by up to 1.1 m).
     doubt: int = 8
+    # The heading gets little of that doubt: over 850 steps with 8.5 turns the gyro stayed within about 6 deg, while 30 deg here
+    # let false goal sightings turn the pose by 74 and 110 deg (vd9_5). Not less: a really wrong heading (115 deg) still has to
+    # be found again from both goals (17 frames instead of 8).
+    doubt_deg: float = 15.0
 
 
 class GyroPose(RemotePose):
@@ -70,6 +74,11 @@ class GyroPose(RemotePose):
     def gyro(self, angle_deg: float | None) -> None:
         """Angle turned so far (deg, left positive, not wrapped) at the time of the coming frame; None = no value."""
         self._next = None if angle_deg is None or not math.isfinite(angle_deg) else float(angle_deg)
+
+    @property
+    def angle(self) -> float | None:
+        """Gyro angle of the last frame (deg, left positive, not wrapped), None without a gyro."""
+        return self._angle
 
     def bearing(self, goals_deg) -> None:
         """Bearings of goals A and B (deg from the robot centre, left positive) in the coming frame from the separate bearing
@@ -145,7 +154,7 @@ class GyroPose(RemotePose):
             if fits:
                 self._doubt = 0 if any(fits) else self._doubt + 1
                 if self._doubt >= self.p.doubt:
-                    self.cov = self.cov + np.diag([0.15 ** 2, 0.15 ** 2, math.radians(30.0) ** 2])
+                    self.cov = self.cov + np.diag([0.15 ** 2, 0.15 ** 2, math.radians(self.p.doubt_deg) ** 2])
                     self._doubt = 0
         self._bearing = None
         super().observe(pos, vis, pan, tilt)

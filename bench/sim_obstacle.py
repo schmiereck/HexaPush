@@ -693,7 +693,8 @@ class _Stack:
                                           fix_pan_max_deg=pan_eff, look_head=headlook,
                                           lost_alarm="orient" if "_alarm" in self.variant else None,
                                           side_steps=12 if "_side" in self.variant else 0,
-                                          capture_map="_map" in self.variant)
+                                          capture_map="_map" in self.variant,
+                                          cable_twist=0.0 if "_unwind" in self.variant else None)
             else:
                 self.stack = RLPushStack(rl_net, self.task, pf, fix_pan_max_deg=pan_eff, look_head=headlook)
             ex = self.stack.expert
@@ -986,7 +987,8 @@ def run_episode(job):
             if hasattr(st_, "log"):
                 row.update(cmd_log=[list(x) for x in st_.log], cmd_failed=st_.failed, cmd_regrabs=st_.regrabs,
                            cmd_search_steps=st_.search_steps, cmd_assisted=st_.assisted,
-                           cmd_still_steps=st_.still_steps)
+                           cmd_still_steps=st_.still_steps, cmd_twist=[round(v) for v in (*st_.wound_range, st_.wound)],
+                           cmd_unwinds=st_.unwinds)
                 if st_.lost_alarm:
                     row.update(cmd_alarms=st_.alarms, cmd_orients=st_.orients)
     else:

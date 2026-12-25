@@ -286,10 +286,12 @@ def test_pose_with_the_gyro_of_the_robot(live, monkeypatch, new_software):
         with pytest.raises(SystemExit, match="Drehwinkel"):
             live(*args)
         return
-    ep, sent = live(*args, "--side-steps", "12", "--capture-map")
+    ep, sent = live(*args, "--side-steps", "12", "--capture-map", "--cable-twist", "-30")
     assert json.loads(str(ep["cmd_side_steps"])) == [] and int(ep["cmd_map_holds"]) == 0
     n, angle, yaw = len(ep["action_id"]), ep["gyro_angle"], np.unwrap(ep["stack_pose_xy_yaw"][:, 2])
     assert not sent and len(angle) == n and np.isfinite(angle).all() and len(ep["gyro_log"])
+    low, high, end = ep["cmd_twist"]                        # -30 at the start plus what the gyro says
+    assert end == pytest.approx(-30 + angle[-1] - angle[0], abs=0.1) and low <= -30 <= high
     assert angle[-1] - angle[0] > 5 and np.allclose(np.degrees(yaw - yaw[0]), angle - angle[0], atol=0.1)
     assert abs(yaw[0]) < 0.01
 

@@ -46,10 +46,10 @@ from robot.language.world import CAN_COLORS, WorldState, world_from_e3a
 from .arrival import GoalRange
 from robot.target_memory import MOTION_TRAIN
 
-from .contracts import LOOK_HOME, LOOK_LEFT, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, CaptureState, E3aState, Subgoal, to_body, wrap
+from .contracts import LOOK_HOME, LOOK_LEFT, LOOK_NONE, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, TURN_RIGHT, CaptureState, E3aState, Subgoal, to_body, wrap
 from .lost_alarm import LostAlarm
 from .orient import LAST, SIGMA, Turn
-from .rl_push import RL_ACT_DIM, RLPushStack
+from .rl_push import RL_ACT_DIM, RLPushStack, legal_action_mask
 
 STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40}
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
@@ -58,6 +58,9 @@ SEARCH_STEPS = 30               # turn on the spot this long before not_found is
 MAX_SELF_ORIENTS = 2            # per run; after that the robot goes on with the pose it has
 HEAD_MAX_DEG = 45.0
 SIDE_MAX_M = 0.095              # carried can further beside the middle of the board than this: not there yet (board: 0.105)
+BLIND_TURN_DEG = 540.0         # turned this far in one direction without the target can in sight: it will not turn up (vd9_5: 1940 deg)
+UNWIND_DEG = 90.0              # cable twisted further than this: search and turn home the other way round
+HALF_TURN_DEG = 135.0          # on the way home: a turn at least this large may go either way
 MAP_HOLD_M = 0.10               # capture_map: the target can is on the own map this close to the pusher centre
 HINT_SIGMA = (0.03, 0.03, math.radians(5.0))        # a pose told from outside (overhead camera)
 
@@ -76,7 +79,7 @@ class CommandStack:
     def __init__(self, net, commands: list[str], pose_filter, origin: str, allow_small: bool = False,
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
                  max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None, side_steps: int = 0,
-                 capture_map: bool = False):
+                 capture_map: bool = False, cable_twist: float | None = None):
         if lost_alarm not in (None, "ask", "orient"):
             raise ValueError(f"lost_alarm: {lost_alarm}")
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
@@ -118,6 +121,17 @@ class CommandStack:
         self.turn = Turn()                  # running ORIENT
         self.orients: list[dict] = []       # its answers
         self._turned = 0.0                  # commanded turn since the last frame
+        # Twist of the cable, deg, left positive: cable_twist at the start plus all turning since (gyro, else commanded).
+        # Given (0 is fine), searching and half turns on the way home go the way round that unwinds it; None = off.
+        self.unwind = cable_twist is not None
+        self.wound = float(cable_twist or 0.0)
+        self.wound_range = [self.wound, self.wound]
+        self._angle: float | None = None
+        self._cmd_turn = 0.0
+        self._blind = [self.wound, self.wound]            # lowest and highest `wound` since the target can was last seen
+        self._search_dir: int | None = None # turning direction while the target can is unknown
+        self._home_dir: int | None = None   # ... during a half turn on the way home
+        self.unwinds = 0                    # turning steps taken the other way round
         self._in_pusher = 0                 # frames since the pusher last confirmed the can
         self.lost_alarm = lost_alarm
         self.alarm = LostAlarm()
@@ -159,7 +173,7 @@ class CommandStack:
         if 0 <= int(a) < RL_ACT_DIM:
             self.rl._prev_a = int(a)
         self._walk = (int(a), cycles if a in range(1, 9) else 0.0)
-        self._turned = math.radians(MOTION_TRAIN.get(int(a), (0, 0, 0.0))[2]) * self._walk[1]
+        self._turned = self._cmd_turn = math.radians(MOTION_TRAIN.get(int(a), (0, 0, 0.0))[2]) * self._walk[1]
         if not self._last_net and self.last is not None:
             self.e1.executed(self.last[2], a)
             if self.e1.escape:
@@ -177,6 +191,7 @@ class CommandStack:
         st = self.rl.state(pan, vis, pos)
         self._now = (st, cs)
         self._in_pusher = 0 if cs.pixel_target_in_pusher else self._in_pusher + 1
+        self._wind(st, cs)
         if self.lost_alarm and self.alarm.add(st.pose_xy_yaw, pos, vis, pan, self.held is not None) \
                 and self.self_orients < MAX_SELF_ORIENTS and self.order is not None and self.order.action in ("GRAB", "TRANSPORT", "GO", "FACE"):
             self.alarms.append(dict(t=self.t, index=self.i, pose=[round(float(v), 3) for v in st.pose_xy_yaw]))
@@ -207,6 +222,44 @@ class CommandStack:
             self._close(reason, st, cs)
         self.steps += 1
         return self._run(st, cs, pan, safety_bits)
+
+    def _wind(self, st: E3aState, cs: CaptureState) -> None:
+        """Keep count of the turning: since the start (cable) and since the target can was last seen (hopeless search)."""
+        a = getattr(self.pf, "angle", None)
+        self.wound += math.degrees(self._cmd_turn) if a is None or self._angle is None else a - self._angle
+        self._angle, self._cmd_turn = a, 0.0
+        lo, hi = self.wound_range
+        self.wound_range = [min(lo, self.wound), max(hi, self.wound)]
+        k, busy = self.rl.tc, self.order is not None and self.order.action in ("GRAB", "TRANSPORT")
+        if not busy or cs.pixel_target_in_pusher or (st.can_known[k] and int(st.can_age_steps[k]) == 0):
+            self._blind = [self.wound, self.wound]
+        self._blind = [min(self._blind[0], self.wound), max(self._blind[1], self.wound)]
+        if st.can_known[k] or (self.order is not None and not busy):
+            self._search_dir = None
+
+    def _other_way(self, a: int) -> int:
+        """The turn that unwinds, if the robot has turned far enough to one side; else the wanted one."""
+        return a if not self.unwind or abs(self.wound) <= UNWIND_DEG else TURN_RIGHT if self.wound > 0 else TURN_LEFT
+
+    def _search_turn(self, a: int, safety_bits: int = 0) -> int:
+        if self._search_dir is None:                        # keep to it, else it swings to and fro around UNWIND_DEG
+            self._search_dir = self._other_way(a)
+        if a == self._search_dir or not legal_action_mask(safety_bits)[self._search_dir]:
+            return a
+        self.unwinds += 1
+        return self._search_dir
+
+    def _home_turn(self, a: int, sg: Subgoal) -> int:
+        """Half a turn on the way home may go either way round."""
+        d = math.hypot(*sg.subgoal_body_xy)
+        e = sg.target_yaw_body_rad if d <= sg.tol_pos_m else math.atan2(sg.subgoal_body_xy[1], sg.subgoal_body_xy[0])
+        if self._home_dir is None and abs(math.degrees(e)) >= HALF_TURN_DEG:
+            self._home_dir = self._other_way(a)
+        if self._home_dir in (None, a) or abs(math.degrees(e)) < 90.0:      # past the half: now the short way is this one
+            self._home_dir = None
+            return a
+        self.unwinds += 1
+        return self._home_dir
 
     def _held_by_map(self, cs: CaptureState) -> bool:
         if self.held is None or not cs.pixel_any_in_pusher or not self.pf.cans_known()[self.held]:
@@ -302,7 +355,7 @@ class CommandStack:
                     held=None if self.held is None else CAN_COLORS[self.held], pose=self.pf.pose,
                     pose_valid=bool(self.pf.pose_valid), sigma=np.sqrt(np.diag(self.pf.cov)),
                     cans={c: xy[k] for k, c in enumerate(CAN_COLORS) if known[k]},
-                    goal_range=seen[-1][0] if seen else None)
+                    goal_range=seen[-1][0] if seen else None, twist=round(self.wound, 1))
 
     # -- command bookkeeping -----------------------------------------------------------------------------------------
     def _point_tc(self) -> None:
@@ -386,6 +439,9 @@ class CommandStack:
                 return None
         if o.action == "TRANSPORT" and self._is_lost(st, cs):
             return "lost"
+        if o.action in ("GRAB", "TRANSPORT") and self._blind[1] - self._blind[0] >= BLIND_TURN_DEG:
+            self._blind = [self.wound, self.wound]
+            return "not_found" if o.action == "GRAB" else "lost"
         return "unreachable" if self.steps >= STEP_LIMIT[o.action] else ""
 
     def _beside(self, st: E3aState) -> bool:
@@ -454,6 +510,11 @@ class CommandStack:
     def _act(self, sg: Subgoal, st: E3aState, cs: CaptureState) -> int:
         self._last_net = False
         a0 = self.rl.e2.step(sg, st)
+        if a0 in (TURN_LEFT, TURN_RIGHT) and self.held is None:
+            if sg.look_target == LOOK_SCAN:
+                a0 = self._search_turn(a0)
+            elif sg.look_target == LOOK_NONE and self.order is not None and self.order.action in ("GO", "FACE"):
+                a0 = self._home_turn(a0, sg)
         a, why = self.e1.filter(a0, sg, st, cs)
         self.rl.last = (sg, a0, a, why)
         return a
@@ -463,7 +524,11 @@ class CommandStack:
         if o.action == "GRAB" or (o.action == "TRANSPORT" and o.goal.anchor.cls == "goal"):
             self._last_net = True
             self.rl._push_steps = 0                         # keeps RLPushStack's own arrival rule asleep
-            return self.rl.decide(pan, cs, safety_bits)
+            a = self.rl.decide(pan, cs, safety_bits)
+            if a in (TURN_LEFT, TURN_RIGHT) and not st.can_known[self.rl.tc] and not cs.pixel_target_in_pusher:
+                a = self._search_turn(a, safety_bits)
+                self.rl.last = (*self.rl.last[:2], a, self.rl.last[3])
+            return a
         if o.action == "ORIENT":
             ex.phase = "search" if self.held is None else "push_goal"
             self._last_net = False
