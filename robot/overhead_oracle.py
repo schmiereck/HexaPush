@@ -393,6 +393,11 @@ class FlickerFreeCamera:
 
 # =====================================================================================================
 # 3) Detektion: 4 Spieldosen (Lab/HSV + Glanz-Kragen) & Roboter (ArUco + Chassis/Draehte-Fallback)
+def _aspect(contour: Any) -> float:
+    (_, _), (w, h), _ = cv2.minAreaRect(contour)
+    return float(max(w, h) / max(min(w, h), 1e-3))
+
+
 # =====================================================================================================
 def _find_can_candidates(
     mask: np.ndarray,
@@ -501,6 +506,10 @@ def _find_can_candidates(
                     "area_mm2": float(area_mm2),
                     "circ": float(circ),
                     "solidity": float(solidity),
+                    "fill": float(fill),
+                    # Laenge/Breite des kleinsten umschliessenden Rechtecks: stehend von oben ~1, liegend (Dose
+                    # 75 x 110 mm) deutlich groesser; Werte fuer eine Umfall-Erkennung (Kalibrierung an echten Bildern)
+                    "aspect": _aspect(c),
                     "in_pusher_pocket": bool(in_pusher_pocket),
                 }
             )
@@ -1605,6 +1614,9 @@ class OracleTracker:
                 "y_m": round(c_xy[1], 4),
                 "disp_mm": round(disp_m * 1000.0, 1),
             }
+            if "aspect" in c:                       # Formwerte des Kandidaten (Umfall-Erkennung, noch unkalibriert)
+                info["shape"] = {k: round(float(c[k]), 3) for k in ("area_mm2", "circ", "fill", "solidity", "aspect")
+                                 if k in c}
 
             in_funnel = False
             knuckle_side: str | None = None
@@ -1981,16 +1993,19 @@ def format_api_snapshot(
     cans_xy: list[list[float] | None] = []
     cans_valid: list[bool] = []
     can_in_pusher: list[bool] = []
+    cans_shape: list[dict[str, float] | None] = []
     for name in CAN_NAMES:
         c = cans_dict.get(name)
         if c is None:
             cans_xy.append(None)
             cans_valid.append(False)
             can_in_pusher.append(False)
+            cans_shape.append(None)
         else:
             cans_xy.append([round(float(c["x_m"]), 4), round(float(c["y_m"]), 4)])
             cans_valid.append(True)
             can_in_pusher.append(bool(c.get("in_pusher_funnel", False)))
+            cans_shape.append(c.get("shape"))
 
     dt_ms = None if query_t is None else round((t_cap - float(query_t)) * 1000.0, 2)
     return {
@@ -2010,6 +2025,7 @@ def format_api_snapshot(
         "cans_xy": cans_xy,
         "cans_valid": cans_valid,
         "can_in_pusher": can_in_pusher,
+        "cans_shape": cans_shape,
         "goals_xy": [[-HALF_X, 0.0], [HALF_X, 0.0]],
         "events": list(state.get("events", [])),
     }

@@ -729,3 +729,21 @@ def test_live_frame_blue_at_goal_b_and_yellow_beside_goal_a() -> None:
     assert set(cans) >= {"red", "green", "blue", "yellow"}
     assert cans["blue"]["x_m"] > 0.65 and abs(cans["blue"]["y_m"] - 0.10) < 0.04
     assert cans["yellow"]["x_m"] < -0.70 and abs(cans["yellow"]["y_m"] - 0.13) < 0.04
+
+
+def test_can_candidates_carry_shape_for_a_fallen_can() -> None:
+    """Live 2026-12-25 (vd9): eine rote Dose fiel um und lag ~800 Schritte. Die Kandidaten tragen Formwerte (fill,
+    aspect), damit eine liegende Dose (75 x 110 mm Rechteck) von einer stehenden (Kreis) unterschieden werden kann."""
+    calib = OverheadCalib(camera_height_m=100.0)
+    geom = TableGeometry(calib)
+    bev = np.full((BEV_H, BEV_W, 3), (110, 145, 175), dtype=np.uint8)
+    u_c, v_c = geom.world_to_bev_px(0.30, -0.10, height_m=CAN_H_M)
+    cv2.circle(bev, (int(round(u_c)), int(round(v_c))), 40, (40, 50, 200), -1)              # stehend: rot
+    u_l, v_l = geom.world_to_bev_px(-0.30, 0.10, height_m=CAN_H_M)
+    box = cv2.boxPoints(((float(u_l), float(v_l)), (110.0, 75.0), 30.0)).astype(np.int32)   # liegend: blau
+    cv2.fillPoly(bev, [box], (200, 90, 30))
+
+    cands = detect_can_candidates_bev(bev, geom)
+    standing, lying = cands["red"][0], cands["blue"][0]
+    assert standing["aspect"] < 1.15 and lying["aspect"] > 1.3
+    assert standing["fill"] > lying["fill"]
