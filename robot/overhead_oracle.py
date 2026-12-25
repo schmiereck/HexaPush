@@ -398,6 +398,24 @@ def _aspect(contour: Any) -> float:
     return float(max(w, h) / max(min(w, h), 1e-3))
 
 
+def _rect_axes(contour: Any, scale: float) -> tuple[float, float, float]:
+    """Laenge, Breite (mm) und Richtung (rad, Bildkoordinaten) der langen Achse des kleinsten umschliessenden Rechtecks."""
+    box = cv2.boxPoints(cv2.minAreaRect(contour))
+    e1 = box[1] - box[0]
+    e2 = box[2] - box[1]
+    l1, l2 = float(np.hypot(*e1)), float(np.hypot(*e2))
+    long_e = e1 if l1 >= l2 else e2
+    return max(l1, l2) * scale, min(l1, l2) * scale, float(math.atan2(float(long_e[1]), float(long_e[0])))
+
+
+def _radial_dev_deg(long_ang: float, u_mm: float, v_mm: float, nu: float, nv: float) -> float:
+    """Winkel (0..90 Grad) zwischen langer Achse und der Richtung Kameranadir -> Dose. Stehende Dosen sind durch die
+    Seitenwand-Parallaxe radial gestreckt (~0 Grad), liegende zeigen in beliebige Richtung."""
+    rad_ang = math.atan2(v_mm - nv, u_mm - nu)
+    d = abs(math.degrees(long_ang - rad_ang)) % 180.0
+    return float(min(d, 180.0 - d))
+
+
 # =====================================================================================================
 def _find_can_candidates(
     mask: np.ndarray,
@@ -431,6 +449,17 @@ def _find_can_candidates(
     clean_open = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open5)
     clean_open = cv2.morphologyEx(clean_open, cv2.MORPH_CLOSE, k_close3)
     cnts_open, _ = cv2.findContours(clean_open, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    nadir_u, nadir_v = geom.world_to_bev_px(float(geom.calib.nadir_xy_m[0]), float(geom.calib.nadir_xy_m[1]), height_m=0.0)
+
+    def _shape_axes(c: Any, u_mm: float, v_mm: float) -> dict[str, float]:
+        long_mm, short_mm, long_ang = _rect_axes(c, scale)
+        return {
+            "long_mm": long_mm,
+            "short_mm": short_mm,
+            "radial_dev_deg": _radial_dev_deg(long_ang, u_mm, v_mm, nadir_u, nadir_v),
+            "r_nadir_mm": float(math.hypot(u_mm - nadir_u, v_mm - nadir_v)),
+        }
 
     def _collect(cnts: Any, pocket_only: bool) -> list[dict[str, Any]]:
         floor_area = min(min_area_mm2, 550.0) if (pusher_pose is not None) else min(min_area_mm2, 2200.0)
@@ -510,6 +539,7 @@ def _find_can_candidates(
                     # Laenge/Breite des kleinsten umschliessenden Rechtecks: stehend von oben ~1, liegend (Dose
                     # 75 x 110 mm) deutlich groesser; Werte fuer eine Umfall-Erkennung (Kalibrierung an echten Bildern)
                     "aspect": _aspect(c),
+                    **_shape_axes(c, u_mm, v_mm),
                     "in_pusher_pocket": bool(in_pusher_pocket),
                 }
             )
@@ -1615,7 +1645,8 @@ class OracleTracker:
                 "disp_mm": round(disp_m * 1000.0, 1),
             }
             if "aspect" in c:                       # Formwerte des Kandidaten (Umfall-Erkennung, noch unkalibriert)
-                info["shape"] = {k: round(float(c[k]), 3) for k in ("area_mm2", "circ", "fill", "solidity", "aspect")
+                info["shape"] = {k: round(float(c[k]), 3) for k in ("area_mm2", "circ", "fill", "solidity", "aspect",
+                                                                  "long_mm", "short_mm", "radial_dev_deg", "r_nadir_mm")
                                  if k in c}
 
             in_funnel = False

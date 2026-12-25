@@ -747,3 +747,24 @@ def test_can_candidates_carry_shape_for_a_fallen_can() -> None:
     standing, lying = cands["red"][0], cands["blue"][0]
     assert standing["aspect"] < 1.15 and lying["aspect"] > 1.3
     assert standing["fill"] > lying["fill"]
+
+
+def test_can_candidates_carry_axes_and_radial_deviation() -> None:
+    """Live 2026-12-25 (Umfall-Kalibrierung): stehende Dosen sind durch die Seitenwand-Parallaxe radial zum Kameranadir
+    gestreckt, liegende zeigen beliebig. Die Kandidaten tragen Laenge/Breite (mm) und die Abweichung der langen Achse
+    von der Richtung Nadir -> Dose (0..90 Grad)."""
+    calib = OverheadCalib(camera_height_m=100.0)
+    geom = TableGeometry(calib)
+    nu, nv = geom.world_to_bev_px(float(calib.nadir_xy_m[0]), float(calib.nadir_xy_m[1]), height_m=0.0)
+    u_l, v_l = geom.world_to_bev_px(-0.30, 0.10, height_m=CAN_H_M)
+    radial_deg = math.degrees(math.atan2(v_l - nv, u_l - nu))
+    devs = []
+    for turn in (0.0, 90.0):
+        bev = np.full((BEV_H, BEV_W, 3), (110, 145, 175), dtype=np.uint8)
+        box = cv2.boxPoints(((float(u_l), float(v_l)), (110.0, 75.0), radial_deg + turn)).astype(np.int32)
+        cv2.fillPoly(bev, [box], (200, 90, 30))
+        lying = detect_can_candidates_bev(bev, geom)["blue"][0]
+        assert abs(lying["long_mm"] - 110.0) < 8.0 and abs(lying["short_mm"] - 75.0) < 8.0
+        assert abs(lying["r_nadir_mm"] - math.hypot(u_l - nu, v_l - nv)) < 5.0
+        devs.append(lying["radial_dev_deg"])
+    assert devs[0] < 8.0 and devs[1] > 82.0
