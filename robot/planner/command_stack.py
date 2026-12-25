@@ -177,8 +177,8 @@ class CommandStack:
         st = self.rl.state(pan, vis, pos)
         self._now = (st, cs)
         self._in_pusher = 0 if cs.pixel_target_in_pusher else self._in_pusher + 1
-        if self.lost_alarm and self.alarm.add(st.pose_xy_yaw, pos, vis, pan) and self.self_orients < MAX_SELF_ORIENTS \
-                and self.order is not None and self.order.action in ("GRAB", "TRANSPORT", "GO", "FACE"):
+        if self.lost_alarm and self.alarm.add(st.pose_xy_yaw, pos, vis, pan, self.held is not None) \
+                and self.self_orients < MAX_SELF_ORIENTS and self.order is not None and self.order.action in ("GRAB", "TRANSPORT", "GO", "FACE"):
             self.alarms.append(dict(t=self.t, index=self.i, pose=[round(float(v), 3) for v in st.pose_xy_yaw]))
             self.log.append((self.t, report("FAILED", "pose_unknown")))
             self.failed, self.order = "pose_unknown", None

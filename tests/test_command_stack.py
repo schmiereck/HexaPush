@@ -513,6 +513,13 @@ def alarmed(mode, commands=None, **kw):
     return w
 
 
+@pytest.mark.parametrize("carrying, needed", [(False, 3), (True, 6)])
+def test_alarm_waits_longer_while_a_can_hides_the_goals(carrying, needed):
+    a = LostAlarm()
+    fired = [a.add((0.0, 0.0, 0.0), np.zeros((6, 2)), np.zeros(6), 0.0, carrying) for _ in range(needed)]
+    assert fired == [False] * (needed - 1) + [True]
+
+
 def test_alarm_is_off_by_default():
     w = alarmed(None).run(8)
     assert not w.s.failed and not w.s.alarms
