@@ -651,7 +651,7 @@ class _Stack:
         elif "_gyro" in self.variant:                  # turn from the robot's gyro, no net (planner/gyro_pose.py)
             from robot.planner.gyro_pose import GyroPose
             pan_eff = pan_override if pan_override is not None else (65.0 if (cam_frame or headlook) else 7.5)
-            pf = GyroPose(pan_max=pan_eff, yaw0=init[2])
+            pf = GyroPose(pan_max=pan_eff, yaw0=init[2], rail_pose="_railp" in self.variant)
             if not home_start:
                 pf.reanchor(init, (sd[0], sd[0], math.radians(sd[1])), {})
             self._gyro_rng, self._gyro_yaw, self._gyro_angle, self._gyro_n = \

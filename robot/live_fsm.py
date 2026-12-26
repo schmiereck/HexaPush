@@ -411,6 +411,9 @@ def main() -> None:
                          "das Bild an der Bande fast nie an und sperrt sonst oft grundlos das Vorwaertslaufen)")
     ap.add_argument("--can-bearing", action="store_true",
                     help="--bearing-head: auch die Richtung der Dosen auf der Karte kommt aus dem Richtungskopf")
+    ap.add_argument("--rail-pose", action="store_true",
+                    help="--can-bearing: genauere eigene Pose an der Bande: Drehen davor schiebt den Roboter zurueck, und eine "
+                         "gesehene Dose, die laut Karte hinter der Bande laege, korrigiert die Pose um den Ueberstand")
     ap.add_argument("--bearing-head", default=None, metavar="b1@0",
                     help="--home-e3a gyro: Richtung der Tore aus dem eigenen Richtungskopf von NetResearch statt aus dem "
                          "Positionskopf (hexa_load bearing); None = aus")
@@ -467,6 +470,8 @@ def main() -> None:
         ap.error("--capture-map braucht --commands")
     if args.wall_map and not args.commands:
         ap.error("--wall-map braucht --commands")
+    if args.rail_pose and not args.can_bearing:
+        ap.error("--rail-pose braucht --can-bearing")
     if args.can_bearing and not args.bearing_head:
         ap.error("--can-bearing braucht --bearing-head")
     if args.bearing_head and args.home_e3a != "gyro":
@@ -581,7 +586,7 @@ def main() -> None:
             pose_src = PoseFilter(PoseParams(motion=MOTION_TRAIN))
         elif args.home_e3a == "gyro":
             from robot.planner.gyro_pose import GyroPose
-            pose_src = GyroPose(pan_max=fix_pan, yaw0=yaw_start)
+            pose_src = GyroPose(pan_max=fix_pan, yaw0=yaw_start, rail_pose=bool(args.rail_pose))
         else:
             from robot.planner.e3a_remote import RemotePose
             pose_src = RemotePose(pan_max=fix_pan)
@@ -1249,6 +1254,8 @@ def main() -> None:
             payload.update(cmd_wall_picture=np.asarray(wall_picture[:len(phases)], bool))
         if args.can_bearing:
             payload.update(cmd_can_bearing=np.asarray(True))
+        if args.rail_pose:
+            payload.update(cmd_rail_fixes=np.asarray(int(stack.pf.rail_fixes), np.int32))
         if args.capture_map:
             payload.update(cmd_map_holds=np.asarray(int(stack.map_holds), np.int32))
         if args.lost_alarm is not None:

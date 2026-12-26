@@ -165,3 +165,61 @@ def test_bearing_head_places_the_cans_and_keeps_the_distance():
         r.bearing((float("nan"),) * 2)                      # goals only: the cans stay with the position head
         r.observe(pos, vis)
     assert np.allclose(r.cans_world()[0], pos[0], atol=1e-6)
+
+
+def red_can(pose, at):
+    """Percept of the red can only, standing at this place, from this true pose."""
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    dx, dy = at[0] - pose[0], at[1] - pose[1]
+    pos[0], vis[0] = (c * dx + s * dy, -s * dx + c * dy), 1.0
+    return pos, vis
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize("on", [True, False])
+def test_can_behind_the_rail_moves_the_pose_back(on, side):
+    """vd12_1: the robot slid back to the middle and still believed it stood at the rail."""
+    true, own = (-0.1, 0.0, side * math.pi / 2), (-0.1, side * 0.24, side * math.pi / 2)
+    q = GyroPose(rail_pose=on)
+    q.reanchor(own, (0.08, 0.08, 0.05), {})
+    for _ in range(30):
+        q.gyro(0.0)
+        q.move(TL, 0.0)
+        q.observe(*red_can(true, (-0.1, side * 0.36)))
+    left = abs(q.pose[1] - true[1])
+    assert (left < 0.10) == on and (q.rail_fixes > 0) == on
+    assert abs(q.pose[2] - own[2]) < 0.02                       # the heading stays with the gyro
+
+
+def test_can_at_the_rail_leaves_a_right_pose_alone():
+    """Also with a distance 4 cm too long, with the head turned, and for the can in the pusher."""
+    true = (0.0, 0.2, math.pi / 2)
+    q = GyroPose(rail_pose=True)
+    q.reanchor(true, (0.05, 0.05, 0.05), {})
+    pos, vis = red_can(true, (0.0, 0.40))
+    q.gyro(0.0)
+    q.observe(pos, vis)
+    far = red_can(true, (0.0, 0.70))
+    q.gyro(0.0)
+    q.observe(*far, pan=30.0)
+    q.set_carried(0)
+    q.gyro(0.0)
+    q.observe(*far)
+    assert q.rail_fixes == 0 and abs(q.pose[1] - 0.2) < 0.005
+
+
+@pytest.mark.parametrize("on, y, yaw, action, back", [
+    (True, 0.24, math.pi / 2, TL, 0.033), (True, -0.24, -math.pi / 2, TL, 0.033),       # in front of a side rail
+    (True, 0.24, -math.pi / 2, TL, 0.0), (True, 0.0, math.pi / 2, TL, 0.0),             # back to it; in the open
+    (True, 0.24, math.pi / 2, 9, 0.0), (False, 0.24, math.pi / 2, TL, 0.0)])            # head only; switched off
+def test_turning_in_front_of_a_rail_pushes_the_robot_back(on, y, yaw, action, back):
+    q = GyroPose(rail_pose=on)
+    q.reanchor((0.0, y, yaw), (0.05, 0.05, 0.05), {})
+    q.gyro(0.0)
+    q.observe(*NONE)
+    for _ in range(10):
+        q.move(action, 1.0)
+        q.gyro(0.0)
+        q.observe(*NONE)
+    assert abs(y) - abs(q.pose[1]) == pytest.approx(back, abs=1e-6) and abs(q.pose[0]) < 1e-6

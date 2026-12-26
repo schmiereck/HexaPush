@@ -21,6 +21,8 @@ from .e3a_remote import RemotePose
 from .orient import GOALS
 
 WALK = frozenset(range(1, 9))
+TURN_LEFT, TURN_RIGHT = 3, 4
+RAIL_X, RAIL_Y = 0.75, 0.40        # inner edges
 
 
 @dataclass
@@ -47,6 +49,10 @@ class GyroPoseParams:
     reach_y: float = 0.28
     rail_band: float = 0.05
     rail_way: float = 0.5
+    # rail_pose: turning in front of a rail the legs push the robot back: 3.3 mm per step over 1080 stretches in 88 live runs, 1 mm in
+    # the open. In vd12_1 that made 28 cm in 130 steps, unnoticed.
+    turn_back_m: float = 0.0033
+    turn_back_gap_m: float = 0.26   # rail this close to the robot's centre, on the side it faces
     gate: float = 12.0              # chi2: a sighting further off is not this goal ...
     # ... but so many in a row mean the pose is wrong: widen it. With 5 it gave in to boards that were not in the picture
     # at all (vd7_3, stuck in a corner: 32 of 61 sightings of goal B were impossible, pose off by up to 1.1 m).
@@ -55,10 +61,17 @@ class GyroPoseParams:
     # let false goal sightings turn the pose by 74 and 110 deg (vd9_5). Not less: a really wrong heading (115 deg) still has to
     # be found again from both goals (17 frames instead of 8).
     doubt_deg: float = 15.0
+    # rail_pose: a can cannot stand further out than this (rail minus can radius). Seen further out, it is the pose that is off,
+    # by about that much (24 live runs: 6 to 10 cm too far -> pose 11 cm off, 10 to 20 -> 14). Only what exceeds the margin
+    # is taken back: without it the pose leaves real rails, seen distances are up to 6 cm too long.
+    can_x: float = 0.7125
+    can_y: float = 0.3625
+    can_margin_m: float = 0.05
 
 
 class GyroPose(RemotePose):
-    def __init__(self, pan_max: float = 7.5, yaw0: float = 0.0, params: GyroPoseParams | None = None, **kw):
+    def __init__(self, pan_max: float = 7.5, yaw0: float = 0.0, params: GyroPoseParams | None = None,
+                 rail_pose: bool = False, **kw):
         super().__init__(pan_max=pan_max, **kw)
         self.p = p = params or GyroPoseParams()
         self.pose = np.array([0.0, 0.0, wrap(float(yaw0))])
@@ -71,6 +84,8 @@ class GyroPose(RemotePose):
         self._bearing = None                # goals A, B of the coming frame from the separate bearing head, deg
         self._can_bearing = None            # the same for the four cans
         self.blind = 0                      # frames without a gyro value
+        self.rail_pose = bool(rail_pose)     # the two rules for the pose at the rails (GyroPoseParams)
+        self.rail_fixes = 0                 # sightings that moved the pose
 
     def gyro(self, angle_deg: float | None) -> None:
         """Angle turned so far (deg, left positive, not wrapped) at the time of the coming frame; None = no value."""
@@ -127,6 +142,8 @@ class GyroPose(RemotePose):
         th = self.pose[2] + turn / 2
         c, s = math.cos(th), math.sin(th)
         dx, dy = dx * p.way, dy * p.way
+        if self.rail_pose and a in (TURN_LEFT, TURN_RIGHT) and walks and self._faces_rail(c, s):
+            dx -= p.turn_back_m * cyc
         F = np.eye(3)
         F[0, 2], F[1, 2] = -s * dx - c * dy, c * dx - s * dy
         way = p.way_sd if walks else p.rest_sd
@@ -136,6 +153,11 @@ class GyroPose(RemotePose):
             go *= p.rail_way
         self.pose = np.array([*np.clip(self.pose[:2] + go, -reach, reach), wrap(self.pose[2] + turn)])
         self.cov = F @ self.cov @ F.T + np.diag([way ** 2, way ** 2, sd ** 2])
+
+    def _faces_rail(self, c: float, s: float) -> bool:
+        x, y = self.pose[:2]
+        near = self.p.turn_back_gap_m
+        return (RAIL_X - abs(x) < near and c * math.copysign(1.0, x) > 0.5) or (RAIL_Y - abs(y) < near and s * math.copysign(1.0, y) > 0.5)
 
     def _goal(self, g: int, seen) -> bool:
         """One goal sighting (robot frame). False if it does not fit the pose."""
@@ -161,6 +183,32 @@ class GyroPose(RemotePose):
         self.cov = (self.cov + self.cov.T) / 2
         return True
 
+    def _can_beyond_rail(self, seen) -> None:
+        """A can (robot frame) that would stand on or behind the rail: move the pose back. Turning in front of a rail makes the
+        robot slide away from it unnoticed, without a goal in view (vd12_1: 28 cm in 130 steps)."""
+        p, d = self.p, math.hypot(float(seen[0]), float(seen[1]))
+        if not 0.10 < d < 1.35:
+            return
+        for i, limit in enumerate((p.can_x, p.can_y)):
+            a = self.pose[2] + math.atan2(seen[1], seen[0])
+            u = (math.cos(a), math.sin(a))
+            at = self.pose[i] + d * u[i]
+            over = abs(at) - limit - p.can_margin_m
+            if over <= 0.0:
+                continue
+            H = np.array([float(i == 0), float(i == 1), 0.0])           # the heading is left to the gyro
+            var = ((p.range_sd_m + p.range_rel * d) * u[i]) ** 2 + (math.radians(p.head_bearing_sd_deg) * d * u[1 - i]) ** 2
+            s = float(H @ self.cov @ H) + var
+            if over * over / s > p.gate:
+                continue
+            K = self.cov @ H / s
+            self.pose = self.pose - K * math.copysign(over, at)
+            self.pose = np.array([np.clip(self.pose[0], -p.reach_x, p.reach_x), np.clip(self.pose[1], -p.reach_y, p.reach_y),
+                                  wrap(self.pose[2])])
+            self.cov = self.cov - np.outer(K, H @ self.cov)
+            self.cov = (self.cov + self.cov.T) / 2
+            self.rail_fixes += 1
+
     def observe(self, pos, vis, pan: float = 0.0, tilt: float = 0.0) -> None:
         self._predict()
         if vis is not None and pos is not None and abs(float(pan)) < self.p.goal_pan_max_deg:
@@ -170,7 +218,12 @@ class GyroPose(RemotePose):
                 if self._doubt >= self.p.doubt:
                     self.cov = self.cov + np.diag([0.15 ** 2, 0.15 ** 2, math.radians(self.p.doubt_deg) ** 2])
                     self._doubt = 0
-        super().observe(self._turned_cans(pos), vis, pan, tilt)
+        pos = self._turned_cans(pos)
+        if self.rail_pose and vis is not None and pos is not None and abs(float(pan)) < self.p.goal_pan_max_deg:
+            for k in range(4):
+                if vis[k] > self.vis_min and k != self._carried_k:
+                    self._can_beyond_rail(pos[k])
+        super().observe(pos, vis, pan, tilt)
         self._bearing = self._can_bearing = None
 
 

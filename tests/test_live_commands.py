@@ -283,7 +283,8 @@ def test_gyro_is_only_written_down_with_the_switch(live, monkeypatch, on):
     if not on:
         return
     g = ep["gyro_log"]
-    assert len(g) and g.shape[1] == 10 and np.all(np.diff(g[:, 0]) > 0) and g[0, 6] == 9.81
+    # this robot sends faster than the clock of Windows ticks (16 ms): two lines may carry the same time
+    assert len(g) and g.shape[1] == 10 and np.all(np.diff(g[:, 0]) >= 0) and g[0, 6] == 9.81
     assert len(ep["gyro_step_t"]) == len(ep["action_id"])
     assert ep["gyro_step_t"][0] >= 0.5 and (g[:, 0] < ep["gyro_step_t"][0]).sum() > 5         # stood still first
 
@@ -349,7 +350,7 @@ def test_bearing_head(live, monkeypatch, server):
     from robot.planner.gyro_pose import GyroPose
     monkeypatch.setattr(GyroPose, "bearing", lambda self, b, cans=None: got.append((list(b), cans if cans is None else list(cans))))
     args = ["--commands", "--home-e3a", "gyro", "--gyro-still", "0.5"] + ["--bearing-head", "b1@0"] * (server != "off")
-    args += ["--can-bearing"] * (server == "cans")
+    args += ["--can-bearing", "--rail-pose"] * (server == "cans")
     if server == "old":
         with pytest.raises(SystemExit, match="policy_server"):
             live(*args)
@@ -360,7 +361,7 @@ def test_bearing_head(live, monkeypatch, server):
         return
     n = len(ep["action_id"])
     assert loads == ["b1@0"] and got[0] == ([10.0, 10.0], [10.0] * 4 if server == "cans" else None)
-    assert ("cmd_can_bearing" in ep) == (server == "cans") and ep["percept_bearing"].shape == (n, 2, 6)
+    assert ("cmd_can_bearing" in ep) == ("cmd_rail_fixes" in ep) == (server == "cans") and ep["percept_bearing"].shape == (n, 2, 6)
     assert np.allclose(ep["percept_bearing"][:, 1], 3.0)
 
 
