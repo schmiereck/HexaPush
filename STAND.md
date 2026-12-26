@@ -17,16 +17,16 @@
 - **Wahrnehmung, Pose & Hardware:**
   - Vision-Encoder **`v18c@1`** + Schieber-Kopf **`v17sfyc`** / **`v17s`**, Richtungskopf **`b1@0`** (experimentell), **50-Hz-Gyro** auf dem Pi (`Adeept_RaspClaws FT55`) + `robot/planner/gyro_pose.py` (`--home-e3a gyro`; deutlich robuster als reine Bild-Pose, aber noch nicht fehlerfrei: z. B. `vd7` 7,3 % grob verirrte Schritte vor dem 8-Schritt-Filter, `vd9` Lauf 5 8,7 % vor 15°-Zweifelgrenze, `vd12` Lauf 1 bis 28 cm Drift an der Bande), Server-Paket-Fix (`be62695`).
   - Realistische Simulation `sim_s1_v7` inkl. `--real-eval`, `--real-slip`, `--real-capture`, `--cip-encoder`, `--rail-live`.
-  - **Laufende Studie (`NetResearch`):** `res_v1` (Bildauflösung `48` / `64` / `128` + unverzerrtes `48×48` auf 8.170 Live-Rohbildern).
+  - **Auflösung & Retina (`NetResearch 92c40e6`):** `r64`/`r128` widerlegt (48×48 bleibt); gleichmäßig verteilte `u48` schlagen die heutige Fovea in 4/4 neuen Seeds (`−21 %` gesamt, `−27 %` fern, Trefferquote fern `53 → 74 %`). Nachlauf `(a)` prüft `u64`/`u96` vs. `u48` in Sim; noch keine Änderung am Roboter.
 
 ---
 
 ## 2. Fünf verbindliche Architektur-Leitplanken (2026-12-26) [E]
 
-1. **Kamera zuerst, Gyro als Fusion (kein Ersatz):** Visuelle Eigenbewegung (`Δyaw` + Stillstand aus `frame[t-1] → frame[t]` über raum-unabhängigen Bildversatz / optischen Fluss an Hintergrund, Banden und Dosen — kein Hintergrund-Auswendiglernen) wird eine explizite Komponente. Jede Orientierungs-Abnahme wird **mit und ohne Gyro** gemessen.
+1. **Kamera zuerst, Gyro als Fusion (kein Ersatz):** Visuelle Eigenbewegung (`Δyaw` + Stillstand aus `frame[t-1] → frame[t]` über raum-unabhängigen Bildversatz / optischen Fluss an Hintergrund, Banden und Dosen — kein Hintergrund-Auswendiglernen) wird eine explizite Komponente. Jede Orientierungs-Abnahme wird **mit und ohne Gyro** gemessen. **Pflichtregel:** Alle neuen Live-Läufe immer mit `--raw-dir`.
 2. **Kein Decken-Babysitting (Balance LLM vs. Roboter):** Das LLM plant Aufgaben und sendet nur große Sprachbefehle (`GRAB`, `TRANSPORT`, `RELEASE`, `GO`, `FACE`, `ORIENT`). Festfahren, Stillstand und Selbst-Orientierung liegen **im Roboter**. Haupt-Abnahmemaß ist immer **„am Tor ohne Hilfe / ohne Decken-`pose`“**; die Deckenkamera ist Messgerät, nicht Dauer-GPS.
 3. **Schalter-Stopp & Konsolidierung:** Keine neuen dauerhaften „Standard-aus“-Schalter ohne Architektur-Review. Experiment-Schalter werden zeitnah entweder ins eine Standard-Profil übernommen oder wieder entfernt.
-4. **Stufe 4 (`obs_v2`) vor neuen Skript-Pflastern:** Fremddosen-Ausweichen, `avoid`, Banden-Befreiung (`rail_live`) und beliebige Zielpunkte (Ecken, neben Dosen) werden im **RL-Skill gelernt**, nicht als neue Sonderregeln in `CommandStack` nachgebaut.
+4. **Stufe 4 (`obs_v2`) vor neuen Skript-Pflastern:** Fremddosen-Ausweichen, `avoid`, Banden-Befreiung (`rail_live`) und beliebige Zielpunkte (Ecken, neben Dosen) werden im **RL-Skill gelernt**, nicht als neue Sonderregeln in `CommandStack` nachgebaut. **`obs_v2` bleibt retina-unabhängig** (nur metrische/semantische Eingaben).
 5. **Echter Klein-LLM-Test:** Die Sprachschnittstelle wird früh mit einem **echten kleinen LLM** (nicht nur Claude) gegen `robot/language` geprüft, bevor Stufe 5/6 zementiert wird.
 
 ---
@@ -40,9 +40,9 @@
 
 | Schritt | Ziel |
 |---|---|
-| **0. Festzurren** ✅ | Leitplanken, Rollen & Fahrplan in `ProveNet/wiki/20` + `HexaPush/STAND.md` + ACC-Abstimmung |
-| **1. `res_v1` (läuft)** | Auflösungs-Studie abschließen, schlankstes hinreichendes Bildformat wählen |
-| **2. Visuelle Eigenbewegung (`VO`)** | Raum-unabhängige `Δyaw` + Stillstand aus `frame[t-1] → frame[t]` → **Kamera-VO + Gyro-Fusion** (Abnahme *ohne* & *mit* Gyro) |
-| **3. Konsolidierung & Autonomie** | ~13 Schalter auf **ein** Standard-Profil eindampfen + interner `stuck`-Melder (Decken-Watchdog abbauen) |
-| **4. Stufe 4 (`obs_v2`-RL)** | Vertrag `obs_v2` (zufällige Zielpunkte inkl. Ecken/Banden, `avoid`, Toleranz) + Training auf `--rail-live` mit stabilem `VO/Gyro`-Rauschen |
+| **0. Festzurren** ✅ | Leitplanken, Rollen & Fahrplan in `ProveNet/wiki/20` + `HexaPush/STAND.md` + ACC-Abstimmung (3/3 bestätigt) |
+| **1. `res_v1` (Nachlauf `(a)`)** | `48×48` bleibt; `u48 > r48` (4/4 Seeds); Sim-Nachlauf `(a)` `u64`/`u96` vs. `u48`, danach `(b)` Live-Encoder vor etwaigem Wechsel `(c)` |
+| **2. Visuelle Eigenbewegung (`VO`)** | **2a (`TurnVO 9b69fee`) Vertrag abgenommen** (Gyro führt, VO ersetzt ohne Gyro & kontrolliert mit); **2b** seitlich ausgerichteter Stillstand (`0,89`); zuerst mitschreiben + Abnahme auf neuen `--raw-dir`-Läufen |
+| **3. Konsolidierung & Autonomie** | Schalterliste (`wiki/20` Abschn. 11) im Review freigegeben; Umsetzung nach Banden-Live-Serie + interner `stuck`-Melder |
+| **4. Stufe 4 (`obs_v2`-RL)** | Retina-unabhängiger Vertrag `obs_v2` (zufällige Zielpunkte inkl. Ecken/Banden, `avoid`, Toleranz) + Training auf `--rail-live` mit stabilem `VO/Gyro`-Rauschen (wartet nicht auf `(b)`) |
 | **5. Klein-LLM-Test & Live ohne Hilfe** | Erst Text-Trockentest mit kleinem LLM gegen `robot/language`, dann Live-Abnahme ohne Decken-`pose` im Normalbetrieb |
