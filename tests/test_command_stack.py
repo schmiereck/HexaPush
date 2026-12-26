@@ -266,6 +266,19 @@ def test_map_alone_is_no_grab():
     assert s.held is None and s.map_holds == 0
 
 
+@pytest.mark.parametrize("on, y, bits, want", [
+    (True, 0.10, 0b001, 0b000),         # 30 cm to the rail: the picture is wrong, forward is free
+    (True, 0.25, 0b000, 0b001),         # 15 cm: the nose is there
+    (True, 0.25, 0b110, 0b111),         # the other bits stay
+    (False, 0.10, 0b001, 0b001), (False, 0.25, 0b000, 0b000)])
+def test_wall_bit_from_the_own_map(on, y, bits, want):
+    m = Map((0.0, y, math.pi / 2), {0: (0.0, 0.35)})
+    s = CommandStack(SteerNet(), goal_commands(0), m, "planner", wall_map=on)
+    assert s.wall_bits(bits) == want
+    m.pose_valid = False
+    assert s.wall_bits(bits) == bits
+
+
 # -- turning: cable and hopeless search -----------------------------------------------------------------------------------
 class SearchNet(SteerNet):
     """Like the trained net: turns left while it does not know where the can is."""

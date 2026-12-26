@@ -146,3 +146,22 @@ def test_bearing_head_replaces_the_bearing_of_one_frame():
             q.observe(pos, vis)
     assert abs(helped.pose[1] - 0.15) < 0.03 < abs(plain.pose[1] - 0.15)
     assert abs(half.pose[1] - 0.15) > 0.03                  # one frame only
+
+
+def test_bearing_head_places_the_cans_and_keeps_the_distance():
+    """The position head puts red 40 deg too far left; the bearing head knows better, for one frame."""
+    pos, vis = np.zeros((6, 2)), np.zeros(6)
+    pos[0], vis[0] = 0.25 * np.array([math.cos(math.radians(40)), math.sin(math.radians(40))]), 1.0
+    q = GyroPose()
+    q.gyro(0.0)
+    q.bearing((float("nan"),) * 2, (-5.0, 80.0, float("nan"), 0.0))
+    q.observe(pos, vis)
+    want = 0.25 * np.array([math.cos(math.radians(-5)), math.sin(math.radians(-5))])
+    assert np.allclose(q.cans_world()[0], want, atol=1e-6) and list(q.cans_known()) == [True, False, False, False]
+    assert np.allclose(pos[0], 0.25 * np.array([math.cos(math.radians(40)), math.sin(math.radians(40))]))   # not changed for others
+    r = GyroPose()
+    for _ in range(2):
+        r.gyro(0.0)
+        r.bearing((float("nan"),) * 2)                      # goals only: the cans stay with the position head
+        r.observe(pos, vis)
+    assert np.allclose(r.cans_world()[0], pos[0], atol=1e-6)

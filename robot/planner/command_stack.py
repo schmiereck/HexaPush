@@ -49,7 +49,7 @@ from robot.target_memory import MOTION_TRAIN
 from .contracts import LOOK_HOME, LOOK_LEFT, LOOK_NONE, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, TURN_RIGHT, CaptureState, E3aState, Subgoal, to_body, wrap
 from .lost_alarm import LostAlarm
 from .orient import LAST, SIGMA, Turn
-from .rl_push import RL_ACT_DIM, RLPushStack, legal_action_mask
+from .rl_push import RL_ACT_DIM, RLPushStack, legal_action_mask, ray_wall_dists
 
 STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40}
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
@@ -61,6 +61,8 @@ SIDE_MAX_M = 0.095              # carried can further beside the middle of the b
 BLIND_TURN_DEG = 540.0         # turned this far in one direction without the target can in sight: it will not turn up (vd9_5: 1940 deg)
 UNWIND_DEG = 90.0              # cable twisted further than this: search and turn home the other way round
 HALF_TURN_DEG = 135.0          # on the way home: a turn at least this large may go either way
+WALL_BIT = 1                    # bit 0 of the safety bits: no forward and no arcs without a can in the pusher
+WALL_M = 0.20                   # wall_map: rail this close ahead of the robot centre (the nose ends at 0.175), as in the training
 MAP_HOLD_M = 0.10               # capture_map: the target can is on the own map this close to the pusher centre
 HINT_SIGMA = (0.03, 0.03, math.radians(5.0))        # a pose told from outside (overhead camera)
 
@@ -79,7 +81,7 @@ class CommandStack:
     def __init__(self, net, commands: list[str], pose_filter, origin: str, allow_small: bool = False,
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
                  max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None, side_steps: int = 0,
-                 capture_map: bool = False, cable_twist: float | None = None):
+                 capture_map: bool = False, cable_twist: float | None = None, wall_map: bool = False):
         if lost_alarm not in (None, "ask", "orient"):
             raise ValueError(f"lost_alarm: {lost_alarm}")
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
@@ -111,6 +113,10 @@ class CommandStack:
         # Remembering the grab for longer than the frame does not pay: a can that slipped out goes unnoticed (wiki/20).
         self.capture_map = bool(capture_map)
         self.map_holds = 0                  # frames in which only this rule said so
+        # "Wall near" from the own map instead of the picture. Live the picture bit is there in 4 % of the steps close to a
+        # rail and in 19 % of all others, the map 89 / 9 %; the net was trained with the exact one. Without it the shield
+        # forbids the last 5 cm to a can at the rail (vd11_2).
+        self.wall_map = bool(wall_map)
         self.still_steps = 0                # walking steps the pose memory was not told about: standstill at the board
         self._walk: tuple[int, float] | None = None         # last executed action, not yet told to the pose memory
         self._away = 0
@@ -168,6 +174,13 @@ class CommandStack:
     def step(self, pos, vis, pan: float, cs: CaptureState, tilt: float = 0.0, safety_bits: int = 0) -> int:
         self.observe(pos, vis, pan, tilt)
         return self.decide(pan, cs, safety_bits)
+
+    def wall_bits(self, safety_bits: int) -> int:
+        """The safety bits for this frame, after observe() and before decide() and the shield."""
+        if not self.wall_map or not self.pf.pose_valid:
+            return int(safety_bits)
+        near = float(ray_wall_dists(self.pf.pose)[0]) < WALL_M
+        return (int(safety_bits) & ~WALL_BIT) | (WALL_BIT if near else 0)
 
     def executed(self, a: int, cycles: float = 1.0) -> None:
         if 0 <= int(a) < RL_ACT_DIM:

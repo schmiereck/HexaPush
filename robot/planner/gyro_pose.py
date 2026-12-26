@@ -69,6 +69,7 @@ class GyroPose(RemotePose):
         self._next: float | None = None     # the one of the coming frame
         self._doubt = 0
         self._bearing = None                # goals A, B of the coming frame from the separate bearing head, deg
+        self._can_bearing = None            # the same for the four cans
         self.blind = 0                      # frames without a gyro value
 
     def gyro(self, angle_deg: float | None) -> None:
@@ -80,10 +81,23 @@ class GyroPose(RemotePose):
         """Gyro angle of the last frame (deg, left positive, not wrapped), None without a gyro."""
         return self._angle
 
-    def bearing(self, goals_deg) -> None:
+    def bearing(self, goals_deg, cans_deg=None) -> None:
         """Bearings of goals A and B (deg from the robot centre, left positive) in the coming frame from the separate bearing
-        head; None = take those of the position head. Whether a goal is seen at all still comes from vis."""
+        head; None = take those of the position head. Whether a goal is seen at all still comes from vis. cans_deg: the same
+        for the four cans on the map. Close by (14 to 27 cm) b1 is 4 to 5 deg off, the position head 11 deg (yellow 17) and
+        mostly to the left: the net then turns past the can again and again (vd10, vd11)."""
         self._bearing = None if goals_deg is None else [float(v) for v in goals_deg]
+        self._can_bearing = None if cans_deg is None else [math.radians(float(v)) for v in cans_deg]
+
+    def _turned_cans(self, pos):
+        """pos with the cans in the direction of the bearing head; distances stay."""
+        if self._can_bearing is None or pos is None:
+            return pos
+        pos = np.array(pos, float)
+        for k, b in enumerate(self._can_bearing):
+            if math.isfinite(b):
+                pos[k, :2] = math.hypot(pos[k, 0], pos[k, 1]) * np.array([math.cos(b), math.sin(b)])
+        return pos
 
     def standing(self, angle_deg: float | None) -> None:
         """The pose just given was measured now, not at the last frame: forget what the legs turned since then."""
@@ -156,8 +170,8 @@ class GyroPose(RemotePose):
                 if self._doubt >= self.p.doubt:
                     self.cov = self.cov + np.diag([0.15 ** 2, 0.15 ** 2, math.radians(self.p.doubt_deg) ** 2])
                     self._doubt = 0
-        self._bearing = None
-        super().observe(pos, vis, pan, tilt)
+        super().observe(self._turned_cans(pos), vis, pan, tilt)
+        self._bearing = self._can_bearing = None
 
 
 __all__ = ["GyroPose", "GyroPoseParams"]

@@ -694,7 +694,8 @@ class _Stack:
                                           lost_alarm="orient" if "_alarm" in self.variant else None,
                                           side_steps=12 if "_side" in self.variant else 0,
                                           capture_map="_map" in self.variant,
-                                          cable_twist=0.0 if "_unwind" in self.variant else None)
+                                          cable_twist=0.0 if "_unwind" in self.variant else None,
+                                          wall_map="_wmap" in self.variant)
             else:
                 self.stack = RLPushStack(rl_net, self.task, pf, fix_pan_max_deg=pan_eff, look_head=headlook)
             ex = self.stack.expert
@@ -730,7 +731,7 @@ class _Stack:
             if getattr(rd, "Bh", None) is not None:
                 b, _ = rd.bearing(obs["fovea_rgb"][None], obs["periph_rgb"][None],
                                   np.array([[obs["head_pan_deg"], obs["head_tilt_deg"]]], np.float32))
-                self.stack.pf.bearing(b[0, 4:6])
+                self.stack.pf.bearing(b[0, 4:6], b[0, :4] if "_canb" in self.variant else None)
         tc = int(getattr(self.stack.expert, "tc", self.task // 2))
         if self.real_capture:
             from robot.live_fsm import capture_vote, head_votes_fire
@@ -782,7 +783,12 @@ class _Stack:
             cs = CaptureState(pixel_target_in_pusher=bool(cip[tc]), pixel_any_in_pusher=bool(cip.any()))
         from robot.planner.command_stack import CommandStack
         from robot.planner.rl_push import RLPushStack
-        if isinstance(self.stack, (RLPushStack, CommandStack)):
+        if isinstance(self.stack, CommandStack):
+            pan = float(obs["head_pan_deg"])
+            self.stack.observe(pos, vis, pan, float(obs["head_tilt_deg"]))
+            obs["safety_bits"] = self.stack.wall_bits(obs["safety_bits"])       # the shield in run_episode reads it too
+            return self.stack.decide(pan, cs, int(obs["safety_bits"]))
+        if isinstance(self.stack, RLPushStack):
             return self.stack.step(pos, vis, float(obs["head_pan_deg"]), cs, float(obs["head_tilt_deg"]),
                                    safety_bits=int(obs["safety_bits"]))
         return self.stack.step(pos, vis, float(obs["head_pan_deg"]), cs, float(obs["head_tilt_deg"]))

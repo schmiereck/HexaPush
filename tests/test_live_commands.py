@@ -219,6 +219,21 @@ def test_status_tells_the_action_and_the_gyro_angle(live, port, monkeypatch):
     assert len(run) > 5 and all(L.ACTION_NAMES[int(ep["action_id"][s])] == name for s, name in run.items())
 
 
+@pytest.mark.parametrize("on", [False, True])
+def test_wall_bit_of_the_picture_or_of_the_map(live, monkeypatch, on):
+    """The picture always says "wall": without the map the robot may never walk forward."""
+    from sim.safety_detector import SafetyTrackerV2
+    old = SafetyTrackerV2.update
+    monkeypatch.setattr(SafetyTrackerV2, "update", lambda self, *a, **k: (lambda sb, d: ((sb | 1) & ~4, d))(*old(self, *a, **k)))
+    ep, _ = live("--commands", *["--wall-map"] * on)
+    assert (FORWARD in ep["action_id"]) == on and (ep["safety_bits"] & 1).all() != on
+    assert ("cmd_wall_picture" in ep) == on
+    if on:
+        assert ep["cmd_wall_picture"].all() and len(ep["cmd_wall_picture"]) == len(ep["action_id"])
+    with pytest.raises(SystemExit):
+        live("--wall-map")
+
+
 def test_own_first_commands(live):
     ep, _ = live("--commands", "--command", "<ORIENT _ _ _>")
     assert list(ep["cmd_texts"]) == ["<ORIENT _ _ _>"] and TURN_LEFT in ep["action_id"] and FORWARD not in ep["action_id"]
@@ -312,7 +327,7 @@ def test_pose_with_the_gyro_of_the_robot(live, port, monkeypatch, new_software):
     assert abs(yaw[0]) < 0.01
 
 
-@pytest.mark.parametrize("server", ["new", "old", "off"])
+@pytest.mark.parametrize("server", ["new", "cans", "old", "off"])
 def test_bearing_head(live, monkeypatch, server):
     """Goal A straight ahead for the position head, 10 deg to the left for the bearing head."""
     class Robot:
@@ -324,7 +339,7 @@ def test_bearing_head(live, monkeypatch, server):
     def call(conn, head, arrays=None, old=L._call):
         h, a = old(conn, head, arrays)
         loads.extend([head.get("bearing")] if head["op"] == "hexa_load" else [])
-        if head["op"] == "hexa_percept" and server == "new":
+        if head["op"] == "hexa_percept" and server in ("new", "cans"):
             a = dict(a, bear_deg=np.full((1, 6), 10.0, np.float32), bear_sd_deg=np.full((1, 6), 3.0, np.float32))
         return h, a
     monkeypatch.setattr(L, "_call", call)
@@ -332,8 +347,9 @@ def test_bearing_head(live, monkeypatch, server):
     monkeypatch.setattr(Bridge, "capture_rgb", lambda self: (time.sleep(0.03), np.full((480, 640, 3), 90, np.uint8))[1:] + (0.0,))
     got = []
     from robot.planner.gyro_pose import GyroPose
-    monkeypatch.setattr(GyroPose, "bearing", lambda self, b: got.append(list(b)))
+    monkeypatch.setattr(GyroPose, "bearing", lambda self, b, cans=None: got.append((list(b), cans if cans is None else list(cans))))
     args = ["--commands", "--home-e3a", "gyro", "--gyro-still", "0.5"] + ["--bearing-head", "b1@0"] * (server != "off")
+    args += ["--can-bearing"] * (server == "cans")
     if server == "old":
         with pytest.raises(SystemExit, match="policy_server"):
             live(*args)
@@ -343,7 +359,8 @@ def test_bearing_head(live, monkeypatch, server):
         assert loads == [None] and not got and "percept_bearing" not in ep
         return
     n = len(ep["action_id"])
-    assert loads == ["b1@0"] and got[0] == [10.0, 10.0] and ep["percept_bearing"].shape == (n, 2, 6)
+    assert loads == ["b1@0"] and got[0] == ([10.0, 10.0], [10.0] * 4 if server == "cans" else None)
+    assert ("cmd_can_bearing" in ep) == (server == "cans") and ep["percept_bearing"].shape == (n, 2, 6)
     assert np.allclose(ep["percept_bearing"][:, 1], 3.0)
 
 
