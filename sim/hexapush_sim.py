@@ -42,6 +42,12 @@ CAN_RGB = ((0.80, 0.12, 0.10), (0.15, 0.62, 0.20), (0.12, 0.25, 0.80), (0.92, 0.
 # Kamerabildern im Schieber; can_real_rgb_p mischt sie je Dose mit CAN_RGB (Benchmark-Szenen bleiben bei CAN_RGB)
 CAN_REAL_RGB = ((0.80, 0.14, 0.10), (0.52, 0.86, 0.52), (0.06, 0.62, 0.86), (0.86, 0.70, 0.18))
 GOAL_W, GOAL_H = 0.21, 0.15
+# Live, Deckenkamera, 3700 Vorwaertsschritte aus ueber 100 Laeufen auf eine Bande zu (mehr als 30 Grad): Abstand der Koerpermitte
+# zur Bande (m) -> Anteil der Schritte, in denen er steht (kurze Bande, Seitenbande). ProveNet wiki/20, 2026-12-26.
+RAIL_GAP = (0.12, 0.155, 0.185, 0.22, 0.27)
+RAIL_STAND = ((0.91, 0.62, 0.26, 0.09, 0.05), (0.71, 0.41, 0.17, 0.05, 0.05))
+RAIL_NEAR_M = 0.28
+RAIL_TURN_BACK_M = 0.0033               # je Drehschritt mit einer Bande naeher als 26 cm vor ihm (1080 Abschnitte, 88 Laeufe)
 GOALS_XY = np.array([[-TABLE_X, 0.0], [TABLE_X, 0.0]], dtype=np.float32)
 
 # Schrittweiten je Aktion (SPEC 3): (vor m, links m, Gier Grad) im Roboterrahmen
@@ -175,6 +181,8 @@ class Randomization:
                                          # Vignette, Rauschen, JPEG (eigener Zufallsstrom, Dynamik unveraendert)
     contact_slip: bool = False           # sim_s1_v7: realer Schiebe- und Banden-Schlupf (NetResearch 884c3c1
                                          # hexa_push_motion.json: ARC mit Dose 25-51% Stall, Bande 50-98% Stall + Drift)
+    rail_live: bool = False              # an der Bande wie live gemessen: Vorwaerts bleibt haeufiger stehen, Drehen davor
+                                         # schiebt den Roboter zurueck (RAIL_STAND, RAIL_TURN_BACK_M)
     friction: tuple[float, float] = (0.25, 0.7)
     can_mass: tuple[float, float] = (0.04, 0.20)
     slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
@@ -1008,7 +1016,12 @@ class HexaPushSim:
         left = mu[1] + bias[1] + ph * pend_y + float(v.normal(0.0, sd_y_in))
         yaw_deg = mu[2] + bias[2] + ph * pend_yaw + float(v.normal(0.0, sd_yaw_in))
         if self.cfg.rand.contact_slip:
+            free = fwd
             fwd, left, yaw_deg = self._apply_contact_slip(a, x, y, yaw, fwd, left, yaw_deg)
+        else:
+            free = fwd
+        if self.cfg.rand.rail_live:
+            fwd = self._rail_live(a, x, y, yaw, fwd, free)
         c, s = math.cos(yaw), math.sin(yaw)
         goal = np.array([x + c * fwd - s * left, y + s * fwd + c * left, yaw + math.radians(yaw_deg)])
         ramp = int(n * 0.75)
@@ -1030,6 +1043,21 @@ class HexaPushSim:
                 self._cam_roll_step = prev_roll + 1.4 * sway
                 on_substep(i + 1, n)
         self._cam_roll_step = prev_roll
+
+    def _rail_live(self, a: int, x: float, y: float, yaw: float, fwd: float, free: float) -> float:
+        """Way forward with a rail ahead as measured live; free: the way without any slip. Elsewhere fwd stays."""
+        ahead = [(TABLE_X - abs(x), math.cos(yaw) * math.copysign(1.0, x)), (TABLE_Y - abs(y), math.sin(yaw) * math.copysign(1.0, y))]
+        near = [(gap, i) for i, (gap, face) in enumerate(ahead) if face > 0.5 and gap < RAIL_NEAR_M]
+        if not near:
+            return fwd
+        gap, i = min(near)
+        if a in (3, 4, 7, 8):
+            return fwd - (RAIL_TURN_BACK_M if gap < 0.26 else 0.0)
+        if a not in (1, 5, 6):
+            return fwd
+        if self.v7_rng.random() < float(np.interp(gap, RAIL_GAP, RAIL_STAND[i])):
+            return free * float(self.v7_rng.uniform(-0.05, 0.15))
+        return free * float(self.v7_rng.uniform(0.5, 1.0))
 
     def _apply_contact_slip(
         self, a: int, x: float, y: float, yaw: float, fwd: float, left: float, yaw_deg: float

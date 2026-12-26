@@ -266,3 +266,24 @@ def test_v7_contact_slip_stalls_at_rail_and_drags_arc_while_carrying():
         return float(np.mean(vals))
 
     assert _mean_arc_carry(True) < _mean_arc_carry(False) * 0.75
+
+
+def test_rail_live_pushes_the_turning_robot_back():
+    """Turning in front of a rail: about 3 mm back per step as measured live; in the open and without the option it stays."""
+    from sim.hexapush_sim import Randomization
+
+    def back(live, y, yaw=math.pi / 2):
+        sim = HexaPushSim(SimConfig(max_steps=10**6, spec="sim_s1_v7", rand=Randomization(rail_live=live), render=False), seed=5)
+        sim.reset(task_id=0)
+        way = 0.0
+        for k in range(60):
+            sim.set_robot_pose(0.4, y, yaw)
+            sim.step(3 if k % 2 else 4)
+            way += math.copysign(1.0, math.sin(yaw)) * (y - sim.robot_pose()[1]) / 60
+        sim.close()
+        return way
+
+    plain = back(False, 0.2)
+    assert back(True, 0.2) - plain == pytest.approx(0.0033, abs=0.0008)
+    assert back(True, -0.2, -math.pi / 2) - back(False, -0.2, -math.pi / 2) == pytest.approx(0.0033, abs=0.0008)
+    assert back(True, 0.0) == pytest.approx(back(False, 0.0), abs=1e-9)

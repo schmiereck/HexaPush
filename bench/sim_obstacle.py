@@ -827,11 +827,12 @@ def run_episode(job):
     real_slip = len(job) > 11 and bool(job[11])
     real_capture = len(job) > 12 and bool(job[12])
     foreign_goes_on = len(job) > 13 and bool(job[13])
+    rail_live = len(job) > 14 and bool(job[14])
     sc = make_scene(family, seed, e)
     rand = Randomization(
         can_bands_p=0.0, can_rubber_p=1.0, can_real_rgb_p=1.0, can_light_lid_p=0.0, can_rim_p=0.9,
-        goal_look_p=0.0, env_preset="real_lab", camera_look=True, contact_slip=real_slip,
-    ) if real_eval else Randomization(contact_slip=real_slip)
+        goal_look_p=0.0, env_preset="real_lab", camera_look=True, contact_slip=real_slip, rail_live=rail_live,
+    ) if real_eval else Randomization(contact_slip=real_slip, rail_live=rail_live)
     sim = HexaPushSim(SimConfig(max_steps=100_000, spec=spec, rand=rand), seed=seed * 100_000 + 50_000 + e)
     obs = setup(sim, sc)
     if real_capture:
@@ -1173,7 +1174,8 @@ def evaluate(a):
                 cap = pl if fam in CAPTURE_FAMILIES else None
                 home = pl if fam in (HOME_FAMILIES + FULL_FAMILIES) else None
                 jobs = [(fam, a.scene_seed, e, cap, home, a.steps, a.home_steps, a.spec, a.can_guard, a.real_eval,
-                         full_steps, real_slip, real_capture, getattr(a, "foreign_goes_on", False))
+                         full_steps, real_slip, real_capture, getattr(a, "foreign_goes_on", False),
+                         getattr(a, "rail_live", False))
                         for e in ep_ids]
                 rows = _pool_map(pool, _run_job, jobs)
                 s = summarize(fam, rows)
@@ -1182,6 +1184,7 @@ def evaluate(a):
                             "encoder": a.encoder, "bearing": getattr(a, "bearing", None),
                             "cip_encoder": getattr(a, "cip_encoder", None),
                             "foreign_goes_on": bool(getattr(a, "foreign_goes_on", False)),
+                            "rail_live": bool(getattr(a, "rail_live", False)),
                             "scene_seed": a.scene_seed, "steps": a.steps,
                             "home_steps": a.home_steps, "sim": a.spec, "can_guard": a.can_guard, "summary": s,
                             "episodes": rows})
@@ -1201,6 +1204,8 @@ def main(argv=None):
     ap.add_argument("--home-players", nargs="+", default=[f"fsm:{HEXAPUSH / 'exports' / 'hexapush_home_h3bc3.npz'}"],
                     help="homing/full_trip players (h0 or stack[gt][_h1|_b1|_b1u])")
     ap.add_argument("--encoder", default="v8live")
+    ap.add_argument("--rail-live", action="store_true",
+                    help="an der Bande bewegt sich der Roboter wie live gemessen (steht oefter, rutscht beim Drehen zurueck)")
     ap.add_argument("--foreign-goes-on", action="store_true",
                     help="push_goal / push_cross: go on when another can rolls into a goal, as live; without it the sim stops")
     ap.add_argument("--bearing", default=None,
