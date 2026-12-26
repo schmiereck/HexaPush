@@ -12,10 +12,10 @@
   - Herkunftsregel (`human` vs. `llm`): Kein Mikromanagement durch Kleinbefehle vor `GRAB`/`TRANSPORT`.
 - **RL-Push-Skill (`obs_v1` — erster gelernter Planer-Skill, Stand 2026-12-22):**
   - **`ppo_e6_s0.npz`** (reines NumPy in `robot/planner/rl_push.py`, bit-identisch zu PyTorch `< 1e-5`, kein `torch` im Live-Prozess nötig).
-  - Läuft über `E0` (`safety_v2.8`, formal bewiesen) und lieferte in den Serien `vh10`–`vd13` regelmäßig 3–4 von 4 Dosen über den ganzen Tisch.
+  - Läuft über `E0` (`safety_v2.8`, formal bewiesen) und lieferte in den Serien `vh10`–`vd13` **mit externer Hilfe** regelmäßig 3–4 von 4 Dosen über den ganzen Tisch (**ohne Hilfe** z. B. `vd5` 1/4, `vd6` 1/4, `vd12` 3/4, `vd13` 3/4).
   - **Noch offen (Stufe 4):** Nur auf die zwei Tore A/B trainiert, `avoid` noch ohne Wirkung, Fremddosen werden teils noch verschoben, kein Training auf `rail_live`.
 - **Wahrnehmung, Pose & Hardware:**
-  - Vision-Encoder **`v18c@1`** + Schieber-Kopf **`v17sfyc`** / **`v17s`**, Richtungskopf **`b1@0`** (experimentell), **50-Hz-Gyro** auf dem Pi (`Adeept_RaspClaws FT55`) + `robot/planner/gyro_pose.py` (`--home-e3a gyro`, 0 % stark verirrte Schritte in `vd6`–`vd13`), Server-Paket-Fix (`be62695`).
+  - Vision-Encoder **`v18c@1`** + Schieber-Kopf **`v17sfyc`** / **`v17s`**, Richtungskopf **`b1@0`** (experimentell), **50-Hz-Gyro** auf dem Pi (`Adeept_RaspClaws FT55`) + `robot/planner/gyro_pose.py` (`--home-e3a gyro`; deutlich robuster als reine Bild-Pose, aber noch nicht fehlerfrei: z. B. `vd7` 7,3 % grob verirrte Schritte vor dem 8-Schritt-Filter, `vd9` Lauf 5 8,7 % vor 15°-Zweifelgrenze, `vd12` Lauf 1 bis 28 cm Drift an der Bande), Server-Paket-Fix (`be62695`).
   - Realistische Simulation `sim_s1_v7` inkl. `--real-eval`, `--real-slip`, `--real-capture`, `--cip-encoder`, `--rail-live`.
   - **Laufende Studie (`NetResearch`):** `res_v1` (Bildauflösung `48` / `64` / `128` + unverzerrtes `48×48` auf 8.170 Live-Rohbildern).
 
