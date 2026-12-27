@@ -42,10 +42,13 @@ def label(name: str, args) -> str:
     return name + ("" if args.home_e3a == base else f"/{args.home_e3a}") + "".join(f" {x}" for x in diff)
 
 
-def goal_bearing_carrying(name: str | None, bearing_head: str | None) -> float:
-    """Factor on the goal bearing while a can is carried. It belongs to one bearing head and never applies to another."""
-    c = load(name).get("goal_bearing_carrying") if name else None
-    return float(c["factor"]) if c and c["head"] == bearing_head else 1.0
+def stack_params(name: str | None, bearing_head: str | None) -> dict:
+    """CommandStack settings that stand in the profile only, without a switch. The factor on the goal bearing while a can is
+    carried belongs to one bearing head and never applies to another."""
+    p = load(name) if name else {}
+    c = p.get("goal_bearing_carrying")
+    return {"goal_bearing_carrying": float(c["factor"]) if c and c["head"] == bearing_head else 1.0,
+            "beside_fails_m": p.get("beside_fails_m")}
 
 
 def capture_params(d: dict):

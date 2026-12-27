@@ -235,6 +235,21 @@ def test_can_beside_the_board_is_pushed_on_for_a_few_steps(side, y, extra):
     assert all(v == (pytest.approx(y, abs=1e-3)) for _, v in s.side_log) and transport >= extra
 
 
+@pytest.mark.parametrize("fails_at, y, failed", [(0.105, 0.12, "unreachable"), (0.105, 0.10, None), (None, 0.12, None)])
+def test_can_that_stays_beside_the_board_is_not_done(fails_at, y, failed):
+    m = Map((0.55, y, 0.0), {0: (0.685, y)})
+    s = CommandStack(SteerNet(), goal_commands(1), m, "planner", side_steps=12, beside_fails_m=fails_at)
+    cs, pos, vis = CaptureState(pixel_target_in_pusher=True), np.zeros((6, 2)), np.zeros(6)
+    pos[5], vis[5] = (0.22, -y), 1.0
+    while s.failed is None and (s.order is None or s.order.action != "RELEASE"):
+        assert s.t < 40
+        s.step(pos, vis, 0.0, cs)
+        s._walk = None
+        s.range.add(pos, vis, 0.0, FORWARD)
+    assert s.failed == failed and len(s.side_log) == 12
+    assert s.held == 0 and sum("DONE" in text for _, text in s.log) == (1 if failed else 2)
+
+
 def test_side_check_starts_anew_with_the_next_transport():
     s = CommandStack(SteerNet(), goal_commands(1), Map((0.55, 0.12, 0.0), {0: (0.685, 0.12)}), "planner", side_steps=2)
     st = s.rl.state(0.0, np.zeros(6), np.zeros((6, 2)))

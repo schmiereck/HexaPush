@@ -345,9 +345,9 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_sca
     _W["cip_encoder"] = cip_encoder
     from robot.capture import CaptureParams
     if profile:
-        from robot.profile import capture_params, goal_bearing_carrying, live_defaults
+        from robot.profile import capture_params, live_defaults, stack_params
         _W["capture"] = capture_params(live_defaults(profile))
-        _W["goal_bearing_carrying"] = goal_bearing_carrying(profile, bearing)
+        _W["stack_params"] = stack_params(profile, bearing)
     else:       # before the profile: gate for yellow only, no strong pixel bit
         _W["capture"] = CaptureParams(pixel_gate=float(capture_pixel_gate), gate_colors=(3,), head_needs_pixel=True,
                                       head_votes=int(capture_head_votes))
@@ -704,7 +704,7 @@ class _Stack:
                                           capture_map="_map" in self.variant,
                                           cable_twist=0.0 if "_unwind" in self.variant else None,
                                           wall_map="_wmap" in self.variant,
-                                          goal_bearing_carrying=_W.get("goal_bearing_carrying", 1.0))
+                                          **_W.get("stack_params", {}))
             else:
                 self.stack = RLPushStack(rl_net, self.task, pf, fix_pan_max_deg=pan_eff, look_head=headlook)
             ex = self.stack.expert

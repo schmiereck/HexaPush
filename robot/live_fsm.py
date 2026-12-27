@@ -44,7 +44,7 @@ from robot.planner.contracts import CaptureState
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.capture import CaptureVote
 from robot.picture_watch import PictureWatch
-from robot.profile import capture_params, goal_bearing_carrying, label as profile_label, live_defaults
+from robot.profile import capture_params, label as profile_label, live_defaults, stack_params
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
 from sim.retina import extract_retina_v1
@@ -350,7 +350,7 @@ def main() -> None:
         lost_alarm=None if args.lost_alarm is None else "ask" if args.command_port else "orient",
         side_steps=int(args.side_steps), capture_map=bool(args.capture_map),
         cable_twist=args.cable_twist, wall_map=bool(args.wall_map),
-        goal_bearing_carrying=goal_bearing_carrying(args.profile, args.bearing_head),
+        **stack_params(args.profile, args.bearing_head),
     )
     print("[live_fsm] Befehle:\n  " + "\n  ".join(stack.commands), flush=True)
     print(f"[live_fsm] RL-Push-Skill geladen: {args.rl_weights} ({rl_meta.get('obs_version', 'obs_v1')})", flush=True)

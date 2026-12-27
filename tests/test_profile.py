@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from robot.capture import CaptureParams, CaptureVote, capture_vote, head_votes_fire, pixel_strong_fires
-from robot.profile import ROOT, capture_params, goal_bearing_carrying, label, live_defaults, load, sim_player
+from robot.profile import ROOT, capture_params, label, live_defaults, load, sim_player, stack_params
 
 
 def test_every_profile_file_is_a_live_fsm_setting():
@@ -38,12 +38,14 @@ def test_bench_player_of_the_profile():
     assert sim_player(live_defaults("robot_v1")) == "stack_gyro_headlook_rl_cmd_side_map_unwind_canb_wmap_railp"
 
 
-def test_goal_bearing_factor_belongs_to_one_head():
-    assert load("robot_v2")["live"] == load("robot_v1")["live"]
-    assert goal_bearing_carrying("robot_v2", "b1@0") == 1.27
-    assert goal_bearing_carrying("robot_v2", "b2@0") == goal_bearing_carrying("robot_v2", None) == 1.0
-    assert goal_bearing_carrying("robot_v1", "b1@0") == goal_bearing_carrying(None, "b1@0") == 1.0
+def test_values_without_a_switch():
+    def factor(name, head):
+        return stack_params(name, head)["goal_bearing_carrying"]
+    assert load("robot_v3")["live"] == load("robot_v2")["live"] == load("robot_v1")["live"]
+    assert factor("robot_v2", "b1@0") == factor("robot_v3", "b1@0") == 1.27
+    assert factor("robot_v2", "b2@0") == factor("robot_v2", None) == factor("robot_v1", "b1@0") == factor(None, "b1@0") == 1.0
     assert live_defaults("robot_v2", "h1")["bearing_head"] is None          # h1 takes no bearing head, so no factor
+    assert [stack_params(p, None)["beside_fails_m"] for p in ("robot_v1", "robot_v2", "robot_v3", None)] == [None, None, 0.105, None]
 
 
 def old_inline(steps, p, thr):

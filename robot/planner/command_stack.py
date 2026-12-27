@@ -82,7 +82,7 @@ class CommandStack:
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
                  max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None, side_steps: int = 0,
                  capture_map: bool = False, cable_twist: float | None = None, wall_map: bool = False,
-                 goal_bearing_carrying: float = 1.0):
+                 goal_bearing_carrying: float = 1.0, beside_fails_m: float | None = None):
         if lost_alarm not in (None, "ask", "orient"):
             raise ValueError(f"lost_alarm: {lost_alarm}")
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
@@ -122,6 +122,9 @@ class CommandStack:
         # runs before vd14), 1.08 without a can. The robot then believes itself too far in the middle in front of the board and
         # reports DONE beside it (5 of 14 in vd14 and vd15). From the profile, only for that head.
         self.goal_bearing_carrying = float(goal_bearing_carrying)
+        # All side steps spent and the can still further beside the middle of the board than this: FAILED unreachable. Without it
+        # the robot says DONE although it knows better (vd16e_1: 15.5 cm, believed 15.7). From the profile, None = off.
+        self.beside_fails_m = beside_fails_m
         self.still_steps = 0                # walking steps the pose memory was not told about: standstill at the board
         self._walk: tuple[int, float] | None = None         # last executed action, not yet told to the pose memory
         self._away = 0
@@ -456,7 +459,7 @@ class CommandStack:
             if self._to_goal(o):
                 done = cs.pixel_target_in_pusher and self.range.arrived(done) and not self._beside(st)
             if done:
-                return None
+                return "unreachable" if self._to_goal(o) and self._stuck_beside(st) else None
         if o.action == "TRANSPORT" and self._is_lost(st, cs):
             return "lost"
         if o.action in ("GRAB", "TRANSPORT") and self._blind[1] - self._blind[0] >= BLIND_TURN_DEG:
@@ -471,6 +474,10 @@ class CommandStack:
         self._side += 1
         self.side_log.append((self.t, round(float(y), 3)))
         return True
+
+    def _stuck_beside(self, st: E3aState) -> bool:
+        return (self.beside_fails_m is not None and 0 < self.side_steps <= self._side and st.pose_valid
+                and abs(body_thing("gripper", st.pose_xy_yaw).xy[1]) > self.beside_fails_m)
 
     def _is_lost(self, st: E3aState, cs: CaptureState) -> bool:
         k = self.held
