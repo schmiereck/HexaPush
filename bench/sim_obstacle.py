@@ -76,6 +76,9 @@ FULL_FAMILIES = ("full_trip", "push_goal", "push_cross")
 ALL_FAMILIES = FAMILIES + FULL_FAMILIES
 STOP, FORWARD, BACKWARD = 0, 1, 2
 LOCOMOTION = range(1, 9)
+# Live the bearing head b1@0 reports the goals too far ahead with a can in the pusher (reported / true 0.79 before vd14, 0.72 in
+# vd14 and vd15); on simulated pictures it does not. So the bench puts the error in (ProveNet wiki/20 section 11).
+CARRY_BEARING_ERROR = {"b1@0": 0.75}
 TOL_CM, TOL_DEG = 10.0, 15.0
 PUSHER_X = 0.13                 # can centre in the pusher, robot frame (pusher 0.085-0.175 m)
 # colliding robot geometry in the robot frame (sim build_scene): rectangles (half x, half y) and the pusher wires
@@ -333,6 +336,7 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_sca
         _W["reader"] = None
     if bearing:                                        # separate bearing head for the goals, used by _gyro players only
         _W["reader"].load_bearing(bearing, encoder)
+    _W["bearing_error"] = CARRY_BEARING_ERROR.get(bearing, 1.0)
     if cip_encoder and cip_encoder != encoder:
         _W["cip_reader"] = Reader(cip_encoder, seed, pan_map=pan_map) if "pan_map" in sig else Reader(cip_encoder, seed)
     else:
@@ -341,8 +345,9 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_sca
     _W["cip_encoder"] = cip_encoder
     from robot.capture import CaptureParams
     if profile:
-        from robot.profile import capture_params, live_defaults
+        from robot.profile import capture_params, goal_bearing_carrying, live_defaults
         _W["capture"] = capture_params(live_defaults(profile))
+        _W["goal_bearing_carrying"] = goal_bearing_carrying(profile, bearing)
     else:       # before the profile: gate for yellow only, no strong pixel bit
         _W["capture"] = CaptureParams(pixel_gate=float(capture_pixel_gate), gate_colors=(3,), head_needs_pixel=True,
                                       head_votes=int(capture_head_votes))
@@ -698,7 +703,8 @@ class _Stack:
                                           side_steps=12 if "_side" in self.variant else 0,
                                           capture_map="_map" in self.variant,
                                           cable_twist=0.0 if "_unwind" in self.variant else None,
-                                          wall_map="_wmap" in self.variant)
+                                          wall_map="_wmap" in self.variant,
+                                          goal_bearing_carrying=_W.get("goal_bearing_carrying", 1.0))
             else:
                 self.stack = RLPushStack(rl_net, self.task, pf, fix_pan_max_deg=pan_eff, look_head=headlook)
             ex = self.stack.expert
@@ -733,7 +739,8 @@ class _Stack:
             if getattr(rd, "Bh", None) is not None:
                 b, _ = rd.bearing(obs["fovea_rgb"][None], obs["periph_rgb"][None],
                                   np.array([[obs["head_pan_deg"], obs["head_tilt_deg"]]], np.float32))
-                self.stack.pf.bearing(b[0, 4:6], b[0, :4] if "_canb" in self.variant else None)
+                err = _W["bearing_error"] if self.sim.can_in_pusher().any() else 1.0
+                self.stack.pf.bearing(b[0, 4:6] * err, b[0, :4] if "_canb" in self.variant else None)
         tc = int(getattr(self.stack.expert, "tc", self.task // 2))
         if self.real_capture:
             from netresearch.hexa_code import code_v0
@@ -1156,6 +1163,7 @@ def evaluate(a):
                 print(fam, pl, "can_guard" if a.can_guard else "", json.dumps(s), flush=True)
                 res.append({"kind": "sim_obstacle_eval", "bench": BENCH_VERSION, "family": fam, "player": pl,
                             "profile": getattr(a, "profile", None), "encoder": a.encoder, "bearing": getattr(a, "bearing", None),
+                            "carry_bearing_error": CARRY_BEARING_ERROR.get(getattr(a, "bearing", None), 1.0),
                             "cip_encoder": getattr(a, "cip_encoder", None),
                             "foreign_goes_on": bool(getattr(a, "foreign_goes_on", False)),
                             "rail_live": bool(getattr(a, "rail_live", False)),

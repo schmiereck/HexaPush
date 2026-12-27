@@ -81,7 +81,8 @@ class CommandStack:
     def __init__(self, net, commands: list[str], pose_filter, origin: str, allow_small: bool = False,
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
                  max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None, side_steps: int = 0,
-                 capture_map: bool = False, cable_twist: float | None = None, wall_map: bool = False):
+                 capture_map: bool = False, cable_twist: float | None = None, wall_map: bool = False,
+                 goal_bearing_carrying: float = 1.0):
         if lost_alarm not in (None, "ask", "orient"):
             raise ValueError(f"lost_alarm: {lost_alarm}")
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
@@ -117,6 +118,10 @@ class CommandStack:
         # rail and in 19 % of all others, the map 89 / 9 %; the net was trained with the exact one. Without it the shield
         # forbids the last 5 cm to a can at the rail (vd11_2).
         self.wall_map = bool(wall_map)
+        # With a can in the pusher the bearing head b1@0 reports the goals too far ahead: true / reported 1.27 (1.18-1.35, live
+        # runs before vd14), 1.08 without a can. The robot then believes itself too far in the middle in front of the board and
+        # reports DONE beside it (5 of 14 in vd14 and vd15). From the profile, only for that head.
+        self.goal_bearing_carrying = float(goal_bearing_carrying)
         self.still_steps = 0                # walking steps the pose memory was not told about: standstill at the board
         self._walk: tuple[int, float] | None = None         # last executed action, not yet told to the pose memory
         self._away = 0
@@ -169,6 +174,8 @@ class CommandStack:
 
     def observe(self, pos, vis, pan: float, tilt: float = 0.0) -> bool:
         self.settle(pos, vis, pan)
+        if hasattr(self.pf, "goal_factor"):
+            self.pf.goal_factor = 1.0 if self.held is None else self.goal_bearing_carrying
         return self.rl.observe(pos, vis, pan, tilt)
 
     def step(self, pos, vis, pan: float, cs: CaptureState, tilt: float = 0.0, safety_bits: int = 0) -> int:

@@ -42,6 +42,12 @@ def label(name: str, args) -> str:
     return name + ("" if args.home_e3a == base else f"/{args.home_e3a}") + "".join(f" {x}" for x in diff)
 
 
+def goal_bearing_carrying(name: str | None, bearing_head: str | None) -> float:
+    """Factor on the goal bearing while a can is carried. It belongs to one bearing head and never applies to another."""
+    c = load(name).get("goal_bearing_carrying") if name else None
+    return float(c["factor"]) if c and c["head"] == bearing_head else 1.0
+
+
 def capture_params(d: dict):
     from robot.capture import CaptureParams
     return CaptureParams(window=d["capture_window"], votes=d["capture_votes"],

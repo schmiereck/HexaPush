@@ -83,6 +83,7 @@ class GyroPose(RemotePose):
         self._doubt = 0
         self._bearing = None                # goals A, B of the coming frame from the separate bearing head, deg
         self._can_bearing = None            # the same for the four cans
+        self.goal_factor = 1.0              # on the goal bearing of that head, set by CommandStack for every frame
         self.blind = 0                      # frames without a gyro value
         self.rail_pose = bool(rail_pose)     # the two rules for the pose at the rails (GyroPoseParams)
         self.rail_fixes = 0                 # sightings that moved the pose
@@ -168,7 +169,7 @@ class GyroPose(RemotePose):
             return True
         b, sd = math.atan2(seen[1], seen[0]), p.bearing_sd_deg
         if self._bearing is not None and math.isfinite(self._bearing[g]):
-            b, sd = math.radians(self._bearing[g]), p.head_bearing_sd_deg
+            b, sd = math.radians(self._bearing[g] * self.goal_factor), p.head_bearing_sd_deg
         z = np.array([wrap(b - wrap(math.atan2(ey, ex) - self.pose[2])), d - r])
         H = np.array([[ey / r2, -ex / r2, -1.0], [-ex / r, -ey / r, 0.0]])
         R = np.diag([math.radians(sd) ** 2, (p.range_sd_m + p.range_rel * d) ** 2])

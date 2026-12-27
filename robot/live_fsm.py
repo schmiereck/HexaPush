@@ -58,7 +58,7 @@ from robot.planner.e3b_experts import EXPERT_NAMES, make_expert
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.capture import CaptureVote
 from robot.picture_watch import PictureWatch
-from robot.profile import capture_params, label as profile_label, live_defaults
+from robot.profile import capture_params, goal_bearing_carrying, label as profile_label, live_defaults
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
 from sim.retina import extract_retina_v1
@@ -614,6 +614,7 @@ def main() -> None:
                     lost_alarm=None if args.lost_alarm is None else "ask" if args.command_port else "orient",
                     side_steps=int(args.side_steps), capture_map=bool(args.capture_map),
                     cable_twist=args.cable_twist, wall_map=bool(args.wall_map),
+                    goal_bearing_carrying=goal_bearing_carrying(args.profile, args.bearing_head),
                 )
                 print("[live_fsm] Befehle:\n  " + "\n  ".join(stack.commands), flush=True)
             else:
@@ -1230,6 +1231,8 @@ def main() -> None:
             payload.update(cmd_side_steps=np.asarray(json.dumps(stack.side_log)))
         if args.wall_map:
             payload.update(cmd_wall_picture=np.asarray(wall_picture[:len(phases)], bool))
+        if stack.goal_bearing_carrying != 1.0:
+            payload.update(cmd_goal_bearing_carrying=np.asarray(stack.goal_bearing_carrying))
         if args.can_bearing:
             payload.update(cmd_can_bearing=np.asarray(True))
         if args.rail_pose:

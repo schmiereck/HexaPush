@@ -223,3 +223,22 @@ def test_turning_in_front_of_a_rail_pushes_the_robot_back(on, y, yaw, action, ba
         q.gyro(0.0)
         q.observe(*NONE)
     assert abs(y) - abs(q.pose[1]) == pytest.approx(back, abs=1e-6) and abs(q.pose[0]) < 1e-6
+
+
+def test_goal_bearing_factor_moves_the_robot_sideways_only_while_carrying():
+    from robot.planner.command_stack import CommandStack, goal_commands
+
+    def believed_y(held, factor):
+        q = GyroPose(yaw0=0.0)
+        s = CommandStack(None, goal_commands(5), q, origin="planner", goal_bearing_carrying=factor)
+        s.held = held
+        q.pose[:] = (0.50, 0.06, 0.0)
+        pos, vis = np.zeros((6, 2)), np.zeros(6)
+        pos[5], vis[5] = (0.25, 0.0), 1.0
+        for _ in range(6):
+            q.bearing([0.0, -20.0])                     # goal B 20 deg to the right: the robot stands left of the middle
+            s.observe(pos, vis, 0.0)
+        return float(q.pose[1])
+
+    assert believed_y(2, 1.27) > believed_y(2, 1.0) + 0.003
+    assert believed_y(None, 1.27) == believed_y(None, 1.0) == believed_y(2, 1.0)

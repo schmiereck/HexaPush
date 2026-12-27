@@ -9,7 +9,7 @@ import pytest
 
 from robot.capture import CaptureParams, CaptureVote
 from robot.live_fsm import capture_vote, head_votes_fire, pixel_strong_fires
-from robot.profile import ROOT, capture_params, label, live_defaults, load, sim_player
+from robot.profile import ROOT, capture_params, goal_bearing_carrying, label, live_defaults, load, sim_player
 
 
 def test_every_profile_file_is_a_live_fsm_setting():
@@ -37,6 +37,14 @@ def test_label_names_what_a_run_set_differently():
 
 def test_bench_player_of_the_profile():
     assert sim_player(live_defaults("robot_v1")) == "stack_gyro_headlook_rl_cmd_side_map_unwind_canb_wmap_railp"
+
+
+def test_goal_bearing_factor_belongs_to_one_head():
+    assert load("robot_v2")["live"] == load("robot_v1")["live"]
+    assert goal_bearing_carrying("robot_v2", "b1@0") == 1.27
+    assert goal_bearing_carrying("robot_v2", "b2@0") == goal_bearing_carrying("robot_v2", None) == 1.0
+    assert goal_bearing_carrying("robot_v1", "b1@0") == goal_bearing_carrying(None, "b1@0") == 1.0
+    assert live_defaults("robot_v2", "h1")["bearing_head"] is None          # h1 takes no bearing head, so no factor
 
 
 def old_inline(steps, p, thr):
