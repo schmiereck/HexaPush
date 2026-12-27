@@ -57,6 +57,7 @@ from robot.planner.contracts import CaptureState
 from robot.planner.e3b_experts import EXPERT_NAMES, make_expert
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.capture import CaptureVote
+from robot.picture_watch import PictureWatch
 from robot.profile import capture_params, label as profile_label, live_defaults
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
@@ -690,6 +691,7 @@ def main() -> None:
     prev_exec_gru = 13
     t0 = time.monotonic()
     gyro, gyro_angle = None, []             # gyro_angle: what the pose estimate got, None = no value
+    watch = PictureWatch() if args.commands else None       # writes down only, nothing reads it during the run
     gyro_step_t = []                        # when the picture of each step was asked for, same clock as gyro_log
     if args.gyro_log or args.home_e3a == "gyro":
         from robot.gyro_log import GyroLog
@@ -766,6 +768,8 @@ def main() -> None:
             if stack is not None and args.home_e3a == "gyro":
                 gyro_angle.append(gyro.angle(step_t0 - t0 - 0.1))        # 0.1 s: fits the overhead camera best (vg3)
                 stack.pf.gyro(gyro_angle[-1])
+            if watch is not None:
+                watch.step(rgb, fovea, pan_deg, tilt_deg, gyro_angle[-1] if gyro_angle else None)
             if stack is not None and server_e3a:
                 h_e3a, a_e3a = _call(conn, {"op": "hexa_e3a_step"},
                                      {"fov": arrs["fov"], "per": arrs["per"], "head": arrs["head"],
@@ -1236,6 +1240,8 @@ def main() -> None:
             payload.update(cmd_alarms=np.asarray(json.dumps(stack.alarms)), cmd_self_orients=np.asarray(int(stack.self_orients), np.int16))
         if link is not None:
             payload.update(cmd_follow_ups=np.asarray(json.dumps(stack.follow_ups)))
+    if watch is not None:
+        payload.update(watch.arrays(len(phases)))
     if gyro is not None:
         gyro_rows = gyro.stop()
         payload.update(gyro_log=gyro_rows, gyro_step_t=np.asarray(gyro_step_t[:len(phases)]))
