@@ -56,6 +56,8 @@ from robot.home_overhead import HomeOverhead
 from robot.planner.contracts import CaptureState
 from robot.planner.e3b_experts import EXPERT_NAMES, make_expert
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
+from robot.capture import CaptureVote
+from robot.profile import capture_params, label as profile_label, live_defaults
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
 from robot.s0_runner import RaspClawsHardwareBridge
 from sim.retina import extract_retina_v1
@@ -442,6 +444,13 @@ def main() -> None:
                          "Bild sein, ist es aber nicht; robot/planner/lost_alarm.py), meldet FAILED pose_unknown und wartet "
                          "SEC Sekunden auf eine Pose von aussen (--command-port). Kommt keine, orientiert er sich selbst "
                          "(ORIENT, hoechstens 2x je Lauf) und macht weiter. Standard: aus")
+    ap.add_argument("--profile", default=None, metavar="NAME",
+                    help="Einstellungen aus profiles/NAME.json (robot/profile.py), z. B. robot_v1; Werte auf der Zeile gehen vor (Ja-Nein-Schalter lassen sich so nur ein-, nicht ausschalten)")
+    pre, _ = ap.parse_known_args()
+    if pre.profile:
+        given = argparse.ArgumentParser(add_help=False)
+        given.add_argument("--home-e3a", default=None)
+        ap.set_defaults(**live_defaults(pre.profile, given.parse_known_args()[0].home_e3a))
     args = ap.parse_args()
     use_stack = bool(args.home_stack or args.full_stack)
     if args.rl_weights and not args.full_stack:
@@ -518,6 +527,7 @@ def main() -> None:
     px_hist: list[bool] = []   # ungegatetes Pixel-Bit fuer --capture-pixel-strong
     dist_hist: list[int] = []  # Code-Entfernungsfeld fuer --capture-pixel-strong-maxdist
     head_hist: list[bool] = []  # Kopf allein (ohne Pixel-Bit) fuer --capture-head-votes
+    vote = CaptureVote(capture_params(vars(args)))      # --full-stack
     capture_failed = False
     mirror_file = args.out_dir / "last_mirror.txt"
     if args.mirror == "alternate":
@@ -707,10 +717,7 @@ def main() -> None:
             if args.full_stack and stack is not None:
                 active_tc = int(stack.expert.tc)
                 if active_tc != prev_active_tc:
-                    cip_hist.clear()
-                    px_hist.clear()
-                    dist_hist.clear()
-                    head_hist.clear()
+                    vote.clear()
                     prev_active_tc = active_tc
                 if args.pixel_target_color:
                     tracker.target_can = active_tc
@@ -816,42 +823,8 @@ def main() -> None:
                 # Use the same tracker-filtered bit as --home-stack (color-free compute_safety_bits_v1 fired 64/64
                 # wood/floor false-positive corridor vetoes in live vf1 Runs 1 & 3 with 0 real cans in pusher).
                 px_any = px_bit
-                exp_phase = stack.expert.phase
-                gate_on = active_tc in pixel_gate_colors
-                cip, _ = capture_vote(px_bit, learned_p, active_tc,
-                                      learned_thr if learned_thr is not None else 1.0,
-                                      args.capture_pixel_gate if (args.capture_learned and gate_on) else None,
-                                      head_needs_pixel=args.capture_head_needs_pixel and gate_on)
                 tag0 = stack.last[0].phase_tag if stack.last is not None else ""
-                if exp_phase in ("push_goal", "push_point"):
-                    cip_hist.clear()
-                    px_hist.clear()
-                    dist_hist.clear()
-                    head_hist.clear()
-                    target_in_pusher = bool(cip)
-                elif (exp_phase in ("release", "reback", "home", "home_face", "done")
-                      or tag0 in ("release", "reback")
-                      or getattr(stack.expert, "_reback_left", 0) > 0):
-                    cip_hist.clear()
-                    px_hist.clear()
-                    dist_hist.clear()
-                    head_hist.clear()
-                    target_in_pusher = False
-                else:
-                    cip_hist = (cip_hist + [cip])[-args.capture_window:]
-                    votes = sum(cip_hist)
-                    px_hist = (px_hist + [px_bit])[-args.capture_window:]
-                    dist_hist = (dist_hist + [(code >> 4) & 3])[-args.capture_window:]
-                    if (gate_on and votes < args.capture_votes
-                            and pixel_strong_fires(px_hist, dist_hist, args.capture_pixel_strong,
-                                                   args.capture_pixel_strong_maxdist)):
-                        votes = args.capture_votes
-                    head_hist = (head_hist + [bool(learned_p is not None and learned_thr is not None
-                                                   and float(learned_p[active_tc]) >= learned_thr)]
-                                 )[-args.capture_window:]
-                    if votes < args.capture_votes and head_votes_fire(head_hist, args.capture_head_votes):
-                        votes = args.capture_votes
-                    target_in_pusher = votes >= args.capture_votes
+                target_in_pusher = vote.step(px_bit, learned_p, active_tc, learned_thr, code, stack.expert, tag0)
                 cs_live = CaptureState(pixel_target_in_pusher=target_in_pusher, pixel_any_in_pusher=px_any)
                 n_log = len(stack.log) if args.commands else 0
                 if link is not None and link.stop_asked():
@@ -1186,6 +1159,7 @@ def main() -> None:
         port_word=(np.asarray(codes, np.uint32) | (np.asarray(rec._safety, np.uint32) << 12)).astype(np.uint16),
         fsm_npz=np.asarray(str(args.fsm_npz)),
         dry_run=np.asarray(bool(args.dry_run)),
+        profile=np.asarray(profile_label(args.profile, args) if args.profile else ""),
         hold_sec=np.asarray(float(args.hold)),
         head_dt_sec=np.asarray(float(args.head_dt)),
         encoder=np.asarray(args.encoder),

@@ -8,6 +8,7 @@ import sys
 
 import cv2
 import numpy as np
+import pytest
 
 HEXAPUSH_ROOT = Path(__file__).resolve().parent.parent
 if str(HEXAPUSH_ROOT) not in sys.path:

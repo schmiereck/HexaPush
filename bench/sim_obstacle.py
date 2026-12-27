@@ -316,7 +316,7 @@ _W = {}
 
 
 def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_scale=None, spec="sim_s1_v5",
-          rl_weights=None, cip_encoder=None, capture_pixel_gate=0.1, capture_head_votes=2, bearing=None):
+          rl_weights=None, cip_encoder=None, capture_pixel_gate=0.1, capture_head_votes=2, bearing=None, profile=None):
     import inspect
     import torch
     torch.set_num_threads(threads)
@@ -339,8 +339,13 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_sca
         _W["cip_reader"] = _W["reader"]
     _W["encoder"] = encoder
     _W["cip_encoder"] = cip_encoder
-    _W["capture_pixel_gate"] = float(capture_pixel_gate)
-    _W["capture_head_votes"] = int(capture_head_votes)
+    from robot.capture import CaptureParams
+    if profile:
+        from robot.profile import capture_params, live_defaults
+        _W["capture"] = capture_params(live_defaults(profile))
+    else:       # before the profile: gate for yellow only, no strong pixel bit
+        _W["capture"] = CaptureParams(pixel_gate=float(capture_pixel_gate), gate_colors=(3,), head_needs_pixel=True,
+                                      head_votes=int(capture_head_votes))
     _W["spec"] = spec
     _W["e3a_weights"] = e3a_weights
     _W["e3a_yaw_var_scale"] = None if e3a_yaw_var_scale is None else float(e3a_yaw_var_scale)
@@ -607,9 +612,7 @@ class _Stack:
         self.variant = variant          # E3a: _h1 (E3aH1), _b1 (E3aB1), _b1u (E3aB1 unanchored); ablations: _nolook,
         # _noe1, _headlook, _lsh<cm>, _nohf, _tol<deg>
         self.real_capture = False
-        self._cip_hist: list[bool] = []
-        self._px_hist: list[bool] = []
-        self._head_hist: list[bool] = []
+        self._vote = None
         self._prev_tc: int = -1
 
     def reset(self, phase=None, home_start: bool = False, push_to_goal: bool = False):
@@ -707,9 +710,8 @@ class _Stack:
                 if "_noe1" in self.variant else None
             compass = Compass(CompassParams(look_head=headlook))
             self.stack = PlannerStack(ex, pf, compass=compass, veto=veto, fix_pan_max_deg=pan_eff)
-        self._cip_hist.clear()
-        self._px_hist.clear()
-        self._head_hist.clear()
+        from robot.capture import CaptureParams, CaptureVote
+        self._vote = CaptureVote(_W.get("capture") or CaptureParams())
         self._last_cip_reported = False
         self._prev_tc = int(getattr(ex, "tc", self.task // 2))
         if self.real_capture and self.sim is not None:
@@ -734,47 +736,19 @@ class _Stack:
                 self.stack.pf.bearing(b[0, 4:6], b[0, :4] if "_canb" in self.variant else None)
         tc = int(getattr(self.stack.expert, "tc", self.task // 2))
         if self.real_capture:
-            from robot.live_fsm import capture_vote, head_votes_fire
+            from netresearch.hexa_code import code_v0
             from sim.safety_detector import BIT_CAN_IN_PUSHER
             if tc != self._prev_tc:
-                self._cip_hist.clear()
-                self._px_hist.clear()
-                self._head_hist.clear()
+                self._vote.clear()
                 self._prev_tc = tc
             self.sim.tracker.target_can = tc
-            sb = int(obs["safety_bits"])
-            px_bit = bool((sb >> BIT_CAN_IN_PUSHER) & 1)
+            px_bit = bool((int(obs["safety_bits"]) >> BIT_CAN_IN_PUSHER) & 1)
             rd = _W.get("cip_reader") or _W.get("reader")
             learned_p = rd.cip(obs) if (rd is not None and getattr(rd, "C", None) is not None) else None
-            learned_thr = float(rd.cip_thr) if (learned_p is not None and rd.cip_thr is not None) else 1.0
-            px_gate = float(_W.get("capture_pixel_gate", 0.1))
-            head_votes_need = int(_W.get("capture_head_votes", 2))
-            gate_on = (tc == 3)  # yellow pixel gate as live_fsm --capture-pixel-gate-colors 3
-            cip, _ = capture_vote(px_bit, learned_p, tc, learned_thr,
-                                  px_gate if (learned_p is not None and gate_on) else None,
-                                  head_needs_pixel=gate_on)
-            exp_phase = self.stack.expert.phase
             tag0 = self.stack.last[0].phase_tag if self.stack.last is not None else ""
-            if exp_phase in ("push_goal", "push_point"):
-                self._cip_hist.clear()
-                self._px_hist.clear()
-                self._head_hist.clear()
-                target_in_pusher = bool(cip)
-            elif (exp_phase in ("release", "reback", "home", "home_face", "done")
-                  or tag0 in ("release", "reback")
-                  or getattr(self.stack.expert, "_reback_left", 0) > 0):
-                self._cip_hist.clear()
-                self._px_hist.clear()
-                self._head_hist.clear()
-                target_in_pusher = False
-            else:
-                self._cip_hist = (self._cip_hist + [cip])[-8:]
-                votes = sum(self._cip_hist)
-                self._px_hist = (self._px_hist + [px_bit])[-8:]
-                self._head_hist = (self._head_hist + [bool(learned_p is not None and float(learned_p[tc]) >= learned_thr)])[-8:]
-                if votes < 3 and head_votes_fire(self._head_hist, head_votes_need):
-                    votes = 3
-                target_in_pusher = votes >= 3
+            target_in_pusher = self._vote.step(px_bit, learned_p, tc, None if learned_p is None else rd.cip_thr,
+                                               int(code_v0(pos, vis, float(obs["head_pan_deg"]), tc, self.task % 2)),
+                                               self.stack.expert, tag0)
             self._last_cip_reported = bool(target_in_pusher)
             cs = CaptureState(pixel_target_in_pusher=target_in_pusher, pixel_any_in_pusher=px_bit)
         else:
@@ -1153,7 +1127,7 @@ def evaluate(a):
     init = (a.encoder, a.seed, a.threads, a.netresearch, getattr(a, "e3a_weights", None),
             getattr(a, "e3a_yaw_var_scale", None), a.spec, getattr(a, "rl_weights", None),
             getattr(a, "cip_encoder", None), getattr(a, "capture_pixel_gate", 0.1),
-            getattr(a, "capture_head_votes", 2), getattr(a, "bearing", None))
+            getattr(a, "capture_head_votes", 2), getattr(a, "bearing", None), getattr(a, "profile", None))
     full_steps = getattr(a, "full_steps", None)
     real_slip = bool(getattr(a, "real_slip", False))
     real_capture = bool(getattr(a, "real_capture", False))
@@ -1181,7 +1155,7 @@ def evaluate(a):
                 s = summarize(fam, rows)
                 print(fam, pl, "can_guard" if a.can_guard else "", json.dumps(s), flush=True)
                 res.append({"kind": "sim_obstacle_eval", "bench": BENCH_VERSION, "family": fam, "player": pl,
-                            "encoder": a.encoder, "bearing": getattr(a, "bearing", None),
+                            "profile": getattr(a, "profile", None), "encoder": a.encoder, "bearing": getattr(a, "bearing", None),
                             "cip_encoder": getattr(a, "cip_encoder", None),
                             "foreign_goes_on": bool(getattr(a, "foreign_goes_on", False)),
                             "rail_live": bool(getattr(a, "rail_live", False)),
@@ -1238,10 +1212,18 @@ def main(argv=None):
                     help="sim_s1_v7 calibrated push & rail contact slip (NetResearch 884c3c1 hexa_push_motion.json)")
     ap.add_argument("--real-capture", action="store_true",
                     help="use live_fsm SafetyTrackerV2 + reader.cip + capture_vote/cip_hist instead of sim.can_in_pusher GT")
+    ap.add_argument("--profile", default=None, metavar="NAME",
+                    help="profiles/NAME.json as live_fsm --profile: encoders, bearing head, capture vote and command stack; "
+                         "the player is then `profile` (sets --players / --home-players)")
     ap.add_argument("--netresearch", default=os.environ.get("NETRESEARCH_ROOT", str(HEXAPUSH.parent / "NetResearch")))
     ap.add_argument("--can-guard", action="store_true", help="homing players behind robot.can_guard")
     ap.add_argument("--out", default=None, help="append one JSON row per family and player (with per-episode rows)")
     a = ap.parse_args(argv)
+    if a.profile:
+        from robot.profile import live_defaults, sim_player
+        d = live_defaults(a.profile)
+        a.encoder, a.cip_encoder, a.bearing, a.rl_weights = d["encoder"], d["cip_encoder"], d["bearing_head"], d["rl_weights"]
+        a.real_capture, a.players, a.home_players = True, [sim_player(d)], [sim_player(d)]
     if a.cmd == "scenes":
         print(json.dumps([make_scene(f, a.scene_seed, e) for f in a.families for e in range(a.episodes)], indent=1))
         return
