@@ -308,6 +308,7 @@ def setup(sim, sc):
             n += 1
     d.qvel[:] = 0
     sim.set_robot_pose(*sc["robot"])
+    sim.lay_cans()                                     # can_lying_p; the scene itself has all cans standing
     for _ in range(50):
         mujoco.mj_step(m, d)
     obs, _, _ = sim.step(STOP)

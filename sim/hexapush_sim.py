@@ -42,6 +42,10 @@ CAN_RGB = ((0.80, 0.12, 0.10), (0.15, 0.62, 0.20), (0.12, 0.25, 0.80), (0.92, 0.
 # Kamerabildern im Schieber; can_real_rgb_p mischt sie je Dose mit CAN_RGB (Benchmark-Szenen bleiben bei CAN_RGB)
 CAN_REAL_RGB = ((0.80, 0.14, 0.10), (0.52, 0.86, 0.52), (0.06, 0.62, 0.86), (0.86, 0.70, 0.18))
 GOAL_W, GOAL_H = 0.21, 0.15
+CAN_ROLL_M = 0.0008                     # Rollwiderstand (m) der Dosen mit can_lying_p oder can_topple_p
+TOPPLE_RAD_S = 9.0                      # reicht, um sie ueber die Kante zu kippen
+TOPPLE_GAP_M = 0.075                    # Dosenmitte bis zur Bande
+LYING_COS = math.cos(math.radians(45))  # Dosenachse mehr als 45 Grad geneigt = liegt
 # Live, Deckenkamera, 3700 Vorwaertsschritte aus ueber 100 Laeufen auf eine Bande zu (mehr als 30 Grad): Abstand der Koerpermitte
 # zur Bande (m) -> Anteil der Schritte, in denen er steht (kurze Bande, Seitenbande). ProveNet wiki/20, 2026-12-26.
 RAIL_GAP = (0.12, 0.155, 0.185, 0.22, 0.27)
@@ -183,6 +187,12 @@ class Randomization:
                                          # hexa_push_motion.json: ARC mit Dose 25-51% Stall, Bande 50-98% Stall + Drift)
     rail_live: bool = False              # an der Bande wie live gemessen: Vorwaerts bleibt haeufiger stehen, Drehen davor
                                          # schiebt den Roboter zurueck (RAIL_STAND, RAIL_TURN_BACK_M)
+    can_lying_p: float = 0.0             # je Dose: liegt beim Start, zufaellig gedreht (eigener Zufallsstrom, sonst gleiche
+                                         # Szene). 0 = aus
+    can_topple_p: float = 0.0            # je Drehschritt mit einer Dose im Schieber dicht an der Bande (TOPPLE_GAP_M): sie
+                                         # kippt um. Von selbst kippt hier keine; live 3 bekannte Faelle, alle genau so, in
+                                         # 1105 solchen Schritten (Untergrenze, 516 Laeufe bis 2026-12-27). 0 = aus
+                                         # Eines von beiden > 0 gibt allen Dosen Rollwiderstand (CAN_ROLL_M)
     friction: tuple[float, float] = (0.25, 0.7)
     can_mass: tuple[float, float] = (0.04, 0.20)
     slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
@@ -717,6 +727,7 @@ class HexaPushSim:
         self.rng = np.random.default_rng(seed)
         self.cam_rng = np.random.default_rng([seed, 7919])     # eigener Strom fuer camera_look (Dynamik bleibt gleich)
         self.v7_rng = np.random.default_rng([seed, 104729])    # eigener Strom fuer v7-Kinematik (gleiche Start-Szenen wie v6)
+        self.lie_rng = np.random.default_rng([seed, 15485863])  # eigener Strom fuer can_lying_p, can_topple_p
         self._last_a = 0
         self.renderer = None
         self.model = None
@@ -741,6 +752,15 @@ class HexaPushSim:
         rx, ry, ryaw = start["robot"]
         self.data.qpos[[self.j["rx"], self.j["ry"], self.j["ryaw"]]] = rx, ry, ryaw
         self.data.ctrl[:] = rx, ry, ryaw
+        if self.cfg.rand.can_lying_p > 0 or self.cfg.rand.can_topple_p > 0:
+            m.geom_contype[m.geom_contype == 1] = m.geom_conaffinity[m.geom_conaffinity == 1] = 3
+            for w in ("wire_l", "wire_r"):                # collide with whatever has bit 2, see _free_wires()
+                m.geom_contype[m.geom(w).id] = m.geom_conaffinity[m.geom(w).id] = 2
+            for i in range(4):
+                k = m.body(f"can_{i}").geomadr[0]
+                m.geom_condim[k] = 6                      # only then MuJoCo looks at the rolling friction
+                m.geom_friction[k][2] = CAN_ROLL_M
+            self.lay_cans()
         mujoco.mj_forward(m, self.data)
         for _ in range(100):                         # Dosen setzen sich
             mujoco.mj_step(m, self.data)
@@ -782,6 +802,58 @@ class HexaPushSim:
                              "jpeg": int(c.integers(30, 90)) if c.random() < 0.7 else None,
                              "defocus": c.uniform(0.0, 1.2)}
         return self._observe(ACTION_STOP)
+
+    def lay_cans(self) -> None:
+        """can_lying_p: lay some cans down where they stand, if they fit there."""
+        if self.cfg.rand.can_lying_p <= 0:
+            return
+        m, q, v = self.model, self.data.qpos, self.lie_rng
+        half = math.hypot(CAN_H / 2, CAN_R)
+        rx, ry = q[self.j["rx"]], q[self.j["ry"]]
+        others = [m.joint(b).qposadr[0] for b in range(m.njnt) if m.jnt_type[b] == mujoco.mjtJoint.mjJNT_FREE]
+        for i, a in enumerate(self.can_adr):
+            lies, yaw, spin = v.random() < self.cfg.rand.can_lying_p, v.uniform(-math.pi, math.pi), v.uniform(-math.pi, math.pi)
+            x, y = q[a:a + 2]
+            near = [math.hypot(x - q[b], y - q[b + 1]) for b in others if b != a]
+            if not lies or min(near, default=9) < half + 0.045 or math.hypot(x - rx, y - ry) < half + 0.16:
+                continue
+            q[a:a + 2] = np.clip(x, -TABLE_X + half, TABLE_X - half), np.clip(y, -TABLE_Y + half, TABLE_Y - half)
+            q[a + 2] = CAN_R + 0.001
+            up, turn, roll = (_axis_quat(ax, d) for ax, d in (((0, 1, 0), 90.0), ((0, 0, 1), math.degrees(yaw)), ((0, 0, 1), math.degrees(spin))))
+            q[a + 3:a + 7] = _quat_mul(_quat_mul(turn, up), roll)
+
+    def _free_wires(self) -> None:
+        """A can that lies across does not fit between the stiff wires here and would stay at their tips, 20 cm ahead. Live it
+        lies 13 to 15 cm ahead (three runs): the wires give way or slip under it. So such a can does not touch them."""
+        yaw, lying = self.robot_pose()[2], self.cans_lying()
+        for i, a in enumerate(self.can_adr):
+            w, x, y, z = self.data.qpos[a + 3:a + 7]
+            ax, ay = 2 * (x * z + w * y), 2 * (y * z - w * x)            # axis of the can on the table
+            across = abs(-math.sin(yaw) * ax + math.cos(yaw) * ay) > 0.5
+            k = self.model.body(f"can_{i}").geomadr[0]
+            self.model.geom_contype[k] = self.model.geom_conaffinity[k] = 1 if lying[i] and across else 3
+
+    def _topple(self, a: int) -> None:
+        """can_topple_p: the pusher drags the can along the rail while turning, and it falls over that way."""
+        c, lying, yaw = self.cans_xyz(), self.cans_lying(), self.robot_pose()[2]
+        for i in np.flatnonzero(self.can_in_pusher() & ~lying):
+            gap = np.array([TABLE_X - abs(c[i, 0]), TABLE_Y - abs(c[i, 1])])
+            if gap.min() > TOPPLE_GAP_M or self.lie_rng.random() >= self.cfg.rand.can_topple_p:
+                continue
+            way = (1.0 if a in (3, 7) else -1.0) * np.array([-math.sin(yaw), math.cos(yaw)])     # of the pusher
+            way[int(np.argmin(gap))] = 0.0                  # along the rail
+            way /= max(float(np.hypot(*way)), 1e-6)
+            w = TOPPLE_RAD_S * np.array([-way[1], way[0], 0.0])
+            v = self.model.joint(self.model.body(f"can_{i}").jntadr[0]).dofadr[0]
+            self.data.qvel[v:v + 3] = np.cross(w, [0, 0, CAN_H / 2])
+            R = np.empty(9)
+            mujoco.mju_quat2Mat(R, self.data.qpos[self.can_adr[i] + 3:self.can_adr[i] + 7])
+            self.data.qvel[v + 3:v + 6] = R.reshape(3, 3).T @ w          # MuJoCo wants it in the frame of the can
+
+    def cans_lying(self) -> np.ndarray:
+        """(4,) bool: axis of the can tilted by more than 45 deg."""
+        quat = np.array([self.data.qpos[a + 3:a + 7] for a in self.can_adr])
+        return np.abs(1 - 2 * (quat[:, 1] ** 2 + quat[:, 2] ** 2)) < LYING_COS
 
     def close(self):
         if self.renderer is not None:
@@ -836,7 +908,8 @@ class HexaPushSim:
                 "gt_cans_xy": self.cans_xyz()[:, :2].astype(np.float32),
                 "gt_goals_xy": GOALS_XY,
                 "gt_head_pan_tilt_deg": np.array([pan_gt, self.tilt], np.float32),
-                "gt_can_in_pusher": self.can_in_pusher()}
+                "gt_can_in_pusher": self.can_in_pusher(),
+                "gt_can_lying": self.cans_lying()}
 
     # ---------------------------------------------------------------- Bild
     def render_rgb(self) -> np.ndarray:
@@ -937,6 +1010,10 @@ class HexaPushSim:
             raise ValueError(f"action {a} not in 0..12")
         v7 = self.cfg.spec == "sim_s1_v7"
         v5 = self.cfg.spec in ("sim_s1_v5", "sim_s1_v6", "sim_s1_v7")
+        if a in (3, 4, 7, 8) and self.cfg.rand.can_topple_p > 0:
+            self._topple(a)
+        if self.cfg.rand.can_lying_p > 0 or self.cfg.rand.can_topple_p > 0:
+            self._free_wires()
         if a in MOTION:
             dt = DT_LOCO_V5 if (v5 and a != 0) else DT_STEP
             if v7:

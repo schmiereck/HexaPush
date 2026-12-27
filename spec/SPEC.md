@@ -147,6 +147,7 @@ In der Simulation (`sim_mujoco`) stammen `gt_*` direkt aus MuJoCo; bei echten Ha
 | `gt_goals_xy` | `float32[2, 2]` | Fest `[[-0.75, 0.0], [+0.75, 0.0]]` (Tor A, Tor B) |
 | `gt_head_pan_tilt_deg` | `float32[T, 2]` | `[pan_deg, tilt_deg]`; live wird `pan` vom Kopf-Marker `ID 2` gemessen und `tilt` kommandiert (`gt_head_tilt_source = "commanded"`) |
 | `gt_can_in_pusher` | `bool[T, 4]` | Geometrisches Schieber-Trichter-Flag je Dose `0..3` |
+| `gt_can_lying` | `bool[T, 4]` | *(nur Simulation)* Dosenachse mehr als 45° geneigt. Liegende Dosen gibt es nur mit `can_lying_p` (beim Start) oder `can_topple_p` (Umkippen beim Drehen an der Bande), beide sonst 0 |
 | `gt_valid` | `bool[T]` | *(Live-Orakel)* `True` genau dann, wenn mindestens ein fester Rumpf-ArUco-Marker (`ID 0`/`1`) verankert ist |
 | `gt_cans_valid` | `bool[T, 4]` | *(Live-Orakel)* `True` je erkannter, eindeutig zugeordneter Dose |
 | `gt_dt_ms` | `float32[T]` | *(Live-Orakel)* `(t_oracle - t_pi_frame) * 1000` (Training verwirft typischerweise `\|dt\| > 60 ms`) |

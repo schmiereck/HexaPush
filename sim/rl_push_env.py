@@ -432,8 +432,11 @@ class RLPushEnv:
         reward_params: RewardParams | None = None,
         split: str = "train",
         scene_seed: int | None = None,
+        can_lying_p: float = 0.0,
+        can_topple_p: float = 0.0,
     ):
         self.family = family
+        self.can_lying_p, self.can_topple_p = float(can_lying_p), float(can_topple_p)     # see sim Randomization
         self.max_steps = int(max_steps)
         self.slip_p = float(slip_p)
         self.noise = noise if noise is not None else E3aNoiseParams()
@@ -486,7 +489,7 @@ class RLPushEnv:
 
         use_slip = bool(self._rng.random() < self.slip_p)
         sc = make_scene(self.family, ss, ep_e)
-        rand = Randomization(contact_slip=use_slip)
+        rand = Randomization(contact_slip=use_slip, can_lying_p=self.can_lying_p, can_topple_p=self.can_topple_p)
         if self._sim is not None:
             self._sim.close()
         sim_seed = int(self._rng.integers(0, 2 ** 31 - 1))

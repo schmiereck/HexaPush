@@ -16,7 +16,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 mujoco = pytest.importorskip("mujoco")
 
 from sim.generate import run_episode  # noqa: E402
-from sim.hexapush_sim import CAN_R, HexaPushSim, SimConfig, head_quat  # noqa: E402
+from sim.hexapush_sim import CAN_R, TABLE_X, TABLE_Y, HexaPushSim, Randomization, SimConfig, head_quat  # noqa: E402
 from sim.policies import Babble, GtExpert  # noqa: E402
 
 
@@ -76,7 +76,8 @@ def test_episode_format_and_causality():
     T = len(ep["action_id"])
     assert reason in ("success", "wrong_can_in_goal", "can_off_table", "timeout")
     for k in ("fovea_rgb", "periph_rgb", "head_pan_deg", "head_tilt_deg", "task_id", "safety_bits", "timestamp_sec",
-              "done", "gt_robot_xy_yaw", "gt_cans_xy", "gt_head_pan_tilt_deg", "gt_can_in_pusher"):
+              "done", "gt_robot_xy_yaw", "gt_cans_xy", "gt_head_pan_tilt_deg", "gt_can_in_pusher",
+              "gt_can_lying"):
         assert len(ep[k]) == T, k
     assert ep["done"][-1] and not ep["done"][:-1].any()
     dts = np.diff(ep["timestamp_sec"])                    # v5: Fortbewegung 1 s, Kopf und STOP 0,2 s
@@ -287,3 +288,62 @@ def test_rail_live_pushes_the_turning_robot_back():
     assert back(True, 0.2) - plain == pytest.approx(0.0033, abs=0.0008)
     assert back(True, -0.2, -math.pi / 2) - back(False, -0.2, -math.pi / 2) == pytest.approx(0.0033, abs=0.0008)
     assert back(True, 0.0) == pytest.approx(back(False, 0.0), abs=1e-9)
+
+
+# -- lying cans (ProveNet wiki/20, vd16e_2) --------------------------------------------------------------------------------
+def _headless(seed=0, **rand):
+    return HexaPushSim(SimConfig(max_steps=100_000, spec="sim_s1_v7", render=False,
+                                 rand=Randomization(distractors=(0, 0), contact_slip=True, rail_live=True, **rand)), seed=seed)
+
+
+def test_no_can_lies_or_falls_without_the_switches():
+    a, b = _headless(3), _headless(3, can_lying_p=0.0, can_topple_p=0.0)
+    a.reset(1), b.reset(1)
+    for action in (1, 1, 3, 4, 1, 5, 6, 2):
+        a.step(action), b.step(action)
+    assert np.array_equal(a.data.qpos, b.data.qpos) and not a.gt()["gt_can_lying"].any()
+
+
+def test_lying_start_keeps_the_scene_and_carries_the_label():
+    lying = 0
+    for seed in range(12):
+        a, b = _headless(seed), _headless(seed, can_lying_p=0.5)
+        a.reset(1), b.reset(1)
+        lies = b.gt()["gt_can_lying"]
+        lying += int(lies.sum())
+        assert np.allclose(a.robot_pose(), b.robot_pose(), atol=1e-3)
+        assert np.allclose(a.cans_xyz()[~lies, :2], b.cans_xyz()[~lies, :2], atol=2e-3)
+        assert np.allclose(b.cans_xyz()[lies, 2], CAN_R, atol=2e-3)
+        assert (np.abs(b.cans_xyz()[:, 0]) < TABLE_X).all() and (np.abs(b.cans_xyz()[:, 1]) < TABLE_Y).all()
+    assert 12 <= lying <= 36
+
+
+@pytest.mark.parametrize("y, falls", [(-0.312, True), (0.0, False)])
+def test_can_falls_only_when_turned_along_the_rail(y, falls):
+    """The robot has the can in the pusher and turns on the spot: beside the rail as in run 1798413317, or free."""
+    n = 0
+    for seed in range(8):
+        s = _headless(seed, can_topple_p=0.999)
+        s.reset(0)
+        for i, xy in enumerate(((0.39, y), (-0.5, 0.2), (-0.5, -0.2), (-0.3, 0.3))):
+            s.data.qpos[s.can_adr[i]:s.can_adr[i] + 2] = xy
+        s.set_robot_pose(0.27, y + 0.077, np.radians(-34))
+        for _ in range(7):
+            s.step(4)
+            n += bool(s.gt()["gt_can_lying"][0])
+    assert (n >= 8) if falls else n == 0
+
+
+def test_lying_cans_survive_the_scene_of_the_bench():
+    """bench.sim_obstacle.setup() puts the cans of a scene on the table again, after the reset."""
+    from bench.sim_obstacle import make_scene, setup
+    lying = 0
+    for e in range(6):
+        sc = make_scene("push_cross", 11, e)
+        s = _headless(e, can_lying_p=0.5)
+        setup(s, sc)
+        lying += int(s.gt()["gt_can_lying"].sum())
+        t = _headless(e)
+        setup(t, sc)
+        assert not t.gt()["gt_can_lying"].any()
+    assert lying >= 5

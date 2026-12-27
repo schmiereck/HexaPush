@@ -28,7 +28,8 @@ def run_episode(sim: HexaPushSim, policy, task_id=None, shield=True) -> tuple[di
     obs = sim.reset(task_id)
     keys = ("fovea_rgb", "periph_rgb", "head_pan_deg", "head_tilt_deg", "safety_bits", "timestamp_sec")
     rec = {k: [] for k in keys + ("action_id", "proposed_action", "safety_raw")}
-    gts = {k: [] for k in ("gt_robot_xy_yaw", "gt_cans_xy", "gt_head_pan_tilt_deg", "gt_can_in_pusher")}
+    gts = {k: [] for k in ("gt_robot_xy_yaw", "gt_cans_xy", "gt_head_pan_tilt_deg", "gt_can_in_pusher",
+                            "gt_can_lying")}
     done, reason = False, ""
     while True:
         for k in keys:
@@ -71,7 +72,7 @@ def run_episode(sim: HexaPushSim, policy, task_id=None, shield=True) -> tuple[di
 
 
 def _worker(args):
-    seed, n, policy, out_dir, max_steps, shield, spec, can_look, scene_look, real_look = args
+    seed, n, policy, out_dir, max_steps, shield, spec, can_look, scene_look, real_look, lying_p, topple_p = args
     # helle Deckel aus (Nutzer 2026-12-05: alle echten Dosen haben Deckel in Dosenfarbe); Baender bleiben
     look = dict(can_bands_p=0.7, can_light_lid_p=0.0, can_rim_p=0.9, can_real_rgb_p=0.7) if can_look else {}
     if can_look == "real":           # Nutzer 2026-12-10: keine breiten Zufallsbaender, dafuer zwei gelbe Gummiringe
@@ -80,7 +81,7 @@ def _worker(args):
         look.update(clutter_p=0.8, goal_look_p=0.8)
     if real_look:
         look.update(real_look_p=0.9, yellow_corner_p=0.8, camera_look=True)
-    rand = Randomization(**look)
+    rand = Randomization(can_lying_p=lying_p, can_topple_p=topple_p, **look)
     cfg = SimConfig(max_steps=max_steps, spec=spec, rand=rand)
     sim = HexaPushSim(cfg, seed=seed)
     rng = np.random.default_rng(seed + 10_000)
@@ -118,11 +119,14 @@ def main():
     ap.add_argument("--real-look", action="store_true",
                     help="wie --scene-look, dazu Raumwaende mit Muster, nahe Moebel, fremde Dosen (p 0,9) und Kamera-"
                          "Aussehen (Unschaerfe, Doppelbild, Belichtung, Farbstich, Rauschen, JPEG)")
+    ap.add_argument("--can-lying-p", type=float, default=0.0, help="je Dose: Wahrscheinlichkeit, beim Start zu liegen")
+    ap.add_argument("--can-topple-p", type=float, default=0.0,
+                    help="je Drehschritt mit Dose im Schieber dicht an der Bande: Wahrscheinlichkeit, dass sie umkippt")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     per = [a.episodes // a.workers + (i < a.episodes % a.workers) for i in range(a.workers)]
-    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield, a.spec, ("real" if a.can_rubber else True) if a.can_look else False, a.scene_look, a.real_look) for i, n in enumerate(per) if n > 0]
+    jobs = [(a.seed * 1000 + i, n, a.policy, str(out), a.max_steps, not a.no_shield, a.spec, ("real" if a.can_rubber else True) if a.can_look else False, a.scene_look, a.real_look, a.can_lying_p, a.can_topple_p) for i, n in enumerate(per) if n > 0]
     t0 = time.time()
     if a.workers > 1:
         with Pool(a.workers) as p:
