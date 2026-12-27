@@ -7,8 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from robot.capture import CaptureParams, CaptureVote
-from robot.live_fsm import capture_vote, head_votes_fire, pixel_strong_fires
+from robot.capture import CaptureParams, CaptureVote, capture_vote, head_votes_fire, pixel_strong_fires
 from robot.profile import ROOT, capture_params, goal_bearing_carrying, label, live_defaults, load, sim_player
 
 

@@ -7,7 +7,6 @@
   "live": {
     "full_stack": true,
     "commands": true,
-    "expert": "push_goal",
     "encoder": "v18c@1",
     "cip_encoder": "v17s",
     "range_head": "cls",

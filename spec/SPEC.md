@@ -56,7 +56,7 @@ Beide Seiten (`sim/` und `robot/`) rufen **exakt dieselbe Referenz-Implementieru
 - **Standard-Simulationsmodell `sim_s1_v5`** ([sim/hexapush_sim.py](file:///C:/Users/thomas/Projekte/HexaPush/sim/hexapush_sim.py), kalibriert an echten RaspClaws-Messungen mit `robot/measure_gait.py`; `sim_s1_v4` erhält das frühe `0.20 s`-Modell für Altvergleiche):
   - **Fortbewegung (`1..6`):** Ein Regelschritt hält das Gangkommando für **einen vollen Gangzyklus `DT_LOCO_V5 = 1.00 s`**. Nach einem Kopf-Kommando (`9..12`) wartet der reale Roboter vor Beinbewegung standardmäßig **`--settle 1.0 s`**, um Unterspannungs-Reboots des Raspberry Pi zu vermeiden.
   - **Kopf & Stillstand (`0, 9..12`):** Schrittzeit **`0.20 s`**.
-  - **Optionales Schrittmengen-Feld (`amount`):** Automaten können zusätzlich ein `4-Bit`-Mengenfeld (`0..15`, Einheit **`0.25` Gangzyklen**, Standard `4 = 1.0` Zyklus) ausgeben (`robot/live_fsm.py --amount`).
+  - **Optionales Schrittmengen-Feld (`amount`):** Automaten können zusätzlich ein `4-Bit`-Mengenfeld (`0..15`, Einheit **`0.25` Gangzyklen**, Standard `4 = 1.0` Zyklus) ausgeben (alter Ablauf, Git-Tag `pre-step3-legacy-cleanup`; `live_fsm.py` hält heute immer `1.0` Zyklus).
 
 - **Realistische Hardware-Annäherung `sim_s1_v7` (Opt-in, `SPEC v0.3.3`, kalibriert per [tools/measure_real_kinematics.py](file:///C:/Users/thomas/Projekte/HexaPush/tools/measure_real_kinematics.py) ausschließlich auf `181` echten Trainings-Episoden `< 1797438600`):** Baut auf `sim_s1_v6` (`GEOMETRY_V6`, `LOOK_V6`) auf, behält für gleiche Seeds dieselben Start-Szenen (eigener Zufallsstrom `v7_rng`), und modelliert das reale Gang- und Pendelverhalten des RaspClaws:
   - Asymmetrische mittlere 1-s-Schritte (`MOTION_V7`): `FORWARD (+3.54 cm, 0.00 cm, -1.90°)`, `BACKWARD (-3.47 cm, -0.21 cm, +1.90°)`, `TURN_LEFT (-0.35 cm, -0.19 cm, +16.70°)`, `TURN_RIGHT (+0.29 cm, -0.07 cm, -16.20°)`, `ARC_LEFT (+2.38 cm, +0.06 cm, +3.50°)`, `ARC_RIGHT (+2.35 cm, -0.01 cm, -6.50°)`.
@@ -99,7 +99,7 @@ Das Port-Wort für jeden ProveNet-Automaten und jede L1-Policy ist ein `uint16`:
 2. **`h0` (Heimkehr-Phase zwischen die Tore, `netresearch/hexa_home.py` & `provenet/hexapush_home_fsm.py`):**
    - `Bit 0`: Aufgaben-Tor A sichtbar; `Bits 1..3`: A-Sektor (`sector8`); `Bits 4..5`: A-Distanz (`0: < 0.40 m`, `1: < 0.60 m`, `2: < 0.90 m`, `3: >= 0.90 m`).
    - `Bit 6`: Gegen-Tor B sichtbar; `Bits 7..9`: B-Sektor (`sector8`); `Bits 10..11`: B-Distanz (`0..3` wie A).
-3. **Exakte Links/Rechts-Spiegelung (`robot/live_fsm.py --mirror`):** Involution auf `code_v0` / `h0` (spiegelt `sector8` `s -> 7 - s`, `goal_bearing` `b -> 3 - b`, `pan_b` `1 <-> 2`) und auf `action_id` (`TURN_LEFT <-> TURN_RIGHT`, `ARC_LEFT <-> ARC_RIGHT`, `LOOK_LEFT <-> LOOK_RIGHT`). Erlaubt alternierende Drehrichtungen gegen Kabelverdrillung ohne Neu-Beweis der Automaten.
+3. **Exakte Links/Rechts-Spiegelung (alter Ablauf, Git-Tag `pre-step3-legacy-cleanup`):** Involution auf `code_v0` / `h0` (spiegelt `sector8` `s -> 7 - s`, `goal_bearing` `b -> 3 - b`, `pan_b` `1 <-> 2`) und auf `action_id` (`TURN_LEFT <-> TURN_RIGHT`, `ARC_LEFT <-> ARC_RIGHT`, `LOOK_LEFT <-> LOOK_RIGHT`). Erlaubt alternierende Drehrichtungen gegen Kabelverdrillung ohne Neu-Beweis der Automaten.
 
 ### 4.2 Feste Sicherheitsbits (`Bits 12..15`, `SAFETY_SPEC_VERSION = "safety_v2.8"`)
 
@@ -132,7 +132,7 @@ Identisch in `sim/` und `robot/` über [sim/safety_detector.py](file:///C:/Users
 ### 5.1 Kausalitätsregel & Episoden-NPZ (`data/episodes/`)
 - **`action_id[t]` wird nach Beobachtung des Bildes `t` ausgeführt** und führt zum Folgebild `t + 1`.
 - Basis-Felder in jeder `.npz` (indiziert in `episodes_index.csv`): `fovea_rgb [T,3,48,48]`, `periph_rgb [T,3,16,16]`, `head_pan_deg [T]`, `head_tilt_deg [T]`, `task_id [T]`, `action_id [T]`, `safety_bits [T]`, `timestamp_sec [T]`, `done [T]`, `success`, `termination_reason`, `source`.
-- **Zusatzfelder in `live_fsm.py` (Mehrphasen-Läufe `capture` → `release` → `home`):** `phase [T]`, `mirror [T]`, `amount_cycles [T]`, `code_v0 [T]`, `port_word [T]`, `fsm_state [T]`, `fsm_proposed_action [T]`, `gru_proposed_action [T]`, `encoder`, `fsm_npz`, `home_npz`, `hold_sec`, `head_dt_sec`.
+- **Zusatzfelder in `live_fsm.py` (Mehrphasen-Läufe `capture` → `release` → `home`):** `phase [T]`, `mirror [T]`, `amount_cycles [T]`, `code_v0 [T]`, `port_word [T]`, `fsm_state [T]`, `fsm_proposed_action [T]`, `gru_proposed_action [T]`, `encoder`, `fsm_npz`, `home_npz`, `hold_sec`, `head_dt_sec`. Nur in Aufnahmen des alten Ablaufs (Git-Tag `pre-step3-legacy-cleanup`): `mirror`, `fsm_state`, `gru_proposed_action`, `fsm_npz`, `home_npz`.
 - **Zusatzfelder in `live_scan.py` (360°-Kalibrier- & Farb-Scans):** `pos_id` (lecksicherer Train/Test-Split nach Aufstellort), `light` (`"evening_lamp"` / `"lamp_off"`), `heading0`, `moving [T]`, `turn_index [T]`, `turn_cycles_cum [T]`, `pan_target_deg [T]`, `tilt_target_deg [T]`.
 
 ### 5.2 Wahrheitsfelder (`gt_*`) aus Simulation **und** Deckenkamera-Orakel (`overhead_v1`)

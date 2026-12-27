@@ -73,10 +73,10 @@ def live(tmp_path, monkeypatch):
 
     def run(*extra):
         sent.clear()
-        out = tmp_path / ("cmd" if extra else "old")
+        out = tmp_path / "cmd"
         monkeypatch.setattr(sys, "argv", [
-            "live_fsm.py", "--full-stack", "--rl-weights", str(tmp_path / "net.npz"), "--range-head", "cls",
-            "--home-e3a", "h1", "--capture-learned", "--task", "0", "--steps", "14", "--home-steps", "0", "--mirror", "off",
+            "live_fsm.py", "--full-stack", "--commands", "--rl-weights", str(tmp_path / "net.npz"), "--range-head", "cls",
+            "--home-e3a", "h1", "--capture-learned", "--task", "0", "--steps", "14", "--home-steps", "0",
             "--no-gui", "--hold", "0", "--dt", "0", "--head-dt", "0", "--settle", "0", "--out-dir", str(out), *extra])
         L.main()
         return np.load(next(out.glob("live_fsm_*.npz")), allow_pickle=False), list(sent)
@@ -89,14 +89,17 @@ def test_commands_need_the_rl_skill(monkeypatch):
         L.main()
 
 
-def test_switch_only_adds_fields_and_reports_standstill_to_the_pose_memory(live):
-    old, sent_old = live()
-    cmd, sent_cmd = live("--commands")
-    assert not [k for k in old.files if k.startswith("cmd_")]
-    assert [k for k in cmd.files if not k.startswith("cmd_")] == old.files
-    acts = [int(a) for a in old["action_id"]]
-    assert sent_old == [(p, 1.0) for p in [13] + acts[:-1]]      # old flow: exactly what was executed
+def test_the_flow_without_commands_is_gone(monkeypatch, capsys):
+    for given in (["--full-stack", "--rl-weights", "x"], ["--task", "0"], ["--home-e3a", "pf"], ["--mirror", "off"]):
+        monkeypatch.setattr(sys, "argv", ["live_fsm.py", *given])
+        with pytest.raises(SystemExit) as e:
+            L.main()
+        assert e.value.code == 2
+    assert "pre-step3-legacy-cleanup" in capsys.readouterr().err
 
+
+def test_standstill_is_reported_to_the_pose_memory(live):
+    cmd, sent_cmd = live()
     still = cmd["cmd_standstill"]
     n = len(cmd["action_id"])
     assert len(still) == len(cmd["cmd_index"]) == len(sent_cmd) == n and still.any()
@@ -165,7 +168,7 @@ def test_waits_for_follow_up_after_failed(live, port):
         wait_for(port, "waiting")                                       # the goal never gets closer: asked again
         assert ask(port, "/end", {})[0] == 200
     done = outside(sender)
-    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "20")
+    ep, _ = live("--command-port", str(port), "--command-wait", "20")
     done()
     f, = json.loads(str(ep["cmd_follow_ups"]))
     assert f["commands"] == [transport] and f["origin"] == "llm" and f["reason"] == "unreachable" and f["wait_s"] >= 0
@@ -176,7 +179,7 @@ def test_waits_for_follow_up_after_failed(live, port):
 
 
 def test_no_answer_ends_the_run(live, port):
-    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "0.1")
+    ep, _ = live("--command-port", str(port), "--command-wait", "0.1")
     assert str(ep["termination_reason"]) == "command_failed_unreachable" and json.loads(str(ep["cmd_follow_ups"])) == []
     assert ask(port, "/status")[0] == 0
 
@@ -201,7 +204,7 @@ def test_pose_from_outside_reaches_the_policy_server(live, port):
             time.sleep(0.02)
         assert s["finished"] and ask(port, "/end", {})[0] == 200
     done = outside(sender)
-    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "20")
+    ep, _ = live("--command-port", str(port), "--command-wait", "20")
     done()
     assert str(ep["termination_reason"]) == "expert_done"
     start, hint = live_resets
@@ -213,7 +216,7 @@ def test_status_tells_the_action_and_the_gyro_angle(live, port, monkeypatch):
     from robot.planner.command_link import CommandLink
     told, old = [], CommandLink.publish
     monkeypatch.setattr(CommandLink, "publish", lambda self, **kw: (told.append(kw), old(self, **kw))[1])
-    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "1")
+    ep, _ = live("--command-port", str(port), "--command-wait", "1")
     run = {kw["step"]: kw["act"] for kw in told if "act" in kw}
     assert all(kw["gyro"] is None for kw in told if "act" in kw)        # no gyro pose in this run
     assert len(run) > 5 and all(L.ACTION_NAMES[int(ep["action_id"][s])] == name for s, name in run.items())
@@ -225,20 +228,18 @@ def test_wall_bit_of_the_picture_or_of_the_map(live, monkeypatch, on):
     from sim.safety_detector import SafetyTrackerV2
     old = SafetyTrackerV2.update
     monkeypatch.setattr(SafetyTrackerV2, "update", lambda self, *a, **k: (lambda sb, d: ((sb | 1) & ~4, d))(*old(self, *a, **k)))
-    ep, _ = live("--commands", *["--wall-map"] * on)
+    ep, _ = live(*["--wall-map"] * on)
     assert (FORWARD in ep["action_id"]) == on and (ep["safety_bits"] & 1).all() != on
     assert ("cmd_wall_picture" in ep) == on
     if on:
         assert ep["cmd_wall_picture"].all() and len(ep["cmd_wall_picture"]) == len(ep["action_id"])
-    with pytest.raises(SystemExit):
-        live("--wall-map")
 
 
 def test_own_first_commands(live):
-    ep, _ = live("--commands", "--command", "<ORIENT _ _ _>")
+    ep, _ = live("--command", "<ORIENT _ _ _>")
     assert list(ep["cmd_texts"]) == ["<ORIENT _ _ _>"] and TURN_LEFT in ep["action_id"] and FORWARD not in ep["action_id"]
     with pytest.raises(SystemExit):
-        live("--commands", "--command", "<ORIENT>")
+        live("--command", "<ORIENT>")
 
 
 def test_stop_while_running(live, port):
@@ -252,7 +253,7 @@ def test_stop_while_running(live, port):
         assert s["stopped"] and s["failed"] is None
         ask(port, "/end", {})
     done = outside(sender)
-    ep, _ = live("--commands", "--command-port", str(port), "--command-wait", "20", "--steps", "400")
+    ep, _ = live("--command-port", str(port), "--command-wait", "20", "--steps", "400")
     done()
     assert str(ep["termination_reason"]) == "command_stopped" and len(ep["action_id"]) < 400
 
@@ -260,9 +261,9 @@ def test_stop_while_running(live, port):
 def test_raw_pictures_only_with_the_switch(live, tmp_path):
     pytest.importorskip("cv2")
     from robot.raw_frames import load
-    ep, _ = live("--commands")
+    ep, _ = live()
     assert not (tmp_path / "raw").exists()
-    ep, _ = live("--commands", "--raw-dir", str(tmp_path / "raw"))
+    ep, _ = live("--raw-dir", str(tmp_path / "raw"))
     (f,) = (tmp_path / "raw").iterdir()
     got = list(load(f))
     assert [s for s, _ in got] == list(range(len(ep["action_id"]))) and got[0][1].shape == (480, 640, 3)
@@ -278,7 +279,7 @@ def test_gyro_is_only_written_down_with_the_switch(live, monkeypatch, on):
             return f"INFO:50 3 40 7.4 | 0:300 | G:0.10,-0.20,{self.n}.00 A:0.00,0.10,9.81"
     monkeypatch.setattr(Bridge, "robot", Robot(), raising=False)
     monkeypatch.setattr(Bridge, "capture_rgb", lambda self: (time.sleep(0.03), np.full((480, 640, 3), 90, np.uint8))[1:] + (0.0,))
-    ep, _ = live("--commands", *["--gyro-log", "--gyro-still", "0.5"][:3 * on])
+    ep, _ = live(*["--gyro-log", "--gyro-still", "0.5"][:3 * on])
     assert ("gyro_log" in ep) == ("gyro_step_t" in ep) == on
     if not on:
         return
@@ -307,7 +308,7 @@ def test_pose_with_the_gyro_of_the_robot(live, port, monkeypatch, new_software):
     monkeypatch.setattr(L, "_call", call)
     monkeypatch.setattr(Bridge, "robot", Robot(), raising=False)
     monkeypatch.setattr(Bridge, "capture_rgb", lambda self: (time.sleep(0.03), np.full((480, 640, 3), 90, np.uint8))[1:] + (0.0,))
-    args = "--commands", "--home-e3a", "gyro", "--gyro-still", "0.5"
+    args = "--home-e3a", "gyro", "--gyro-still", "0.5"
     if not new_software:
         with pytest.raises(SystemExit, match="Drehwinkel"):
             live(*args)
@@ -349,7 +350,7 @@ def test_bearing_head(live, monkeypatch, server):
     got = []
     from robot.planner.gyro_pose import GyroPose
     monkeypatch.setattr(GyroPose, "bearing", lambda self, b, cans=None: got.append((list(b), cans if cans is None else list(cans))))
-    args = ["--commands", "--home-e3a", "gyro", "--gyro-still", "0.5"] + ["--bearing-head", "b1@0"] * (server != "off")
+    args = ["--home-e3a", "gyro", "--gyro-still", "0.5"] + ["--bearing-head", "b1@0"] * (server != "off")
     args += ["--can-bearing", "--rail-pose"] * (server == "cans")
     if server == "old":
         with pytest.raises(SystemExit, match="policy_server"):
@@ -390,7 +391,7 @@ def test_lost_alarm(live, port, monkeypatch, how):
             ask(port, "/end", {}) if wait_for(port, "waiting") else None
     done = outside(sender) if how in ("pose", "end") else lambda: None
     link = [] if how == "no link" else ["--command-port", str(port), "--command-wait", "5"]
-    ep, _ = live("--commands", "--command", FAR, *link, "--lost-alarm", "0.3" if how == "nobody" else "20", "--steps", "60")
+    ep, _ = live("--command", FAR, *link, "--lost-alarm", "0.3" if how == "nobody" else "20", "--steps", "60")
     done()
     alarms, orients = json.loads(str(ep["cmd_alarms"])), json.loads(str(ep["cmd_orients"]))
     assert len(alarms) >= 1 and alarms[0]["t"] == 3
@@ -402,6 +403,3 @@ def test_lost_alarm(live, port, monkeypatch, how):
         assert int(ep["cmd_self_orients"]) >= 1 and orients and TURN_LEFT in ep["action_id"]
 
 
-def test_lost_alarm_needs_commands(live):
-    with pytest.raises(SystemExit):
-        live("--lost-alarm", "5")

@@ -2,9 +2,7 @@
 
 import numpy as np
 
-from robot.live_fsm import (capture_stop_run, capture_vote, creep_instead_of_stop, head_votes_fire, pixel_strong_fires,
-                             timeout_fails)
-from sim.safety_detector import ACTION_FORWARD, ACTION_STOP
+from robot.capture import capture_vote, head_votes_fire, pixel_strong_fires
 
 
 def test_pixel_bit_alone_still_votes():
@@ -38,34 +36,6 @@ def test_pixel_gate_blocks_wrong_can():
     assert capture_vote(True, None, 2, 0.5, pixel_gate=0.2) == (True, False)
 
 
-def test_timeout_capture_rule():
-    # alt: am letzten Schritt reicht 1 Stimme fuer den Heimweg, nur 0 Stimmen = capture_failed
-    assert timeout_fails(0, True, False, None) is True
-    assert timeout_fails(1, True, False, None) is False
-    # --no-timeout-capture: unter --capture-votes Stimmen = capture_failed
-    assert timeout_fails(1, True, False, 3) is True
-    assert timeout_fails(2, True, False, 3) is True
-    assert timeout_fails(3, True, False, 3) is False
-    # nur am letzten Schritt, und --home-without-capture hat Vorrang
-    assert timeout_fails(0, False, False, 3) is False
-    assert timeout_fails(0, True, True, 3) is False
-
-
-def test_nudge_room_measures_the_way_to_the_rail_in_driving_direction():
-    import math
-    from robot.live_fsm import nudge_room_m
-    st = {"gt_valid": True, "robot_xy_yaw": [-0.63, -0.15, math.pi], "cans_xy": [None, None, None, [-0.66, -0.13]],
-          "cans_valid": [False, False, False, True]}
-    assert abs(nudge_room_m(st, 3) - 0.09) < 1e-6          # f09 Lauf 4: Dose 9 cm vor der Bande
-    st["robot_xy_yaw"] = [-0.63, -0.15, 0.0]                 # von der Bande weg: viel Platz
-    assert nudge_room_m(st, 3) > 1.0
-    st["cans_valid"][3] = False                              # Dose nicht gesehen: 13 cm vor dem Roboter
-    st["robot_xy_yaw"] = [0.0, 0.20, math.pi / 2]
-    assert abs(nudge_room_m(st, 3) - 0.07) < 1e-6
-    assert nudge_room_m({"gt_valid": False, "robot_xy_yaw": [0, 0, 0]}, 3) is None
-    assert nudge_room_m(None, 3) is None
-
-
 def test_head_vote_needs_pixel_when_requested():
     p = np.array([0.0, 0.0, 0.0, 0.9])
     assert capture_vote(False, p, 3, 0.5, 0.1) == (True, True)
@@ -81,23 +51,6 @@ def test_pixel_strong_needs_near_distance_when_requested():
     assert pixel_strong_fires(px, [0, 1] * 4, 8, max_dist=1)
     assert not pixel_strong_fires([True] * 7 + [False], [0] * 8, 8, max_dist=1)
     assert not pixel_strong_fires(px, [0] * 8, 0, max_dist=1)       # Regel aus
-
-
-def test_creep_instead_of_stop_only_when_near_and_unconfirmed():
-    near, mid, gone = 0x009, 0x019, 0x008                           # vis=1 dist0 / vis=1 dist1 / vis=0
-    assert creep_instead_of_stop(ACTION_STOP, 0, 3, near, 4)         # vq2 Gelb: STOP bei 0,24 m
-    assert not creep_instead_of_stop(ACTION_STOP, 0, 3, near, 0)     # Budget aufgebraucht / aus
-    assert not creep_instead_of_stop(ACTION_FORWARD, 0, 3, near, 4)  # FSM faehrt ohnehin
-    assert not creep_instead_of_stop(ACTION_STOP, 3, 3, near, 4)     # Fang bestaetigt
-    assert not creep_instead_of_stop(ACTION_STOP, 0, 3, mid, 4)      # Dose noch nicht ganz nah
-    assert not creep_instead_of_stop(ACTION_STOP, 0, 3, gone, 4)     # Dose nicht sichtbar
-
-
-def test_creep_stop_does_not_count_as_capture():
-    assert capture_stop_run(0, True, ACTION_STOP, False) == 1         # alter Weg: STOP + Pixel = Fang
-    assert capture_stop_run(0, True, ACTION_STOP, True) == 0          # vq3 Gelb: STOP wird zu FORWARD, kein Fang
-    assert capture_stop_run(2, True, ACTION_FORWARD, False) == 0
-    assert capture_stop_run(0, False, ACTION_STOP, False) == 0
 
 
 def test_head_votes_fire_without_pixel():
