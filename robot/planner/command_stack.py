@@ -52,6 +52,7 @@ from .orient import LAST, SIGMA, Turn
 from .rl_push import RL_ACT_DIM, RLPushStack, legal_action_mask, ray_wall_dists
 
 STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40}
+NEARER_M = 0.05                 # what counts as nearer for no_progress_steps
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
 LOST_STEPS = 3                  # ... in this many sightings
 SEARCH_STEPS = 30               # turn on the spot this long before not_found is reported
@@ -125,6 +126,9 @@ class CommandStack:
         # All side steps spent and the can still further beside the middle of the board than this: FAILED unreachable. Without it
         # the robot says DONE although it knows better (vd16e_1: 15.5 cm, believed 15.7). From the profile, None = off.
         self.beside_fails_m = beside_fails_m
+        # Steps since the running GRAB, TRANSPORT or GO last came NEARER_M nearer to its can or target than ever before.
+        # Written down and shown in status(), nothing reads it: stopping or asking at 60 did not pay off (wiki/20 section 11).
+        self.no_progress_steps, self._best = 0, math.inf
         self.still_steps = 0                # walking steps the pose memory was not told about: standstill at the board
         self._walk: tuple[int, float] | None = None         # last executed action, not yet told to the pose memory
         self._away = 0
@@ -244,6 +248,7 @@ class CommandStack:
                 self._now = (st, cs)
             self._close(reason, st, cs)
         self.steps += 1
+        self._progress(st)
         return self._run(st, cs, pan, safety_bits)
 
     def _wind(self, st: E3aState, cs: CaptureState) -> None:
@@ -378,7 +383,8 @@ class CommandStack:
                     held=None if self.held is None else CAN_COLORS[self.held], pose=self.pf.pose,
                     pose_valid=bool(self.pf.pose_valid), sigma=np.sqrt(np.diag(self.pf.cov)),
                     cans={c: xy[k] for k, c in enumerate(CAN_COLORS) if known[k]},
-                    goal_range=seen[-1][0] if seen else None, twist=round(self.wound, 1))
+                    goal_range=seen[-1][0] if seen else None, twist=round(self.wound, 1),
+                    no_progress_steps=self.no_progress_steps)
 
     # -- command bookkeeping -----------------------------------------------------------------------------------------
     def _point_tc(self) -> None:
@@ -418,6 +424,7 @@ class CommandStack:
             self.failed = reports[0].split()[1]
             return None
         self.order, self.steps, self._away, self._overshot, self._side = o, 0, 0, False, 0
+        self.no_progress_steps, self._best = 0, math.inf
         self.assisted |= o.small and work_left
         self.expert.wp = None
         if o.action == "GRAB":
@@ -478,6 +485,23 @@ class CommandStack:
     def _stuck_beside(self, st: E3aState) -> bool:
         return (self.beside_fails_m is not None and 0 < self.side_steps <= self._side and st.pose_valid
                 and abs(body_thing("gripper", st.pose_xy_yaw).xy[1]) > self.beside_fails_m)
+
+    def _progress(self, st: E3aState) -> None:
+        o, d = self.order, math.inf
+        if o.action == "GRAB":
+            pos, vis = self.rl._seen
+            if vis is not None and vis[o.can] > 0.5:
+                d = math.hypot(*pos[o.can])
+        elif o.action in ("TRANSPORT", "GO"):
+            if st.pose_valid and o.target_xy is not None:
+                me = st.pose_xy_yaw[:2] if o.action == "GO" else body_thing("gripper", st.pose_xy_yaw).xy
+                d = math.hypot(o.target_xy[0] - me[0], o.target_xy[1] - me[1])
+        else:
+            return
+        if d < self._best - NEARER_M:
+            self._best, self.no_progress_steps = d, 0
+        else:
+            self.no_progress_steps += 1
 
     def _is_lost(self, st: E3aState, cs: CaptureState) -> bool:
         k = self.held

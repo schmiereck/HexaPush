@@ -357,6 +357,7 @@ def main() -> None:
     prev_active_tc = int(stack.expert.tc)
     prev_cyc = 1.0
     cmd_index: list[int] = []
+    no_progress: list[int] = []
     cmd_still: list[bool] = []
     stk_phase: list[str] = []
     stk_pose: list[np.ndarray] = []
@@ -513,6 +514,7 @@ def main() -> None:
                 total_steps += 5
             prop = stack.decide(pan_deg, cs_live, safety_bits=sb)
             cmd_index.append(stack.i)
+            no_progress.append(stack.no_progress_steps)
             for _, text in stack.log[n_log:]:
                 print(f"[live_fsm] Befehl: {text}", flush=True)
             cycles = 1.0
@@ -717,6 +719,7 @@ def main() -> None:
         cmd_failed=np.asarray(stack.failed or ""),
         cmd_finished=np.asarray(bool(stack.finished)),
         cmd_index=np.asarray(cmd_index[:len(phases)], np.int16),
+        cmd_no_progress_steps=np.asarray(no_progress[:len(phases)], np.int16),
         cmd_standstill=np.asarray(cmd_still[:len(phases)], bool),
         cmd_regrabs=np.asarray(int(stack.regrabs), np.int16),
         cmd_search_steps=np.asarray(int(stack.search_steps), np.int16),

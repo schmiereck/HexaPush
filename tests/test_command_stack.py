@@ -250,6 +250,41 @@ def test_can_that_stays_beside_the_board_is_not_done(fails_at, y, failed):
     assert s.held == 0 and sum("DONE" in text for _, text in s.log) == (1 if failed else 2)
 
 
+class Wedged(Map):
+    """The legs walk, the robot does not leave the spot and knows it."""
+
+    def move(self, a, cycles):
+        super().move(0, cycles)
+
+
+def test_no_progress_steps_count_up_when_the_robot_comes_no_nearer():
+    s = CommandStack(SteerNet(), ["<GO _ <in _ _ <field _ _ middle _ _> _> _>"], Wedged((0.5, 0.2, 0.0), {}), "planner")
+    seen = []
+    while not s.asks:
+        s.step(np.zeros((6, 2)), np.zeros(6), 0.0, CaptureState())
+        seen.append(s.status()["no_progress_steps"])
+    assert seen[:4] == [0, 1, 2, 3] and max(seen) == 119 and s.failed == "unreachable"      # shown only, ends as before
+
+
+def test_believed_walking_past_the_target_is_no_progress():
+    """The map walks on behind the board (live up to 1 m): the best distance does not get better any more."""
+    s = CommandStack(SteerNet(), goal_commands(1), Map((0.45, 0.0, 0.0), {0: (0.585, 0.0)}), "planner")
+    cs = CaptureState(pixel_target_in_pusher=True)
+    for _ in range(40):
+        s.step(np.zeros((6, 2)), np.zeros(6), 0.0, cs)
+    assert s.order.action == "TRANSPORT" and 25 < s.no_progress_steps < 40
+
+
+def test_no_progress_steps_stay_low_on_the_way_and_start_anew_with_each_command():
+    top = {}
+
+    def note(w, t):
+        if w.s.order is not None:
+            top.setdefault(w.s.i, []).append(w.s.no_progress_steps)
+    w = World(goal_commands(0)).run(each=note)
+    assert w.s.finished and max(top[1]) < 15 and max(top[3]) < 25 and top[3][0] <= 1
+
+
 def test_side_check_starts_anew_with_the_next_transport():
     s = CommandStack(SteerNet(), goal_commands(1), Map((0.55, 0.12, 0.0), {0: (0.685, 0.12)}), "planner", side_steps=2)
     st = s.rl.state(0.0, np.zeros(6), np.zeros((6, 2)))

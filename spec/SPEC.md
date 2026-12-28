@@ -133,6 +133,7 @@ Identisch in `sim/` und `robot/` über [sim/safety_detector.py](file:///C:/Users
 - **`action_id[t]` wird nach Beobachtung des Bildes `t` ausgeführt** und führt zum Folgebild `t + 1`.
 - Basis-Felder in jeder `.npz` (indiziert in `episodes_index.csv`): `fovea_rgb [T,3,48,48]`, `periph_rgb [T,3,16,16]`, `head_pan_deg [T]`, `head_tilt_deg [T]`, `task_id [T]`, `action_id [T]`, `safety_bits [T]`, `timestamp_sec [T]`, `done [T]`, `success`, `termination_reason`, `source`.
 - **Zusatzfelder in `live_fsm.py` (Mehrphasen-Läufe `capture` → `release` → `home`):** `phase [T]`, `mirror [T]`, `amount_cycles [T]`, `code_v0 [T]`, `port_word [T]`, `fsm_state [T]`, `fsm_proposed_action [T]`, `gru_proposed_action [T]`, `encoder`, `fsm_npz`, `home_npz`, `hold_sec`, `head_dt_sec`. Nur in Aufnahmen des alten Ablaufs (Git-Tag `pre-step3-legacy-cleanup`): `mirror`, `fsm_state`, `gru_proposed_action`, `fsm_npz`, `home_npz`.
+- **`cmd_no_progress_steps [T]`** (auch `no_progress_steps` in `/status`): Schritte, seit der laufende `GRAB`, `TRANSPORT` oder `GO` zuletzt 5 cm näher an Dose oder Ziel kam als je zuvor. Nur mitgeschrieben, ohne Einfluss auf das Verhalten.
 - **Zusatzfelder in `live_scan.py` (360°-Kalibrier- & Farb-Scans):** `pos_id` (lecksicherer Train/Test-Split nach Aufstellort), `light` (`"evening_lamp"` / `"lamp_off"`), `heading0`, `moving [T]`, `turn_index [T]`, `turn_cycles_cum [T]`, `pan_target_deg [T]`, `tilt_target_deg [T]`.
 
 ### 5.2 Wahrheitsfelder (`gt_*`) aus Simulation **und** Deckenkamera-Orakel (`overhead_v1`)
