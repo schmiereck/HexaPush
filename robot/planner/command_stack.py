@@ -107,7 +107,8 @@ class CommandStack:
         self._regrabs_before = 0            # those of earlier sequences do not count against max_regrabs
         self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
         self.ref_search_steps = 0           # those of them that looked for a can the target names
-        self._ref_steps, self._ref_over, self._ref_now = 0, False, False       # once per command sequence; the last step was one
+        self._ref_steps, self._ref_over = 0, False         # once per command sequence
+        self._looking = False               # the last step was a search: keep the direction, also when the target can is known
         self.assisted = False               # small-step command before the last GRAB / TRANSPORT: no success (rule 3)
         self.range = GoalRange()
         # The measured distance says "arrived", but the own pose says the can is beside the board: walk on for at most this
@@ -274,7 +275,7 @@ class CommandStack:
         if not busy or cs.pixel_target_in_pusher or (st.can_known[k] and int(st.can_age_steps[k]) == 0):
             self._blind = [self.wound, self.wound]
         self._blind = [min(self._blind[0], self.wound), max(self._blind[1], self.wound)]
-        if (st.can_known[k] and not self._ref_now) or (self.order is not None and not busy):
+        if (st.can_known[k] and not self._looking) or (self.order is not None and not busy):
             self._search_dir = None
 
     def _other_way(self, a: int) -> int:
@@ -421,6 +422,7 @@ class CommandStack:
 
     def _look_around(self, st: E3aState, cs: CaptureState) -> int:
         self.search_steps += 1
+        self._looking = True
         self.expert.phase = "search"
         return self._act(Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search"), st, cs)
 
@@ -440,8 +442,8 @@ class CommandStack:
         return False
 
     def _start(self, st: E3aState, cs: CaptureState) -> int | None:
-        self._ref_now = self._ref_missing(st)
-        if self._ref_now:
+        self._looking = False
+        if self._ref_missing(st):
             self._ref_steps += 1
             self.ref_search_steps += 1
             return self._look_around(st, cs)
