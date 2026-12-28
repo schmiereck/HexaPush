@@ -368,17 +368,21 @@ class RLPushEnvV2:
         return np.zeros(OBS_V2_DIM, np.float32) if self.ask is None or self.ask.obs is None else self.ask.obs
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, dict]:
+        """At the end by DONE or FAILED obs is zero. When only the time is over (info["truncated"]) it is the last one the net was
+        or would have been asked with: nothing really ended, the learner has to go on with its value."""
         if self.ask is None or self.done or self.ask.obs is None:
             raise RuntimeError("reset() first, and only without a net")
         a = int(action)
         if not 0 <= a < RL_ACT_DIM:
             raise ValueError(f"action {a} not in 0..{RL_ACT_DIM - 1}")
         self.net_steps += 1
-        s = self.stack
+        s, asked = self.stack, self.ask.obs
         s.rl.last = (s.rl.last[0], a, a, None)
         r = self._move(s.net_action(a, self.bits)) + self._until_asked()
-        if self.done:
+        if self.done and self.reason != "time":
             self.ask.obs = None
+        elif self.done and self.ask.obs is None:                # time over while the robot was glancing or searching
+            self.ask.obs = asked
         return self._obs(), float(r), self.done, self.info()
 
     def rollout(self, seed: int | None = None, scene: dict | None = None, slip: bool | None = None) -> dict:
@@ -390,7 +394,7 @@ class RLPushEnvV2:
     def info(self) -> dict:
         s = self.stack
         true = bool(self.done and self.true)
-        return dict(kind=self.kind, task=self.tc * 2 + self.tg, reason=self.reason, true=true,
+        return dict(kind=self.kind, task=self.tc * 2 + self.tg, reason=self.reason, truncated=self.reason == "time", true=true,
                     alone=bool(true and self.reason in ("DONE", "time")) if self.kind == "deliver" else bool(true and self.reason == "DONE"),
                     steps=self.t, net_steps=self.net_steps, blocked=self.blocked, captured=self.captured, wrong_capture=self.wrong,
                     foreign_moved_cm=round(100 * max(math.hypot(*(self.cans[k] - self.cans0[k])) for k in range(4) if k != self.tc), 1),

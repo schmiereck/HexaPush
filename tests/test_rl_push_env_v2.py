@@ -193,6 +193,20 @@ def test_the_trained_answer_goes_through_the_same_stack():
     inside.close(), outside.close()
 
 
+def test_last_obs_is_kept_when_only_the_time_is_over():
+    env, rng, seen = VecRLPushEnvV2(2, noise_file(p=0.8, vote=0.8), base_seed=5, max_steps=25), np.random.default_rng(0), {True: 0, False: 0}
+    env.reset()
+    for _ in range(400):
+        for i in env.step(rng.integers(0, 7, 2))[3]:
+            if "terminal_obs" in i:
+                assert i["truncated"] == (i["reason"] == "time") == bool(np.any(i["terminal_obs"]))
+                seen[i["truncated"]] += 1
+        if seen[True] >= 6 and seen[False] >= 1:
+            break
+    assert seen[True] >= 6 and seen[False] >= 1
+    env.close()
+
+
 def test_vector_env_starts_anew():
     env = VecRLPushEnvV2(2, noise_file(), base_seed=3, max_steps=4)
     obs, infos = env.reset()
