@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from robot.language.describe import receive, report, statement, success_statement
 from robot.language.geometry import CAN_R, GRIPPER_AHEAD, MeaningError, can_thing
-from robot.language.grammar import GrammarError
+from robot.language.grammar import GrammarError, parse
 from robot.language.resolver import RELEASE_BACK_M, Refusal, goal_margin, resolve
 from robot.language.world import CAN_COLORS, WorldState
 
@@ -352,6 +352,8 @@ def judge(case: Case, r: DryRobot, sent: list[str], start: dict) -> list[str]:
 
 # -- the talk ------------------------------------------------------------------------------------------------------------
 def _answer(sent: list[str], status: dict) -> str:
+    if not status["cans"]:                  # an empty list reads like "no cans there": the LLM then drives to the target first
+        status = {**status, "cans": "not seen yet"}
     return f"Robot: {json.dumps(status, ensure_ascii=False)}\n{in_short(sent, status)}"
 
 
@@ -391,6 +393,27 @@ def converse(r, text: str, ask) -> dict:
         talk.append({"role": "user", "content": _answer(cmds, r.status())})
     return dict(end=end, sent=sent, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, seconds=round(time.perf_counter() - t0, 1),
                 talk=talk[1:])
+
+
+def misunderstood(case: Case, sent: list[str]) -> list[str]:
+    """What is wrong with the orders themselves, whatever the robot made of them: the last TRANSPORT of each can counts."""
+    held, last, bad = case.held, {}, []
+    for t in sent:
+        v = parse(t)
+        if v["action"] == "GRAB":
+            held = v["object.color"] if v["object.class"] == "can" else None
+        elif v["action"] == "TRANSPORT" and held:
+            last[held] = {k: x for k, x in v.items() if not k.startswith("object.")}
+    for c, to in case.expect.items():
+        want = parse(f"<TRANSPORT _ {to} {f'<can {case.avoid} _ _ _>' if case.avoid else '_'}>")
+        want = {k: x for k, x in want.items() if not k.startswith("object.")}
+        if c not in last:
+            bad.append(f"{c} never brought anywhere")
+        elif {k: x for k, x in last[c].items() if not k.startswith("avoid")} != {k: x for k, x in want.items() if not k.startswith("avoid")}:
+            bad.append(f"{c} brought to another place")
+        elif case.avoid and last[c] != want:
+            bad.append(f"{case.avoid} not named as avoid")
+    return bad + [f"{c} brought away unasked" for c in last if c not in case.expect]
 
 
 def needless(case: Case, sent: list[str]) -> bool:

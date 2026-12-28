@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bench.llm_dry import CANS, CASES, NEXT, Case, converse, needless, ollama
+from bench.llm_dry import CANS, CASES, NEXT, Case, converse, misunderstood, needless, ollama
 from robot.language.describe import statement
 from robot.language.geometry import CAN_R, MeaningError, can_thing
 from robot.language.grammar import render
@@ -206,7 +206,7 @@ def run_sim_case(env: RLPushEnvV2, case: Case, seed: int, ask) -> dict:
         end, sent = c.pop("end"), c.pop("sent")
         wrong = sim.judge() + ([] if end == "finished" else [end])
         fails = [m["content"].split("FAILED (")[1].split(")")[0] for m in c["talk"] if m["role"] == "user" and "FAILED (" in m["content"]]
-        return dict(case=case.name, seed=seed, ok=not wrong, wrong=wrong, failed=fails, steps=env.t, needless_avoid=needless(case, sent),
+        return dict(case=case.name, seed=seed, ok=not wrong, wrong=wrong, failed=fails, steps=env.t, needless_avoid=needless(case, sent), misunderstood=misunderstood(case, sent),
                     moved_cm={k: round(100 * v, 1) for k, v in sim.moved().items()}, **c)
     finally:
         if sim.thread.is_alive():
@@ -248,7 +248,7 @@ def main() -> None:
                 print(json.dumps(dict(model=a.model or "right commands", **r), ensure_ascii=False), file=out, flush=True)
     env.close()
     k = [r for r in rows if r["ok"] is not None]
-    print(f"solved {sum(r['ok'] for r in k)} of {len(k)}, without any FAILED {sum(r['ok'] and not r['failed'] for r in k)}, not started {len(rows) - len(k)}")
+    print(f"understood {sum(not r['misunderstood'] for r in k)} of {len(k)}, solved {sum(r['ok'] for r in k)}, without any FAILED {sum(r['ok'] and not r['failed'] for r in k)}, not started {len(rows) - len(k)}")
 
 
 if __name__ == "__main__":

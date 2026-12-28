@@ -5,7 +5,7 @@ import threading
 
 import pytest
 
-from bench.llm_dry import CASES, NEXT, converse, in_short
+from bench.llm_dry import CASES, NEXT, converse, in_short, misunderstood
 from bench.llm_sim import LinkRobot, SimRobot, right_commands, run_sim_case
 from robot.planner.command_link import CommandLink
 from sim.rl_push_env_v2 import RLPushEnvV2
@@ -132,3 +132,26 @@ def test_reference_goes_back_to_the_grab_of_the_same_can():
 def test_an_unnoticed_loss_gets_the_advice_to_grab_again(held, command, advice):
     text = in_short([command], dict(reports=[], failed="precondition", held=held, cans=[], done=0))
     assert (NEXT["lost"] in text) == (advice == "lost")
+
+
+@pytest.mark.parametrize("c", [c for c in CASES if c.good], ids=lambda c: c.name)
+def test_right_answers_are_understood(c):
+    assert misunderstood(c, [t for g in c.good for t in g]) == []            # good: one answer after the other
+
+
+def test_orders_are_judged_apart_from_the_driving():
+    t01, avoid = case("t01"), case("t05")                                    # t05: red to goal A, yellow must not be touched
+    named = T.replace("<TRANSPORT _ ", "<TRANSPORT <can red _ _ _ _> ")
+    assert misunderstood(t01, [GRAB, named, RELEASE]) == []                  # naming the held can is fine
+    assert misunderstood(t01, [GRAB, T.replace("goal _ A", "goal _ B"), T]) == []        # corrected later
+    assert misunderstood(t01, [GRAB, T.replace("goal _ A", "goal _ B")]) == ["red brought to another place"]
+    assert misunderstood(t01, []) == ["red never brought anywhere"]
+    assert misunderstood(avoid, [GRAB, T]) == ["yellow not named as avoid"]
+    assert misunderstood(case("e05"), [GRAB, T]) == ["red brought away unasked"]
+
+
+def test_cans_not_seen_yet_are_not_an_empty_list():
+    class Blind:
+        def status(self):
+            return dict(reports=[], failed=None, held=None, cans=[], done=0)
+    assert '"cans": "not seen yet"' in converse(Blind(), "x", Script())["talk"][0]["content"]
