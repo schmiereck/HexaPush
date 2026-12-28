@@ -100,6 +100,21 @@ def test_the_pattern_lets_every_solution_through_and_no_miscounted_sentence():
         assert not p.match(t), t
 
 
+@pytest.mark.parametrize("name", ["e01", "e02", "e03", "e04", "v09", "v10", "w10"])
+def test_the_advice_after_a_failure_solves_the_case(name):
+    """Somebody who only does what the plain words say gets there."""
+    todo = list(BY[name].good[0])
+
+    def ask(talk):
+        last = talk[-1]["content"]
+        if "FAILED" not in last:
+            return END if len(talk) > 2 else answers(todo)(talk)
+        i = int(last.split("Command ")[1].split()[0]) - 1
+        send = todo if "GRAB it again" in last else todo[i:]
+        return answers((["<ORIENT _ _ _>"] if "ORIENT, then" in last else []) + send)(talk)
+    assert run_case(BY[name], ask)["ok"]
+
+
 def test_an_unknown_colour_can_be_written_and_is_refused_by_the_robot():
     """A closed list of colours made the model move the yellow can when it was asked for the orange one."""
     t = "<GRAB <can orange _ _ _ _> _ _>"
@@ -114,6 +129,7 @@ def test_the_status_in_plain_words():
     r.command(go)
     t = in_short(go, r.status())
     assert "Command 2 of 3 FAILED (unreachable): <TRANSPORT" in t and "The red can is in the gripper" in t
+    assert "send this command and the rest again" in t
     r.command(go[1:2])
     assert "not set down yet" in in_short(go[1:2], r.status())
     r.command(go[2:])

@@ -86,11 +86,20 @@ SCHEMA = {"type": "object", "properties": {"commands": {"type": "array", "items"
                                            "say": {"type": "string"}}, "required": ["commands", "say"]}
 
 
+# What to do after FAILED, for every order alike. lost: the can is no longer in the gripper, so TRANSPORT alone cannot go on.
+NEXT = {"not_found": "Not finished: ORIENT, then send this command and the rest again.",
+        "lost": "Not finished: the can slipped out. GRAB it again, then TRANSPORT and RELEASE.",
+        "pose_unknown": "Not finished: ORIENT, then send this command and the rest again.",
+        "unreachable": "Not finished: send this command and the rest again.",
+        "ambiguous": "Not finished: say more exactly which thing you mean."}
+
+
 def in_short(sent: list[str], status: dict) -> str:
     """The status in plain words, made from the answer of the robot alone. Belongs to the side of the LLM, not into the robot."""
     out, done = [], sum(t.startswith("<DONE ") for t in status["reports"])
     if status["failed"]:
         out.append(f"Command {done + 1} of {len(sent)} FAILED ({status['failed']}): {sent[done]}. The {done} before it are done, the rest was dropped.")
+        out += [NEXT[status["failed"]]] if status["failed"] in NEXT else []
     elif sent:
         out.append(f"All {len(sent)} commands are done." + (" But the can is not set down yet, so you are not finished." if status["held"]
                    else " If this was all the human wanted, answer with empty commands."))
@@ -387,7 +396,9 @@ def run_case(case: Case, ask) -> dict:
 def ollama(model: str, url: str = "http://127.0.0.1:11434", timeout: float = 600.0):
     """A local model. Only the machine itself is asked, nothing leaves it."""
     def ask(messages) -> str:
-        body = dict(model=model, messages=messages, stream=False, format=SCHEMA, options=dict(temperature=0, seed=1, num_ctx=8192))
+        body = dict(model=model, messages=messages, stream=False, think=False, format=SCHEMA,
+                    # the penalties of some models would punish the many _ of a sentence
+                    options=dict(temperature=0, seed=1, num_ctx=8192, presence_penalty=0, frequency_penalty=0, repeat_penalty=1))
         q = urllib.request.Request(url + "/api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"})
         with urllib.request.urlopen(q, timeout=timeout) as f:
             return json.load(f)["message"]["content"]
