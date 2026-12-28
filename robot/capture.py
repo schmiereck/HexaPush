@@ -49,6 +49,12 @@ def capture_vote(pixel_cip: bool, learned_p: np.ndarray | None, target_can: int,
     return pixel or learned, learned
 
 
+def head_thresholds(answer: dict, given: float | None = None) -> np.ndarray:
+    """[4] threshold per can colour for the learned head: the value given by hand, else what policy_server names (hexa_cip)."""
+    t = given if given is not None else answer.get("thr_color", answer["thr"])
+    return np.broadcast_to(np.asarray(t, np.float32), (4,)).copy()
+
+
 @dataclass
 class CaptureParams:
     window: int = 8

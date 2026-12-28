@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from robot.capture import CaptureParams, CaptureVote, capture_vote, head_votes_fire, pixel_strong_fires
+from robot.capture import CaptureParams, CaptureVote, capture_vote, head_thresholds, head_votes_fire, pixel_strong_fires
 from robot.profile import ROOT, capture_params, label, live_defaults, load, sim_player, stack_params
 
 
@@ -46,6 +46,20 @@ def test_values_without_a_switch():
     assert factor("robot_v2", "b2@0") == factor("robot_v2", None) == factor("robot_v1", "b1@0") == factor(None, "b1@0") == 1.0
     assert live_defaults("robot_v2", "h1")["bearing_head"] is None          # h1 takes no bearing head, so no factor
     assert [stack_params(p, None)["beside_fails_m"] for p in ("robot_v1", "robot_v2", "robot_v3", None)] == [None, None, 0.105, None]
+
+
+def test_robot_v4_is_robot_v3_with_the_new_pusher_net():
+    a, b = load("robot_v3"), load("robot_v4")
+    assert {k: v for k, v in b["live"].items() if a["live"].get(k) != v} == {"cip_encoder": "evC@0", "capture_head_needs_pixel": False}
+    assert a["live"].keys() == b["live"].keys()
+    assert {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)} == {"name", "about", "live"}
+
+
+def test_thresholds_per_colour():
+    per_colour = {"ok": True, "thr": 0.893, "thr_color": [0.817, 0.747, 0.893, 0.883]}
+    assert head_thresholds(per_colour) == pytest.approx([0.817, 0.747, 0.893, 0.883])
+    assert head_thresholds({"ok": True, "thr": 0.5}).tolist() == [0.5] * 4          # the old pusher nets
+    assert head_thresholds(per_colour, 0.6) == pytest.approx([0.6] * 4)             # --capture-learned-thr wins
 
 
 def old_inline(steps, p, thr):

@@ -42,7 +42,7 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 from robot.episode_io import EpisodeRecorder
 from robot.planner.contracts import CaptureState
 from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
-from robot.capture import CaptureVote
+from robot.capture import CaptureVote, head_thresholds
 from robot.picture_watch import PictureWatch
 from robot.profile import capture_params, label as profile_label, live_defaults, stack_params
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
@@ -320,7 +320,7 @@ def main() -> None:
     if server_e3a:                                          # (NetResearch yaw0)
         _call(conn, {"op": "hexa_e3a_reset", "yaw0": yaw_start})
     range_key = {"cls": "dist_cls", "geo": "dist_geo"}[args.range_head]
-    learned_thr = args.capture_learned_thr
+    learned_thr: np.ndarray | None = None                  # [4] per can colour
     learned_ps: list[np.ndarray] = []
     learned_votes: list[bool] = []
 
@@ -499,13 +499,14 @@ def main() -> None:
             need_cip = args.capture_learned and (
                 phase == "capture" or stack.expert.phase not in ("release", "home", "home_face", "done"))
             if need_cip:
-                h_cip, a_cip = _call(conn, {"op": "hexa_cip"}, arrs)
+                h_cip, a_cip = _call(conn, {"op": "hexa_cip"}, {**arrs, "rgb": rgb[None]})    # rgb: only evC looks at it
                 learned_p = np.asarray(a_cip["p"][0], np.float32)
                 if learned_thr is None:
-                    learned_thr = float(h_cip["thr"])
+                    learned_thr = head_thresholds(h_cip, args.capture_learned_thr)
             px_bit = bool((sb >> BIT_CAN_IN_PUSHER) & 1)       # filtered by the tracker
             tag0 = stack.last[0].phase_tag if stack.last is not None else ""
-            target_in_pusher = vote.step(px_bit, learned_p, active_tc, learned_thr, code, stack.expert, tag0)
+            target_in_pusher = vote.step(px_bit, learned_p, active_tc, None if learned_thr is None else float(learned_thr[active_tc]),
+                                         code, stack.expert, tag0)
             cs_live = CaptureState(pixel_target_in_pusher=target_in_pusher, pixel_any_in_pusher=px_bit)
             n_log = len(stack.log)
             if link is not None and link.stop_asked():
@@ -602,7 +603,7 @@ def main() -> None:
             raw_codes.append(raw_code)
             learned_ps.append(learned_p if learned_p is not None else np.full(4, np.nan, np.float32))
             learned_votes.append(bool(phase == "capture" and learned_p is not None
-                                      and learned_thr is not None and learned_p[active_tc] >= learned_thr))
+                                      and learned_thr is not None and learned_p[active_tc] >= learned_thr[active_tc]))
             phases.append(phase)
             proposed.append(prop)
             amounts.append(cycles)
@@ -693,7 +694,8 @@ def main() -> None:
         amount_cycles=np.asarray(amounts, np.float32),
         learned_cip_p=np.asarray(learned_ps, np.float32).reshape(-1, 4),
         learned_cip=np.asarray(learned_votes, bool),
-        learned_cip_thr=np.asarray(float(learned_thr) if learned_thr is not None else np.nan, np.float32),
+        learned_cip_thr=np.asarray(float(learned_thr.max()) if learned_thr is not None else np.nan, np.float32),
+        learned_cip_thr_color=np.asarray(learned_thr if learned_thr is not None else np.full(4, np.nan), np.float32),
         capture_learned=np.asarray(bool(args.capture_learned)),
         cip_encoder=np.asarray(args.cip_encoder or ""),
         capture_pixel_gate=np.asarray(args.capture_pixel_gate if args.capture_pixel_gate is not None else np.nan, np.float32),
