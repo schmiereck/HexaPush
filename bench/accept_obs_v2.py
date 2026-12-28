@@ -7,6 +7,8 @@
 Sets, always the same scenes for every net, none of them ever used before; do NOT choose a checkpoint on them:
     goal   240  normal scenes, target can to a goal            rail   48  the target can lies at a long rail
     free    60  corner, rail, field, beside / between cans     avoid 120  a marked can close to the way, each scene also without the mark
+What decides (antigravity, 2026-12-28, before there was a new net): profile robot_v4 for both nets; with gyro every rule, without gyro only
+1a. Everything else is reported: the exact pose, and robot_v3 (--profile robot_v3 --sets goal,rail) if evC@0 is not confirmed live by then.
 Half of the scenes with contact slip. Commands GRAB, TRANSPORT, RELEASE; the way home does not depend on the push net and is left out.
 A net that knows the goals only (obs_v1) drives to free targets with the script push_point, so it is the comparison there by itself.
 --pose: gyro = as the robot, h1 = without gyro, true = the exact pose in every frame (free targets only: skill apart from the map).
@@ -20,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import subprocess
 import time
 from multiprocessing import Pool
 from pathlib import Path
@@ -41,6 +44,8 @@ TOUCHED_CM = 2.0                                    # a can moved further than t
 WORSE_PP = 5.0                                      # "as good as" on normal goal scenes
 NET_MS = 0.5
 POSES = ("gyro", "h1", "true")
+PROFILE = "robot_v4"
+DECIDES = {"gyro": ("1a", "1b", "2a", "2b", "3"), "h1": ("1a",)}        # the other rules are reported
 
 
 # -- the tasks ------------------------------------------------------------------------------------------------------------
@@ -276,33 +281,53 @@ def net_ms(path: str, calls: int = 3000) -> float:
     return 1000 * float(np.median(t))
 
 
+def code() -> str:
+    """The committed state of what drives: results of different robots must not be compared."""
+    out = subprocess.run(["git", "rev-parse", "HEAD:robot", "HEAD:sim", "HEAD:profiles"], cwd=B.HEXAPUSH, capture_output=True, text=True, check=True).stdout
+    return "-".join(x[:8] for x in out.split())
+
+
 def load(files: list[str]) -> dict:
-    """-> {pose: {set: {i: row}}}"""
-    out: dict = {}
+    """-> {(profile, pose): {set: {i: row}}}"""
+    out, nets = {}, set()
     for f in files:
         for line in Path(f).read_text(encoding="utf-8").splitlines():
             r = json.loads(line)
-            out.setdefault(r["pose"], {}).setdefault(r["set"], {})[r["i"]] = r
+            nets.add(r["net"])
+            out.setdefault((r["profile"], r["pose"]), {}).setdefault(r["set"], {})[r["i"]] = r
+    if len(nets) > 1:
+        raise ValueError(f"results of several nets: {', '.join(sorted(nets))}")
     return out
 
 
 def report(new_files, old_files) -> bool:
+    """Prints everything; True if every rule that decides is passed."""
     new, old, passed = load(new_files), load(old_files), True
-    for pose in POSES:
-        for who, d in (("old", old), ("new", new)):
-            for s, rows in d.get(pose, {}).items():
-                print(f"{pose:5}{who} {s:6}{describe(list(rows.values()))}")
-        if pose == "true" and pose in new and pose in old:
-            print("true pose, free targets (reported, does not decide):", paired(new[pose]["free"], old[pose]["free"], lambda r: r["solved"]))
-            continue
-        want = {"plain": SETS["avoid"], **SETS}
-        if any(len(d.get(pose, {}).get(s, ())) != n for d in (new, old) for s, n in want.items()):
-            print(f"{pose}: NOT COMPLETE, no judgement")
-            passed = False
-            continue
-        for k, (ok, q) in judge(new[pose], old[pose]).items():
-            passed &= ok
-            print(f"{pose:5}{'passed' if ok else 'FAILED'}  {k}: new {q['new']} old {q['old']} of {q['n']}, +{q['won']} -{q['lost']}, p {q['p']:.4f}")
+    if len({r["code"] for d in (new, old) for sets in d.values() for rows in sets.values() for r in rows.values()}) > 1:
+        raise ValueError("the results come from different states of robot/, sim/ or profiles/")
+    want = {"plain": SETS["avoid"], **SETS}
+    must = [(PROFILE, p) for p in DECIDES]
+    for key in must + sorted((set(new) | set(old)) - set(must)):
+        n, o = new.get(key, {}), old.get(key, {})
+        for who, d in (("old", o), ("new", n)):
+            for s, rows in d.items():
+                print(f"{' '.join(key)} {who} {s:6}{describe(list(rows.values()))}")
+        if key in must:
+            if any(len(d.get(s, ())) != k for d in (n, o) for s, k in want.items()):
+                print(f"{' '.join(key)}: NOT COMPLETE, no judgement")
+                passed = False
+                continue
+            for rule, (ok, q) in judge(n, o).items():
+                decides = rule.split()[0] in DECIDES[key[1]]
+                passed &= ok or not decides
+                print(f"{' '.join(key)} {'passed' if ok else 'FAILED'}{'' if decides else ' (reported only)'}  {rule}: "
+                      f"new {q['new']} old {q['old']} of {q['n']}, +{q['won']} -{q['lost']}, p {q['p']:.4f}")
+        else:
+            for s in sorted(set(n) & set(o)):
+                if set(n[s]) == set(o[s]):
+                    q = paired(n[s], o[s], lambda r: r["solved"])
+                    print(f"{' '.join(key)} (reported only)  {s}: solved new {q['new']} old {q['old']} of {q['n']}, +{q['won']} -{q['lost']}, p {q['p']:.4f}")
+    print("ACCEPTED" if passed else "NOT ACCEPTED", "(also needed: under 0.5 ms per step, see run, and all tests green)")
     return passed
 
 
@@ -326,7 +351,7 @@ def main() -> None:
     r = sub.add_parser("run")
     r.add_argument("--net", required=True, help=".npz of the push net")
     r.add_argument("--pose", choices=POSES, required=True)
-    r.add_argument("--profile", default="robot_v4")
+    r.add_argument("--profile", default=PROFILE)
     r.add_argument("--sets", default=",".join(SETS))
     r.add_argument("--limit", type=int, default=0, help="only the first ones of each set: to try it out, no judgement")
     r.add_argument("--procs", type=int, default=6)
@@ -338,10 +363,10 @@ def main() -> None:
     a = ap.parse_args()
     if a.cmd == "judge":
         raise SystemExit(0 if report(a.new, a.old) else 1)
-    out, key = Path(a.out), dict(net=Path(a.net).stem, pose=a.pose, profile=a.profile)
+    out, key = Path(a.out), dict(net=Path(a.net).stem, pose=a.pose, profile=a.profile, code=code())
     there = [json.loads(x) for x in out.read_text(encoding="utf-8").splitlines()] if out.exists() else []
-    if any({k: x[k] for k in key} != key for x in there):
-        ap.error(f"{out} belongs to another net, pose or profile")
+    if any({k: x.get(k) for k in key} != key for x in there):
+        ap.error(f"{out} belongs to another net, pose, profile or state of the code")
     have = {(x["set"], x["i"]) for x in there}
     jobs = [(s, i, a.profile, a.pose) for s, i in names(a.pose, a.sets.split(",")) if (s, i) not in have and (not a.limit or i < a.limit)]
     print(f"{key}, net {net_ms(a.net):.3f} ms per step (allowed {NET_MS}), {len(have)} there, {len(jobs)} to do", flush=True)
@@ -351,7 +376,7 @@ def main() -> None:
             print(json.dumps({**key, **x}), file=f, flush=True)
             if k % 20 == 0 or k == len(jobs):
                 print(f"{k} of {len(jobs)}, {time.time() - t0:.0f} s", flush=True)
-    for s, rows in load([a.out])[a.pose].items():
+    for s, rows in load([a.out])[a.profile, a.pose].items():
         print(f"{s:6}{describe(list(rows.values()))}")
 
 

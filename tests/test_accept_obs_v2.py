@@ -82,8 +82,48 @@ def test_sign_test():
     assert A.sign_p(0, 0) == 1.0 and A.sign_p(5, 5) == 1.0 and A.sign_p(6, 0) == pytest.approx(0.03125) and A.sign_p(5, 0) > 0.05
 
 
-def test_an_incomplete_run_gets_no_judgement(tmp_path, capsys):
-    f = tmp_path / "x.jsonl"
-    full = dict(row(), set="goal", i=0, pose="gyro", down=None, wrong_set_down=False, help=False, reason="DONE", steps=5, grip=[0, 0, 0])
-    f.write_text(json.dumps(full) + "\n", encoding="utf-8")
+def write(path, net, sets, pose="gyro", profile="robot_v4", code="a"):
+    more = dict(code=code, net=net, pose=pose, profile=profile, down=None, wrong_set_down=False, help=False, reason="DONE", steps=5, grip=[0, 0, 0])
+    path.write_text("".join(json.dumps({**more, **r, "set": s, "i": i}) + "\n" for s, rows in sets.items() for i, r in rows.items()), encoding="utf-8")
+    return path
+
+
+BETTER = dict(goal=188, rail=40, free=30, avoid=40, foreign=40)
+
+
+def test_an_incomplete_run_is_not_accepted(tmp_path, capsys):
+    f = write(tmp_path / "x", "n", {"goal": {0: row()}})
     assert not A.report([f], [f]) and "NOT COMPLETE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("gyro, h1, accepted", [
+    (BETTER, {}, True),                                     # without gyro only "at most 5 points worse at the goals" decides
+    (BETTER, dict(goal=188), True),
+    (BETTER, dict(goal=187), False),
+    ({**BETTER, "free": 20}, BETTER, False),
+])
+def test_what_decides(tmp_path, gyro, h1, accepted):
+    new = [write(tmp_path / "ng", "new", results(**gyro)), write(tmp_path / "nh", "new", results(**h1), "h1")]
+    old = [write(tmp_path / "og", "old", results()), write(tmp_path / "oh", "old", results(), "h1")]
+    assert A.report(new, old) == accepted
+
+
+def test_exact_pose_and_robot_v3_are_reported_and_decide_nothing(tmp_path, capsys):
+    new, old = results(**BETTER), results()
+    files = lambda net, r, bad: [write(tmp_path / f"{net}g", net, r), write(tmp_path / f"{net}h", net, r, "h1"),
+                                 write(tmp_path / f"{net}t", net, {"free": {i: row(not bad) for i in range(60)}}, "true"),
+                                 write(tmp_path / f"{net}3", net, {"goal": {i: row(not bad) for i in range(240)}}, profile="robot_v3")]
+    assert A.report(files("new", new, True), files("old", old, False))
+    out = capsys.readouterr().out
+    assert "robot_v3 gyro (reported only)  goal: solved new 0 old 240" in out and "robot_v4 true (reported only)  free" in out
+
+
+def test_results_of_two_nets_are_not_mixed(tmp_path):
+    with pytest.raises(ValueError):
+        A.load([write(tmp_path / "a", "a", {"goal": {0: row()}}), write(tmp_path / "b", "b", {"goal": {1: row()}})])
+
+
+def test_results_of_different_robots_are_not_compared(tmp_path):
+    with pytest.raises(ValueError):
+        A.report([write(tmp_path / "a", "a", {"goal": {0: row()}})], [write(tmp_path / "b", "b", {"goal": {0: row()}}, code="b")])
+    assert len(A.code().split("-")) == 3
