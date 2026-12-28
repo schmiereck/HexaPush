@@ -750,3 +750,77 @@ def test_a_follow_up_with_a_can_in_the_gripper_keeps_it_as_target():
     assert w.s.finished and w.s.held == 0
     w.s.follow_up(TWO[1:], "llm")
     assert w.s.held == 0 and w.s.expert.tc == w.s.rl.tc == 0
+
+
+# -- the cans a target names, and the reserve away from the goals (2026-12-28) -----------------------------------------
+BESIDE = ["<GRAB <can red _ _ _ _> _ _>", "<TRANSPORT _ <beside near _ <can blue _ _ _ _> _> _>", "<RELEASE _ _ _>"]
+
+
+def looking(commands, cans=None, n=45, sees=None, **kw):
+    """sees: (step, color index, place): from then on that can is on the map."""
+    w = World(commands, cans=cans or {0: (0.35, 0.05)}, **kw)
+    phases = []
+
+    def each(w, t):
+        if sees and t == sees[0]:
+            w.m.cans[sees[1]] = np.array(sees[2])
+        if t:
+            phases.append(w.s.expert.phase)
+    w.run(n, each)
+    return w, phases
+
+
+def test_a_can_the_target_names_is_looked_for_before_the_grab():
+    w, phases = looking(BESIDE, sees=(8, 2, (-0.3, 0.1)))
+    assert phases[:8] == ["search"] * 8 and "search" not in phases[8:]
+    assert w.s.ref_search_steps == w.s.search_steps == 8 and w.words[0] == ("RUNNING", "_")
+
+
+def test_the_look_around_goes_all_the_way_round_although_the_target_can_is_known():
+    """With the cable kept count of (cable_twist), the direction must not be chosen anew in each step: it swung around 90 deg."""
+    w, _ = looking(BESIDE, n=30, cable_twist=0.0)
+    assert w.actions == [TURN_LEFT] * 30 and w.s.wound > 360
+
+
+def test_the_look_around_is_limited_and_happens_once_per_sequence():
+    w, phases = looking(BESIDE, n=36)
+    assert phases.count("search") == w.s.ref_search_steps == 30 and w.s.order is not None and w.s.steps > 0
+    w.s.order, w.s.i = None, 0                              # as after a loss: no second time
+    assert not w.s._ref_missing(w.s._now[0])
+    w.s.stop()
+    w.s.follow_up(BESIDE, "planner")
+    assert w.s._ref_missing(w.s._now[0])
+
+
+@pytest.mark.parametrize("commands, cans", [
+    (BESIDE, {0: (0.35, 0.05), 2: (-0.3, 0.1)}),                                                      # already on the map
+    (goal_commands(0), None),                                                                        # names no can
+    (["<GRAB <can red _ _ _ _> _ _>", "<TRANSPORT _ <in_front_of near _ <goal _ A _ _ _> _> <can blue _ _ _>>"], None),  # only to be avoided
+    (BESIDE[:1], None),
+])
+def test_nothing_is_looked_for_without_need(commands, cans):
+    for c in commands:
+        parse(c)
+    w, phases = looking(commands, cans, n=10)
+    assert "search" not in phases and w.s.ref_search_steps == 0
+
+
+def test_with_a_can_in_the_gripper_nothing_is_looked_for():
+    w = World(BESIDE[:1], cans={0: (0.35, 0.05)}).run()
+    w.s.follow_up(BESIDE, "planner")
+    assert w.s.held == 0 and not w.s._ref_missing(w.s._now[0])
+
+
+def test_done_at_a_free_target_needs_a_reserve_but_not_at_a_goal(monkeypatch):
+    import robot.planner.command_stack as C
+    real, margins = C.check, []
+
+    def spy(o, w):
+        c = real(o, w)
+        if o.action == "TRANSPORT":
+            margins.append((c.done, c.margin, min(0.02, o.tol_m / 2)))
+        return c
+    monkeypatch.setattr(C, "check", spy)
+    w = World(["<GRAB <can red _ _ _ _> _ _>", "<TRANSPORT _ <in _ _ <field _ _ middle _ _> _> _>"], cans={0: (0.45, 0.05)}).run(600)
+    assert w.s.finished and margins[-1][1] >= margins[-1][2] > 0
+    assert all(not done or m < need for done, m, need in margins[:-1])

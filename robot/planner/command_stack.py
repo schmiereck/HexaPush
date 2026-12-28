@@ -11,7 +11,9 @@ they are. Skills:
     FACE, LOOK                  E2, head
     ORIENT                      one turn on the spot, then a new pose for the pose memory (orient.py)
 
-The checker alone decides when a command is finished; at a goal it also asks for the measured distance (arrival.py).
+The checker alone decides when a command is finished; at a goal it also asks for the measured distance (arrival.py), anywhere
+else the can has to be inside the tolerance by a reserve (FREE_RESERVE_M). Before the first GRAB the robot looks around for the
+cans that the TARGET of the next TRANSPORT names and that are not on its map: with a can in the gripper it can no longer do so.
 Steps are told to the pose memory one frame later: only then the picture shows whether the robot moved. `lost` needs evidence: the can has to be seen away from the pusher.
 A silent pusher head proves nothing (live recall 0.06..0.55 while the can was in the pusher, 2026-12-23).
 
@@ -39,7 +41,7 @@ import numpy as np
 
 from robot.language.describe import answer, receive, report, success_statement
 from robot.language.geometry import CAN_R, GRIPPER_AHEAD, TABLE_X, TABLE_Y, MeaningError, body_thing
-from robot.language.grammar import GrammarError
+from robot.language.grammar import GrammarError, parse
 from robot.language.resolver import Order, Refusal, check, resolve
 from robot.language.world import CAN_COLORS, WorldState, world_from_e3a
 
@@ -55,7 +57,8 @@ STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 4
 NEARER_M = 0.05                 # what counts as nearer for no_progress_steps
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
 LOST_STEPS = 3                  # ... in this many sightings
-SEARCH_STEPS = 30               # turn on the spot this long before not_found is reported
+SEARCH_STEPS = 30               # turn on the spot this long before not_found is reported; also for the cans a target names
+FREE_RESERVE_M = 0.02           # DONE away from the goals: this far inside the tolerance (at most half of it), the own pose is 7-13 cm off
 MAX_SELF_ORIENTS = 2            # per run; after that the robot goes on with the pose it has
 HEAD_MAX_DEG = 45.0
 SIDE_MAX_M = 0.095              # carried can further beside the middle of the board than this: not there yet (board: 0.105)
@@ -103,6 +106,8 @@ class CommandStack:
         self.regrabs = 0
         self._regrabs_before = 0            # those of earlier sequences do not count against max_regrabs
         self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
+        self.ref_search_steps = 0           # those of them that looked for a can the target names
+        self._ref_steps, self._ref_over, self._ref_now = 0, False, False       # once per command sequence; the last step was one
         self.assisted = False               # small-step command before the last GRAB / TRANSPORT: no success (rule 3)
         self.range = GoalRange()
         # The measured distance says "arrived", but the own pose says the can is beside the board: walk on for at most this
@@ -269,7 +274,7 @@ class CommandStack:
         if not busy or cs.pixel_target_in_pusher or (st.can_known[k] and int(st.can_age_steps[k]) == 0):
             self._blind = [self.wound, self.wound]
         self._blind = [min(self._blind[0], self.wound), max(self._blind[1], self.wound)]
-        if st.can_known[k] or (self.order is not None and not busy):
+        if (st.can_known[k] and not self._ref_now) or (self.order is not None and not busy):
             self._search_dir = None
 
     def _other_way(self, a: int) -> int:
@@ -335,6 +340,7 @@ class CommandStack:
         self.origin, self.failed, self.finished, self.stopped = origin, None, False, False
         self.order, self.steps, self.held = None, 0, held
         self._regrabs_before = self.regrabs
+        self._ref_steps, self._ref_over = 0, False
         if pose is not None:
             self.pf.reanchor(pose, HINT_SIGMA, {CAN_COLORS.index(c): xy for c, xy in cans.items()})
             if self.held is not None:
@@ -413,7 +419,32 @@ class CommandStack:
             w.carried = self.held
         return w
 
+    def _look_around(self, st: E3aState, cs: CaptureState) -> int:
+        self.search_steps += 1
+        self.expert.phase = "search"
+        return self._act(Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search"), st, cs)
+
+    def _ref_missing(self, st: E3aState) -> bool:
+        """Before GRAB: the target of the TRANSPORT that follows names a can that is not on the map. Not for cans to be avoided."""
+        if self._ref_over or self.held is not None or not self.commands[self.i].startswith("<GRAB "):
+            return False
+        nxt = self.commands[self.i + 1] if self.i + 1 < len(self.commands) else ""
+        try:
+            v = parse(nxt) if nxt.startswith("<TRANSPORT ") else {}
+        except GrammarError:                                # reported when its turn comes
+            v = {}
+        named = [v.get(k) for k in ("target.anchor.color", "target.anchor2.color")]
+        if self._ref_steps < SEARCH_STEPS and any(c in CAN_COLORS and not st.can_known[CAN_COLORS.index(c)] for c in named):
+            return True
+        self._ref_over = True
+        return False
+
     def _start(self, st: E3aState, cs: CaptureState) -> int | None:
+        self._ref_now = self._ref_missing(st)
+        if self._ref_now:
+            self._ref_steps += 1
+            self.ref_search_steps += 1
+            return self._look_around(st, cs)
         text = self.commands[self.i]
         nxt = self.commands[self.i + 1] if self.i + 1 < len(self.commands) else None
         work_left = self.held is not None or any(c.startswith(("<GRAB ", "<TRANSPORT ")) for c in self.commands[self.i:])
@@ -425,9 +456,7 @@ class CommandStack:
             o, reports = None, [report("FAILED", "not_allowed")]    # sense changed since follow_up() checked it
         if o is None and "FAILED not_found" in reports[0] and self.held is None and self.steps < SEARCH_STEPS:
             self.steps += 1                                 # look around first, then give up
-            self.search_steps += 1
-            self.expert.phase = "search"
-            return self._act(Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search"), st, cs)
+            return self._look_around(st, cs)
         if o is not None and o.action == "ORIENT" and not hasattr(self.pf, "reanchor"):
             o, reports = None, [report("FAILED", "precondition")]       # this pose memory cannot be set
         self.log += [(self.t, r) for r in reports]
@@ -476,7 +505,10 @@ class CommandStack:
             if self.steps >= self.release_steps and not cs.pixel_target_in_pusher:
                 return None
         else:
-            done = check(o, self._world(st, cs, True)).done
+            c = check(o, self._world(st, cs, True))
+            done = c.done
+            if o.action == "TRANSPORT" and not self._to_goal(o):
+                done = done and c.margin >= min(FREE_RESERVE_M, o.tol_m / 2)
             if self._to_goal(o):
                 done = cs.pixel_target_in_pusher and self.range.arrived(done) and not self._beside(st)
             if done:

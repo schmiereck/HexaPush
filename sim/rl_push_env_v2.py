@@ -412,7 +412,7 @@ class RLPushEnvV2:
                     alone=bool(true and self.reason in ("DONE", "time")) if self.kind == "deliver" else bool(true and self.reason == "DONE"),
                     steps=self.t, net_steps=self.net_steps, blocked=self.blocked, captured=self.captured, wrong_capture=self.wrong,
                     foreign_moved_cm=round(100 * max(math.hypot(*(self.cans[k] - self.cans0[k])) for k in range(4) if k != self.tc), 1),
-                    regrabs=s.regrabs, noise=self.noise_i, slip=self.slip, gyro=self.gyro_sd == GYRO_SD_DEG,
+                    regrabs=s.regrabs, search_steps=s.search_steps, ref_search_steps=s.ref_search_steps, noise=self.noise_i, slip=self.slip, gyro=self.gyro_sd == GYRO_SD_DEG,
                     pose_err_cm=round(100 * math.hypot(*(s.pf.pose[:2] - self.pose[:2])), 1),
                     yaw_err_deg=round(abs(math.degrees(math.remainder(s.pf.pose[2] - self.pose[2], math.tau))), 1),
                     legal_mask=legal_action_mask(self.bits), log=[r for _, r in s.log])
