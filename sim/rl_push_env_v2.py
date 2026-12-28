@@ -15,7 +15,7 @@ robot's own map; the reward counts what is really true (goal_margin >= 0).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -62,6 +62,14 @@ class RewardParamsV2:
     e0_block_penalty: float = -0.05
     step_penalty: float = -0.015
     stop_penalty: float = -0.02
+
+
+def _mix(noise) -> list[tuple[PerceptNoise, float]]:
+    """One error file or [(file, share), ...] -> always the second form, loaded."""
+    mix = noise if isinstance(noise, (list, tuple)) else [(noise, 1.0)]
+    if not mix or any(s <= 0 for _, s in mix):
+        raise ValueError("every error file needs a share above 0")
+    return [(n if isinstance(n, PerceptNoise) else PerceptNoise(n), float(s)) for n, s in mix]
 
 
 class _Asked:
@@ -170,18 +178,23 @@ class RLPushEnvV2:
     push_cross: deliver, set down, go home), for comparing the two. carrying_scale: goal bearing with a can in the pusher,
     reported / true, uniform per episode and without the factor of the profile; None = as measured, with the factor, which is
     the robot of today. Use one or the other, never both. lost_alarm: as in CommandStack; None = off, as in the profiles. The
-    comparison with the pixel simulator (wiki/20 section 12.7) ran with "ask" on both sides."""
+    comparison with the pixel simulator (wiki/20 section 12.7) ran with "ask" on both sides.
+    noise: an error file, or [(file, share), ...]: one of them is drawn for every episode (info["noise"] = its place in the list).
+    Each file brings the pixel rule it was measured with (capture_head_needs_pixel), whatever the profile says."""
     obs_dim, act_dim = OBS_V2_DIM, RL_ACT_DIM
 
     def __init__(self, noise: PerceptNoise | str | Path | dict, net=None, tasks: dict | str | None = None, profile: str = "robot_v3",
                  carrying_scale: tuple[float, float] | None = (0.65, 1.05), gyro_p: float = 0.7, slip_p: float = 0.7,
                  lying_p: float = 0.08, max_steps: int = 400, reward: RewardParamsV2 | None = None, stack_cls=CommandStack,
                  lost_alarm: str | None = None):
-        self.noise = noise if isinstance(noise, PerceptNoise) else PerceptNoise(noise)
+        mix = _mix(noise)
+        self.noises, p = [n for n, _ in mix], np.array([s for _, s in mix], float)
+        self.noise_p = p / p.sum()
         self.net, self.ask = net, None if net is not None else _Asked()
         self.tasks = tasks or TASKS
         live = robot_profile.live_defaults(profile)
-        self.capture = robot_profile.capture_params(live)
+        capture = robot_profile.capture_params(live)
+        self.captures = [replace(capture, head_needs_pixel=n.head_needs_pixel) for n in self.noises]
         self.can_bearing, self.rail_pose = bool(live["can_bearing"]), bool(live["rail_pose"])
         self.stack_args = dict(lost_alarm=lost_alarm, side_steps=live["side_steps"], capture_map=live["capture_map"], wall_map=live["wall_map"],
                                look_head=live["stack_look_head"], release_steps=live["release_steps"],
@@ -224,8 +237,9 @@ class RLPushEnvV2:
         self._raw = setup(self.sim, sc)
 
         scale = None if self.carrying_scale is None else float(rng.uniform(*self.carrying_scale))
-        self.percept = self.noise.episode(rng, self.capture, scale)
-        self.vote = CaptureVote(self.capture)
+        i = self.noise_i = int(rng.choice(len(self.noises), p=self.noise_p)) if len(self.noises) > 1 else 0
+        self.percept = self.noises[i].episode(rng, self.captures[i], scale)
+        self.vote = CaptureVote(self.captures[i])
         self.gyro_sd = GYRO_SD_DEG if rng.random() < self.gyro_p else TURN_VO_SD_DEG
         pf = GyroPose(pan_max=PAN_MAX, yaw0=float(sc["robot"][2]), rail_pose=self.rail_pose)
         self.stack = self.stack_cls(self.net if self.net is not None else self.ask, commands, pf, origin="planner", fix_pan_max_deg=PAN_MAX,
@@ -398,7 +412,7 @@ class RLPushEnvV2:
                     alone=bool(true and self.reason in ("DONE", "time")) if self.kind == "deliver" else bool(true and self.reason == "DONE"),
                     steps=self.t, net_steps=self.net_steps, blocked=self.blocked, captured=self.captured, wrong_capture=self.wrong,
                     foreign_moved_cm=round(100 * max(math.hypot(*(self.cans[k] - self.cans0[k])) for k in range(4) if k != self.tc), 1),
-                    regrabs=s.regrabs, slip=self.slip, gyro=self.gyro_sd == GYRO_SD_DEG,
+                    regrabs=s.regrabs, noise=self.noise_i, slip=self.slip, gyro=self.gyro_sd == GYRO_SD_DEG,
                     pose_err_cm=round(100 * math.hypot(*(s.pf.pose[:2] - self.pose[:2])), 1),
                     yaw_err_deg=round(abs(math.degrees(math.remainder(s.pf.pose[2] - self.pose[2], math.tau))), 1),
                     legal_mask=legal_action_mask(self.bits), log=[r for _, r in s.log])
@@ -408,7 +422,7 @@ class VecRLPushEnvV2:
     """Several environments in one process. A finished one starts anew at once; its last info stands in `infos`."""
 
     def __init__(self, n_envs: int, noise, base_seed: int = 1000, **kw):
-        noise = noise if isinstance(noise, PerceptNoise) else PerceptNoise(noise)
+        noise = _mix(noise)                                     # loaded once for all
         self.envs = [RLPushEnvV2(noise, **kw) for _ in range(int(n_envs))]
         self.base_seed, self.obs_dim, self.act_dim = int(base_seed), OBS_V2_DIM, RL_ACT_DIM
 

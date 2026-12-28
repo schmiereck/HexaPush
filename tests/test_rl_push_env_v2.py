@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -235,14 +236,49 @@ def test_live_gait_is_only_used_when_asked_for():
     assert turn[False] - turn[True] == pytest.approx(MOTION_LIVE[3][2] - MOTION_V7[3][2], abs=0.05)
 
 
-@pytest.mark.skipif(not (f := Path.home() / "Projekte" / "NetResearch" / "results" / "obsv2_noise_v0.json").exists(), reason="no NetResearch")
-def test_measured_file_gives_the_live_share_of_votes():
-    m, held = PerceptNoise(f), np.arange(4)[None] == np.arange(4)[:, None]
-    for k, live in enumerate((0.942, 0.655, 0.923, 0.136)):
+def test_one_of_several_error_files_is_drawn_for_every_episode_with_its_own_pixel_rule():
+    head_alone = noise_file()
+    head_alone["cip"]["head_needs_pixel"] = False
+    env = RLPushEnvV2([(noise_file(), 1), (head_alone, 3)], slip_p=0.0, lying_p=0.0)
+    seen = []
+    for seed in range(40):
+        i = env.reset(seed)[1]["noise"]
+        assert env.percept.m is env.noises[i]
+        assert env.vote.p.head_needs_pixel is (i == 0) and bool(env.percept.votes[3][2]) is (i == 1)      # yellow, head alone
+        assert not env.percept.votes[3][1]
+        seen.append(i)
+    env.close()
+    assert 0.55 < np.mean(seen) < 0.92
+    with pytest.raises(ValueError):
+        RLPushEnvV2([(noise_file(), 0.0)])
+    vec = VecRLPushEnvV2(2, [(noise_file(), 1), (head_alone, 1)], slip_p=0.0, lying_p=0.0)
+    assert vec.envs[0].noises[1] is vec.envs[1].noises[1]                   # loaded once
+    vec.close()
+
+
+def test_a_list_with_one_file_changes_nothing():
+    a, b = (RLPushEnvV2(n, slip_p=0.0, lying_p=0.0) for n in (noise_file(p=0.8, vote=0.8), [(noise_file(p=0.8, vote=0.8), 0.3)]))
+    (x, ix), (y, iy) = a.reset(4), b.reset(4)
+    a.close(), b.close()
+    assert np.array_equal(x, y) and ix["noise"] == iy["noise"] == 0 and ix["steps"] == iy["steps"]
+
+
+RESULTS = Path.home() / "Projekte" / "NetResearch" / "results"
+
+
+@pytest.mark.parametrize("name, needs, live", [("obsv2_noise_v0.json", True, (0.942, 0.655, 0.923, 0.136)),
+                                               ("obsv2_noise_v1.json", False, (0.979, 0.858, 0.961, 0.637))])
+def test_measured_file_gives_the_live_share_of_votes(name, needs, live):
+    if not (RESULTS / name).exists():
+        pytest.skip("no NetResearch")
+    m, held = PerceptNoise(RESULTS / name), np.arange(4)[None] == np.arange(4)[:, None]
+    assert m.head_needs_pixel is needs
+    rule = replace(capture_params(live_defaults("robot_v3")), head_needs_pixel=needs)
+    for k, share in enumerate(live):
         v = []
         for s in range(60):
-            e = m.episode(np.random.default_rng(s), capture_params(live_defaults("robot_v3")))
+            e = m.episode(np.random.default_rng(s), rule)
             for _ in range(40):
                 e.pusher(k, 0.135, held[k], NONE, 0.0)
                 v.append(e.votes[k][e.state])
-        assert np.mean(v) == pytest.approx(live, abs=0.05), COLORS[k]
+        assert np.mean(v) == pytest.approx(share, abs=0.05), COLORS[k]

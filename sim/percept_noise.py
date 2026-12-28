@@ -95,6 +95,8 @@ class PerceptNoise:
         if not str(d.get("schema", "")).startswith("HexaObsV2Noise"):
             raise ValueError(f"not an error model: {d.get('schema')}")
         self.made_with = d["made_with"]
+        # The pusher numbers hold for one rule only (capture_head_needs_pixel). Files without the key were made with the rule of robot_v1 to v3.
+        self.head_needs_pixel = bool(d["cip"].get("head_needs_pixel", True))
         c, g = d["cans"], d["goals"]
         far = [c[n] for n in CAN_CLASSES]
         self.can = [[_Row([c["14-27 by colour"][k], *far], 0), _Row(far, 1), _Row(far, 2)] for k in COLORS]
