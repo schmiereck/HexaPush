@@ -96,10 +96,13 @@ NEXT = {"not_found": "Not finished: ORIENT, then send this command and the rest 
 
 def in_short(sent: list[str], status: dict) -> str:
     """The status in plain words, made from the answer of the robot alone. Belongs to the side of the LLM, not into the robot."""
-    out, done = [], sum(t.startswith("<DONE ") for t in status["reports"])
-    if status["failed"]:
+    out, done = [], status.get("done", sum(t.startswith("<DONE ") for t in status["reports"]))     # "done": a real robot grabs again by itself
+    if status["failed"] and sent:
         out.append(f"Command {done + 1} of {len(sent)} FAILED ({status['failed']}): {sent[done]}. The {done} before it are done, the rest was dropped.")
-        out += [NEXT[status["failed"]]] if status["failed"] in NEXT else []
+        why = status["failed"]
+        if why == "precondition" and not status["held"] and sent[done].startswith(("<TRANSPORT ", "<RELEASE ")):
+            why = "lost"                                    # it slipped out unnoticed, e.g. while turning for ORIENT
+        out += [NEXT[why]] if why in NEXT else []
     elif sent:
         out.append(f"All {len(sent)} commands are done." + (" But the can is not set down yet, so you are not finished." if status["held"]
                    else " If this was all the human wanted, answer with empty commands."))
@@ -352,19 +355,18 @@ def _answer(sent: list[str], status: dict) -> str:
     return f"Robot: {json.dumps(status, ensure_ascii=False)}\n{in_short(sent, status)}"
 
 
-def run_case(case: Case, ask) -> dict:
-    """ask(messages) -> text of the LLM."""
-    r = DryRobot(CANS, case.held, case.faults, case.expect)
-    start = {c: tuple(xy) for c, xy in CANS.items()}
+def converse(r, text: str, ask) -> dict:
+    """One order of the human, until the LLM says it is finished. r: anything with status() and command(texts) that refuses a bad
+    sentence with GrammarError or MeaningError (DryRobot here, LinkRobot for the simulator and the robot). ask(messages) -> text."""
     talk = [{"role": "system", "content": SYSTEM},
-            {"role": "user", "content": f"Human: {case.text}\n{_answer([], r.status())}"}]
+            {"role": "user", "content": f"Human: {text}\n{_answer([], r.status())}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
     rejected = None
     for turn in range(1, MAX_TURNS + 1):
-        text = ask(talk)
-        talk.append({"role": "assistant", "content": text})
+        said = ask(talk)
+        talk.append({"role": "assistant", "content": said})
         try:
-            a = json.loads(text)
+            a = json.loads(said)
             cmds = a["commands"]
             if not isinstance(cmds, list) or not all(isinstance(c, str) for c in cmds):
                 raise ValueError
@@ -387,10 +389,20 @@ def run_case(case: Case, ask) -> dict:
             continue
         sent, rejected = sent + cmds, None
         talk.append({"role": "user", "content": _answer(cmds, r.status())})
-    wrong = judge(case, r, sent, start) + ([] if end == "finished" else [end])
-    needless = case.avoid is None and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(" _>") for t in sent)
-    return dict(case=case.name, ok=not wrong, needless_avoid=needless, wrong=wrong, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, refused=r.refused,
-                small=r.small, seconds=round(time.perf_counter() - t0, 1), talk=talk[1:])
+    return dict(end=end, sent=sent, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, seconds=round(time.perf_counter() - t0, 1),
+                talk=talk[1:])
+
+
+def needless(case: Case, sent: list[str]) -> bool:
+    return case.avoid is None and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(" _>") for t in sent)
+
+
+def run_case(case: Case, ask) -> dict:
+    r = DryRobot(CANS, case.held, case.faults, case.expect)
+    c = converse(r, case.text, ask)
+    end, sent = c.pop("end"), c.pop("sent")
+    wrong = judge(case, r, sent, {k: tuple(xy) for k, xy in CANS.items()}) + ([] if end == "finished" else [end])
+    return dict(case=case.name, ok=not wrong, needless_avoid=needless(case, sent), wrong=wrong, refused=r.refused, small=r.small, **c)
 
 
 def ollama(model: str, url: str = "http://127.0.0.1:11434", timeout: float = 600.0):
