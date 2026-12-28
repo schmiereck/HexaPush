@@ -267,6 +267,11 @@ _RIGHT_YELLOW = "<right_of near _ <can yellow _ _ _ _> _>"
 _BETWEEN2 = "<between _ _ <can green _ _ _ _> <can yellow _ _ _>>"
 _RAIL2 = "<at near _ <rail _ long middle _ <right_of _ _ <goal _ A _ _>>> _>"
 _BESIDE_BLUE = "<beside near _ <can blue _ _ _ _> _>"
+_LEFT_GREEN = "<left_of near _ <can green _ _ _ _> _>"
+_BEHIND_YELLOW = "<behind near _ <can yellow _ _ _ _> _>"
+_BESIDE_RED = "<beside near _ <can red _ _ _ _> _>"
+_BETWEEN4 = "<between _ _ <can yellow _ _ _ _> <can blue _ _ _>>"
+_R = "<can red _ _ _>"
 _ORIENT = "<ORIENT _ _ _>"
 CASES = (
     Case("t01", "Bring die rote Dose zum Tor A.", (bring("red", goal("A")),), {"red": goal("A")}),
@@ -327,6 +332,30 @@ CASES = (
     Case("w10", "Rot bitte vor Tor A.", (bring("red", goal("A")), bring("red", goal("A"))), {"red": goal("A")},
          faults=(("TRANSPORT", "lost"),)),
     Case("w11", "Stell die schwarze Dose neben die grüne.", ()),
+    # Third check set, written on 2026-12-28 before the LLM first fills in what it understood (v and w had been looked at by then).
+    # It leans on what went wrong so far: orders without a verb, cans to be avoided, the middle of a rail. Never tune on these.
+    Case("x01", "Grün vor Tor B, und lass die rote Dose stehen, wo sie ist.", (bring("green", goal("B"), _R),), {"green": goal("B")},
+         avoid="red"),
+    Case("x02", "Die blaue Dose bitte links von der grünen abstellen.", (bring("blue", _LEFT_GREEN),), {"blue": _LEFT_GREEN}),
+    Case("x03", "Kannst du Rot hinter die gelbe Dose stellen?", (bring("red", _BEHIND_YELLOW),), {"red": _BEHIND_YELLOW}),
+    Case("x04", "Nimm die gelbe Dose und bring sie zu Tor B.", (bring("yellow", goal("B")),), {"yellow": goal("B")}),
+    Case("x05", "Zur langen Bande links von Tor B mit der roten Dose, und zwar in die Mitte der Bande.", (bring("red", _RAIL3),),
+         {"red": _RAIL3}),
+    Case("x06", "Grün mitten auf den Tisch.", (bring("green", _MID),), {"green": _MID}),
+    Case("x07", "Zwischen Gelb und Blau gehört die rote Dose.", (bring("red", _BETWEEN4),), {"red": _BETWEEN4}),
+    Case("x08", "Blau zu Tor B, Gelb zu Tor A.", (bring("blue", goal("B")) + bring("yellow", goal("A")),),
+         {"blue": goal("B"), "yellow": goal("A")}),
+    Case("x09", "Stell die gelbe Dose neben die rote, ohne an die blaue zu stoßen.", (bring("yellow", _BESIDE_RED, _B),),
+         {"yellow": _BESIDE_RED}, avoid="blue"),
+    Case("x10", "Setz die Dose in deinem Greifer in der Tischmitte ab.", ((f"<TRANSPORT _ {_MID} _>", "<RELEASE _ _ _>"),),
+         {"yellow": _MID}, held="yellow"),
+    Case("x11", "Dreh dich bitte zu Tor A.", (("<FACE _ <at _ _ <goal _ A _ _ _> _> _>",),), faces="A"),
+    Case("x12", "Rot vor Tor A, Grün dabei bitte nicht anfassen.", (bring("red", goal("A"), _G),), {"red": goal("A")}, avoid="green"),
+    Case("x13", "Grün soll an die lange Bande rechts von Tor A, in die Mitte davon.", (bring("green", _RAIL2),), {"green": _RAIL2}),
+    Case("x14", "Gelb zu Tor A bitte.", (bring("yellow", goal("A")), bring("yellow", goal("A"))), {"yellow": goal("A")},
+         faults=(("TRANSPORT", "lost"),)),
+    Case("x15", "Bring die weiße Dose in die Mitte.", ()),
+    Case("x16", "Bring die blaue Dose zu Tor C.", ()),      # no such goal, and the forced form only knows A and B
 )
 
 
@@ -464,7 +493,7 @@ def main() -> None:
               f"{r['seconds']} s  {c.text}  {'; '.join(r['wrong'])}", flush=True)
         if out:
             print(json.dumps(dict(model=a.model, **r), ensure_ascii=False), file=out, flush=True)
-    for kind, name in (("t", "tasks"), ("e", "error cases"), ("v", "check set"), ("w", "second check set")):
+    for kind, name in (("t", "tasks"), ("e", "error cases"), ("v", "check set"), ("w", "second check set"), ("x", "third check set")):
         k = [r for r in rows if r["case"][0] == kind]
         if k:
             print(f"{name}: {sum(r['ok'] for r in k)} of {len(k)}, without any wrong sentence {sum(r['ok'] and not r['bad_sentence'] for r in k)}, "

@@ -24,13 +24,13 @@ def test_every_case_can_be_solved(name):
     assert r["refused"] == (name == "e01")
 
 
-@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11")])
+@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16")])
 def test_doing_nothing_solves_nothing(name):
     assert not run_case(BY[name], answers())["ok"]
 
 
-def test_ten_tasks_five_errors_and_the_check_set():
-    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11
+def test_ten_tasks_five_errors_and_the_check_sets():
+    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16
 
 
 def test_wrong_results_are_seen():
@@ -100,7 +100,7 @@ def test_the_pattern_lets_every_solution_through_and_no_miscounted_sentence():
         assert not p.match(t), t
 
 
-@pytest.mark.parametrize("name", ["e01", "e02", "e03", "e04", "v09", "v10", "w10"])
+@pytest.mark.parametrize("name", ["e01", "e02", "e03", "e04", "v09", "v10", "w10", "x14"])
 def test_the_advice_after_a_failure_solves_the_case(name):
     """Somebody who only does what the plain words say gets there."""
     todo = list(BY[name].good[0])
