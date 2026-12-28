@@ -38,7 +38,7 @@ from dataclasses import replace
 import numpy as np
 
 from robot.language.describe import answer, receive, report, success_statement
-from robot.language.geometry import GRIPPER_AHEAD, TABLE_X, TABLE_Y, MeaningError, body_thing
+from robot.language.geometry import CAN_R, GRIPPER_AHEAD, TABLE_X, TABLE_Y, MeaningError, body_thing
 from robot.language.grammar import GrammarError
 from robot.language.resolver import Order, Refusal, check, resolve
 from robot.language.world import CAN_COLORS, WorldState, world_from_e3a
@@ -49,7 +49,7 @@ from robot.target_memory import MOTION_TRAIN
 from .contracts import LOOK_HOME, LOOK_LEFT, LOOK_NONE, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, TURN_RIGHT, CaptureState, E3aState, Subgoal, to_body, wrap
 from .lost_alarm import LostAlarm
 from .orient import LAST, SIGMA, Turn
-from .rl_push import RL_ACT_DIM, RLPushStack, legal_action_mask, ray_wall_dists
+from .rl_push import OBS_V2_DIM, RL_ACT_DIM, RLPushStack, build_obs_v2, legal_action_mask, ray_wall_dists
 
 STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40}
 NEARER_M = 0.05                 # what counts as nearer for no_progress_steps
@@ -151,6 +151,8 @@ class CommandStack:
         self._home_dir: int | None = None   # ... during a half turn on the way home
         self.unwinds = 0                    # turning steps taken the other way round
         self._in_pusher = 0                 # frames since the pusher last confirmed the can
+        self.cip_silent = 10 ** 6           # the same for obs_v2: head turned aside does not count, never confirmed = long ago
+        self._anchor0: dict[int, tuple[float, float]] = {}       # cans the target refers to, where they were at the start
         self.lost_alarm = lost_alarm
         self.alarm = LostAlarm()
         self.alarms: list[dict] = []        # when, and what the robot believed
@@ -218,6 +220,10 @@ class CommandStack:
         st = self.rl.state(pan, vis, pos)
         self._now = (st, cs)
         self._in_pusher = 0 if cs.pixel_target_in_pusher else self._in_pusher + 1
+        if cs.pixel_target_in_pusher:
+            self.cip_silent = 0
+        elif abs(float(pan)) <= 1.0:
+            self.cip_silent += 1
         self._wind(st, cs)
         if self.lost_alarm and self.alarm.add(st.pose_xy_yaw, pos, vis, pan, self.held is not None) \
                 and self.self_orients < MAX_SELF_ORIENTS and self.order is not None and self.order.action in ("GRAB", "TRANSPORT", "GO", "FACE"):
@@ -249,6 +255,7 @@ class CommandStack:
             self._close(reason, st, cs)
         self.steps += 1
         self._progress(st)
+        self.rl.obs_v2 = self._obs_v2(st, cs)
         return self._run(st, cs, pan, safety_bits)
 
     def _wind(self, st: E3aState, cs: CaptureState) -> None:
@@ -426,6 +433,9 @@ class CommandStack:
         self.order, self.steps, self._away, self._overshot, self._side = o, 0, 0, False, 0
         self.no_progress_steps, self._best = 0, math.inf
         self.assisted |= o.small and work_left
+        things = (o.goal.anchor, o.goal.anchor2) if o.action == "TRANSPORT" and o.goal is not None else ()
+        self._anchor0 = {t.can: tuple(st.cans_world_xy[t.can]) for t in things
+                         if t is not None and t.can is not None and st.can_known[t.can]}
         self.expert.wp = None
         if o.action == "GRAB":
             self.rl.tc = self.expert.tc = o.can
@@ -485,6 +495,22 @@ class CommandStack:
     def _stuck_beside(self, st: E3aState) -> bool:
         return (self.beside_fails_m is not None and 0 < self.side_steps <= self._side and st.pose_valid
                 and abs(body_thing("gripper", st.pose_xy_yaw).xy[1]) > self.beside_fails_m)
+
+    def _obs_v2(self, st: E3aState, cs: CaptureState) -> np.ndarray | None:
+        """What an obs_v2 net sees in this frame; None when no push net is asked. Written down in every live run."""
+        o = self.order
+        if o.action not in ("GRAB", "TRANSPORT"):
+            return None
+        return build_obs_v2(st, cs, self.rl.tc, o.hint_xy if o.action == "GRAB" else self._target_now(st), self.rl._prev_a,
+                            is_transport=o.action == "TRANSPORT", tol_m=o.tol_m, avoid=o.avoid, cip_silent_steps=self.cip_silent)
+
+    def _target_now(self, st: E3aState) -> tuple[float, float]:
+        """The target moves along with the cans it refers to (the check for DONE uses their present place, too)."""
+        x, y = self.order.target_xy
+        if self._anchor0:
+            d = np.mean([np.subtract(st.cans_world_xy[k], p) if st.can_known[k] else (0.0, 0.0) for k, p in self._anchor0.items()], axis=0)
+            x, y = float(np.clip(x + d[0], CAN_R - TABLE_X, TABLE_X - CAN_R)), float(np.clip(y + d[1], CAN_R - TABLE_Y, TABLE_Y - CAN_R))
+        return x, y
 
     def _progress(self, st: E3aState) -> None:
         o, d = self.order, math.inf
@@ -572,7 +598,8 @@ class CommandStack:
 
     def _run(self, st: E3aState, cs: CaptureState, pan: float, safety_bits: int) -> int:
         o, ex = self.order, self.expert
-        if o.action == "GRAB" or (o.action == "TRANSPORT" and o.goal.anchor.cls == "goal"):
+        any_target = getattr(self.rl.net, "obs_dim", 0) == OBS_V2_DIM        # an obs_v1 net knows the two goals only
+        if o.action == "GRAB" or (o.action == "TRANSPORT" and (any_target or o.goal.anchor.cls == "goal")):
             self._last_net = True
             self.rl._push_steps = 0                         # keeps RLPushStack's own arrival rule asleep
             a = self.rl.decide(pan, cs, safety_bits)

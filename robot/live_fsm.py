@@ -340,7 +340,7 @@ def main() -> None:
         from robot.planner.e3a_remote import RemotePose
         pose_src = RemotePose(pan_max=fix_pan)
     from robot.planner.command_stack import CommandStack, goal_commands
-    from robot.planner.rl_push import load_rl_checkpoint
+    from robot.planner.rl_push import OBS_V2_DIM, load_rl_checkpoint
     rl_net, rl_meta = load_rl_checkpoint(args.rl_weights)
     stack = CommandStack(
         rl_net, args.command or goal_commands(args.task), pose_src,
@@ -358,6 +358,7 @@ def main() -> None:
     prev_cyc = 1.0
     cmd_index: list[int] = []
     no_progress: list[int] = []
+    obs_v2: list[np.ndarray] = []
     cmd_still: list[bool] = []
     stk_phase: list[str] = []
     stk_pose: list[np.ndarray] = []
@@ -515,6 +516,8 @@ def main() -> None:
             prop = stack.decide(pan_deg, cs_live, safety_bits=sb)
             cmd_index.append(stack.i)
             no_progress.append(stack.no_progress_steps)
+            o2 = stack.rl.obs_v2 if stack.order is not None else None
+            obs_v2.append(np.full(OBS_V2_DIM, np.nan, np.float32) if o2 is None else o2)
             for _, text in stack.log[n_log:]:
                 print(f"[live_fsm] Befehl: {text}", flush=True)
             cycles = 1.0
@@ -719,6 +722,7 @@ def main() -> None:
         cmd_failed=np.asarray(stack.failed or ""),
         cmd_finished=np.asarray(bool(stack.finished)),
         cmd_index=np.asarray(cmd_index[:len(phases)], np.int16),
+        cmd_obs_v2=np.asarray(obs_v2[:len(phases)], np.float32).reshape(-1, OBS_V2_DIM),
         cmd_no_progress_steps=np.asarray(no_progress[:len(phases)], np.int16),
         cmd_standstill=np.asarray(cmd_still[:len(phases)], bool),
         cmd_regrabs=np.asarray(int(stack.regrabs), np.int16),

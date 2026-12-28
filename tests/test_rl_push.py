@@ -4,7 +4,8 @@ from pathlib import Path
 import numpy as np
 
 from robot.planner.contracts import BACKWARD, FORWARD, STOP, TURN_LEFT, CaptureState, E3aState
-from robot.planner.rl_push import (OBS_V1_DIM, RL_ACT_DIM, NumpyRLPushNet, RLPushStack, build_obs_v1, export_rl_npz,
+from robot.planner.rl_push import (OBS_V1_DIM, OBS_V2_DIM, RL_ACT_DIM, NumpyRLPushNet, RLPushStack, build_obs_v1,
+                                   build_obs_v2, export_rl_npz, widen_v1_to_v2,
                                    legal_action_mask, load_rl_checkpoint, make_rl_push_net, ray_wall_dists,
                                    save_rl_checkpoint)
 from robot.target_memory import PoseFilter
@@ -47,6 +48,36 @@ def test_obs_v1_layout_wall_rays_and_legal_mask():
     # E0 wall_near blocks FORWARD/ARC_*, keeps STOP/BWD/TL/TR legal
     m = legal_action_mask(1 << BIT_WALL_NEAR)
     assert m.shape == (RL_ACT_DIM,) and m[STOP] and m[BACKWARD] and m[TURN_LEFT] and not m[FORWARD]
+
+
+def test_obs_v2_appends_the_command_to_obs_v1():
+    cans = np.array([[0.30, -0.35], [0.50, -0.20], [-0.40, 0.10], [0.15, 0.15]], float)
+    st = E3aState(np.array([0.1, 0.0, math.pi / 2]), True, np.diag([0.05 ** 2, 0.05 ** 2, 0.1 ** 2]), cans,
+                  np.array([True, True, False, True]), np.array([0, 5, 999, 2]), steps_since_goal_fix=4)
+    cs = CaptureState(pixel_target_in_pusher=True, pixel_any_in_pusher=True)
+    o = build_obs_v2(st, cs, 0, (0.6, 0.3), FORWARD, is_transport=True, tol_m=0.05, avoid=(1, 2), cip_silent_steps=5)
+    assert o.shape == (OBS_V2_DIM,) and o.dtype == np.float32 and np.isfinite(o).all()
+    assert np.array_equal(o[:36], build_obs_v1(st, cs, 0, (0.6, 0.3), FORWARD))
+    assert o[36] == 1.0 and o[37] == 1.0 and o[38] == 0.5 and o[45] == 0.25
+    assert o[39:42].tolist() == [0.0, 1.0, 0.0]             # near to far: can 3, can 1 (avoid), can 2 not on the map
+    # target can 5 cm in front of the rail at y = -0.40, robot looks to +y: the rail is behind it
+    assert np.allclose(o[42:45], [0.05 / 0.15, 0.0, -1.0], atol=1e-5)
+
+    o = build_obs_v2(st, cs, 2, None, STOP, is_transport=False, tol_m=0.0, cip_silent_steps=10 ** 6)
+    assert not o[7:12].any() and not o[36:42].any() and o[42:46].tolist() == [1.0, 0.0, 0.0, 1.0]
+
+
+def test_trained_v1_net_answers_the_same_as_v2(tmp_path):
+    v1, rng = _dummy_numpy_net(), np.random.default_rng(3)
+    w = {"body.0.weight": v1.w0, "body.0.bias": v1.b0, "body.2.weight": v1.w1, "body.2.bias": v1.b1,
+         "policy.weight": v1.wp, "policy.bias": v1.bp}
+    p = tmp_path / "v2.npz"
+    np.savez(p, obs_version=np.array("obs_v2"), obs_dim=np.array(46), **{f"sd__{k}": v for k, v in widen_v1_to_v2(w).items()})
+    v2, ck = load_rl_checkpoint(p)
+    assert ck["obs_version"] == "obs_v2" and v2.obs_dim == OBS_V2_DIM
+    for _ in range(20):
+        o = rng.standard_normal(OBS_V2_DIM).astype(np.float32)
+        assert np.allclose(v2.logits(o), v1.logits(o[:36]), atol=1e-6)
 
 
 def test_e3a_noise_params_json_roundtrip_and_stationary_profile(tmp_path):

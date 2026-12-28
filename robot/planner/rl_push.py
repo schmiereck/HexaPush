@@ -24,6 +24,9 @@ from .contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, LOOK_GOAL_A, LOO
 
 OBS_VERSION = "obs_v1"
 OBS_V1_DIM = 36
+OBS_V2_DIM = 46
+OBS_DIMS = {"obs_v1": OBS_V1_DIM, "obs_v2": OBS_V2_DIM}
+CIP_SILENT_NORM, TOL_NORM_M, WALL_CLEAR_NORM_M = 20.0, 0.10, 0.15
 RL_ACT_DIM = 7  # 0=STOP, 1=FWD, 2=BWD, 3=TL, 4=TR, 5=AL, 6=AR
 
 # Arena half-extents (m), matching sim/hexapush_sim.py (TABLE_X=0.75, TABLE_Y=0.40)
@@ -155,6 +158,62 @@ def build_obs_v1(
     return obs
 
 
+def build_obs_v2(
+    st: E3aState,
+    cs: CaptureState,
+    tc: int,
+    target_xy: tuple[float, float] | None,
+    prev_action: int = STOP,
+    *,
+    is_transport: bool,
+    tol_m: float,
+    avoid: tuple[int, ...] = (),
+    cip_silent_steps: int = 0,
+) -> np.ndarray:
+    """`obs_v2` (contract: ProveNet wiki/20 section 12.7): 46 values, the first 36 are `obs_v1`, so a trained `obs_v1` net goes
+    on with weight 0 on the new ones (widen_v1_to_v2). Everything comes from the noisy map, never from the truth.
+
+      [7:12]  target of the can instead of the goal; 0 without a target (GRAB that does not say where the can goes next)
+      [36]    has_target
+      [37]    1 = TRANSPORT, 0 = GRAB
+      [38]    tol_m / 0.10
+      [39:42] the foreign can in slot 0..2 of [12:24] is to be avoided
+      [42:45] target can: gap between its centre and the nearest rail / 0.15 (1 = can unknown), sin and cos of the direction
+              to that rail in the body frame (0, 0 = unknown)
+      [45]    steps since the pusher last reported the can / 20, head turned aside does not count
+    """
+    obs = np.zeros(OBS_V2_DIM, np.float32)
+    obs[:OBS_V1_DIM] = build_obs_v1(st, cs, tc, (0.0, 0.0) if target_xy is None else target_xy, prev_action)
+    if target_xy is None:
+        obs[7:12] = 0.0
+    else:
+        obs[36] = 1.0
+    obs[37] = float(is_transport)
+    obs[38] = np.clip(tol_m / TOL_NORM_M, 0.0, 2.0)
+
+    known, rel = np.asarray(st.can_known, bool).reshape(4), st.cans_body()
+    there = [k for k in range(4) if known[k] and np.isfinite(rel[k]).all()]
+    foreign = sorted((k for k in there if k != tc), key=lambda k: math.hypot(*rel[k]))      # same order as [12:24]
+    for i, k in enumerate(foreign):
+        obs[39 + i] = float(k in avoid)
+
+    obs[42] = 1.0
+    if tc in there:
+        x, y = (float(v) for v in st.cans_world_xy[tc])
+        gap, way = min((TABLE_X - x, 0.0), (TABLE_X + x, math.pi), (TABLE_Y - y, math.pi / 2), (TABLE_Y + y, -math.pi / 2))
+        way -= float(st.pose_xy_yaw[2])
+        obs[42:45] = np.clip(gap / WALL_CLEAR_NORM_M, 0.0, 1.5), math.sin(way), math.cos(way)
+    obs[45] = np.clip(cip_silent_steps / CIP_SILENT_NORM, 0.0, 1.0)
+    return obs
+
+
+def widen_v1_to_v2(weights: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Weights of an `obs_v1` net for `obs_v2`: same answer whatever the new values say, until training changes that."""
+    w = np.asarray(weights["body.0.weight"], np.float32)
+    assert w.shape[1] == OBS_V1_DIM, w.shape
+    return {**weights, "body.0.weight": np.hstack([w, np.zeros((len(w), OBS_V2_DIM - OBS_V1_DIM), np.float32)])}
+
+
 def make_rl_push_net(obs_dim: int = OBS_V1_DIM, act_dim: int = RL_ACT_DIM, hidden: int = 128):
     """Instantiate a compact PyTorch actor-critic MLP (`obs_dim -> hidden -> hidden -> act_dim` + value)."""
     import torch
@@ -229,7 +288,7 @@ def export_rl_npz(pt_path: str | Path, npz_path: str | Path | None = None) -> Pa
     pt_path = Path(pt_path)
     out = Path(npz_path) if npz_path is not None else pt_path.with_suffix(".npz")
     ck = torch.load(str(pt_path), map_location="cpu")
-    assert ck.get("obs_version", OBS_VERSION) == OBS_VERSION, f"Expected {OBS_VERSION}, got {ck.get('obs_version')}"
+    assert ck.get("obs_version", OBS_VERSION) in OBS_DIMS, f"unknown {ck.get('obs_version')}"
     arrs = {
         "obs_version": np.array(str(ck.get("obs_version", OBS_VERSION))),
         "obs_dim": np.array(int(ck.get("obs_dim", OBS_V1_DIM))),
@@ -246,7 +305,7 @@ def export_rl_npz(pt_path: str | Path, npz_path: str | Path | None = None) -> Pa
 def save_rl_checkpoint(net, path: str | Path, extra: dict | None = None) -> None:
     import torch
     payload = {
-        "obs_version": OBS_VERSION,
+        "obs_version": next(v for v, n in OBS_DIMS.items() if n == int(net.obs_dim)),
         "obs_dim": int(net.obs_dim),
         "act_dim": int(net.act_dim),
         "hidden": int(net.hidden),
@@ -261,8 +320,9 @@ def save_rl_checkpoint(net, path: str | Path, extra: dict | None = None) -> None
 def _load_rl_npz(path: Path):
     d = np.load(str(path), allow_pickle=False)
     ver = str(d["obs_version"].item()) if "obs_version" in d else OBS_VERSION
-    assert ver == OBS_VERSION, f"Expected {OBS_VERSION}, got {ver}"
-    obs_dim = int(d["obs_dim"].item()) if "obs_dim" in d else OBS_V1_DIM
+    assert ver in OBS_DIMS, f"unknown {ver}"
+    obs_dim = int(d["obs_dim"].item()) if "obs_dim" in d else OBS_DIMS[ver]
+    assert obs_dim == OBS_DIMS[ver], f"{ver} has {OBS_DIMS[ver]} values, not {obs_dim}"
     act_dim = int(d["act_dim"].item()) if "act_dim" in d else RL_ACT_DIM
     hidden = int(d["hidden"].item()) if "hidden" in d else 128
     weights = {k[4:]: d[k] for k in d.files if k.startswith("sd__")}
@@ -285,7 +345,7 @@ def load_rl_checkpoint(path: str | Path):
             f"Export once via export_rl_npz('{p}') or pass a .npz checkpoint."
         ) from exc
     ck = torch.load(str(p), map_location="cpu")
-    assert ck.get("obs_version", OBS_VERSION) == OBS_VERSION, f"Expected {OBS_VERSION}, got {ck.get('obs_version')}"
+    assert ck.get("obs_version", OBS_VERSION) in OBS_DIMS, f"unknown {ck.get('obs_version')}"
     net = make_rl_push_net(ck.get("obs_dim", OBS_V1_DIM), ck.get("act_dim", RL_ACT_DIM), ck.get("hidden", 128))
     net.load_state_dict(ck["state_dict"])
     net.eval()
@@ -321,6 +381,7 @@ class RLPushStack:
         self.last = None
         self._seen = (None, None)
         self._prev_a = STOP
+        self.obs_v2: np.ndarray | None = None       # of this frame, from CommandStack: only it knows the command
         self._delivered = False
         self._push_steps = 0
         self._glance_left = 0
@@ -445,7 +506,11 @@ class RLPushStack:
         # RL Push-Skill runs DIRECTLY over E0 (no E3b/E2/E1 script interference!)
         if self._look_cool > 0:
             self._look_cool -= 1
-        obs = build_obs_v1(st, cs, self.tc, g, prev_action=self._prev_a)
+        if getattr(self.net, "obs_dim", OBS_V1_DIM) == OBS_V2_DIM:
+            assert self.obs_v2 is not None, "an obs_v2 net needs CommandStack"
+            obs = self.obs_v2
+        else:
+            obs = build_obs_v1(st, cs, self.tc, g, prev_action=self._prev_a)
         mask = legal_action_mask(safety_bits) if safety_bits else None
         a = self.net.act_greedy(obs, mask=mask)
         ph = "rl_push" if cs.pixel_target_in_pusher else "rl_capture"
@@ -469,6 +534,6 @@ class RLPushStack:
 
 __all__ = [
     "OBS_VERSION", "OBS_V1_DIM", "RL_ACT_DIM", "ray_wall_dists", "legal_action_mask",
-    "build_obs_v1", "make_rl_push_net", "NumpyRLPushNet", "export_rl_npz",
+    "OBS_V2_DIM", "build_obs_v1", "build_obs_v2", "widen_v1_to_v2", "make_rl_push_net", "NumpyRLPushNet", "export_rl_npz",
     "save_rl_checkpoint", "load_rl_checkpoint", "RLPushStack",
 ]

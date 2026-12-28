@@ -285,6 +285,42 @@ def test_no_progress_steps_stay_low_on_the_way_and_start_anew_with_each_command(
     assert w.s.finished and max(top[1]) < 15 and max(top[3]) < 25 and top[3][0] <= 1
 
 
+class V2Net(SteerNet):
+    """An obs_v2 net: gets the command with every frame, and any target, not only the goals."""
+    obs_dim = 46
+
+    def __init__(self):
+        self.seen = []
+
+    def act_greedy(self, obs, mask=None):
+        assert obs.shape == (46,)
+        self.seen.append(obs)
+        return super().act_greedy(obs, mask)
+
+
+def test_obs_v2_net_gets_the_command():
+    w = World(goal_commands(0))
+    w.s.rl.net = net = V2Net()
+    w.run()
+    grab, carry = [o for o in net.seen if not o[37]], [o for o in net.seen if o[37]]
+    assert w.s.finished and len(grab) > 5 and len(carry) > 5
+    assert all(o[36] == 1 for o in net.seen) and carry[0][38] > 0          # GRAB knows where the can goes next
+    assert grab[0][45] == 1.0 and all(o[45] == 0 for o in carry)           # never confirmed before the first grab
+
+
+def test_target_beside_a_can_moves_along_with_it():
+    m = Map((0.0, 0.0, 0.0), {0: (0.135, 0.0), 2: (0.4, 0.1)})
+    s = CommandStack(V2Net(), ["<TRANSPORT _ <left_of near _ <can blue _ _ _ _> _> _>"], m, "planner")
+    s.held = 0
+    cs = CaptureState(pixel_target_in_pusher=True)
+    s.step(np.zeros((6, 2)), np.zeros(6), 0.0, cs)
+    st = s.rl.state(0.0)
+    at = s._target_now(st)
+    assert at == pytest.approx(s.order.target_xy)
+    m.cans[2] = np.array([0.45, 0.05])
+    assert s._target_now(s.rl.state(0.0)) == pytest.approx((at[0] + 0.05, at[1] - 0.05))
+
+
 def test_side_check_starts_anew_with_the_next_transport():
     s = CommandStack(SteerNet(), goal_commands(1), Map((0.55, 0.12, 0.0), {0: (0.685, 0.12)}), "planner", side_steps=2)
     st = s.rl.state(0.0, np.zeros(6), np.zeros((6, 2)))
