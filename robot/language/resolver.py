@@ -266,7 +266,7 @@ def resolve(command: str | dict, w: WorldState, origin: str, next_command: str |
             if find(v, "object.", w).can != w.carried:
                 raise Refusal("precondition", "another can is in the gripper")
         if w.carried in avoid:
-            raise MeaningError("the carried can cannot be avoided")
+            raise MeaningError("the can in the gripper cannot be avoided, write _ as avoid")
         if w.pose is None:
             raise Refusal("not_found", "robot position unknown")
         if act == "RELEASE":

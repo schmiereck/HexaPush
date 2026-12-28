@@ -1,8 +1,9 @@
 import json
+import re
 
 import pytest
 
-from bench.llm_dry import CASES, SYSTEM, DryRobot, bring, goal, run_case
+from bench.llm_dry import CASES, SYSTEM, DryRobot, bring, goal, run_case, sentence_pattern, in_short
 from robot.language.grammar import parse
 
 BY = {c.name: c for c in CASES}
@@ -23,13 +24,13 @@ def test_every_case_can_be_solved(name):
     assert r["refused"] == (name == "e01")
 
 
-@pytest.mark.parametrize("name", [n for n in BY if n != "e05"])
+@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11")])
 def test_doing_nothing_solves_nothing(name):
     assert not run_case(BY[name], answers())["ok"]
 
 
-def test_ten_tasks_and_five_errors():
-    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5
+def test_ten_tasks_five_errors_and_the_check_set():
+    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11
 
 
 def test_wrong_results_are_seen():
@@ -71,3 +72,43 @@ def test_the_example_in_the_prompt_is_a_right_answer_but_not_a_case():
     cmds = json.loads(line)["commands"]
     assert all("action" in parse(c) for c in cmds)
     assert tuple(cmds) not in [t for c in CASES for t in c.good]
+
+
+def test_the_same_rejected_answer_twice_ends_the_case():
+    r = run_case(CASES[0], lambda talk: '{"commands": ["<GRAB>"], "say": ""}')
+    assert not r["ok"] and "stuck" in r["wrong"] and r["turns"] == 2
+
+
+def test_the_pattern_lets_every_solution_through_and_no_miscounted_sentence():
+    p = re.compile(sentence_pattern())
+    for c in CASES:
+        for t in (t for answer in c.good for t in answer):
+            assert p.match(t), t
+            parse(t)
+    assert p.match(t := "<FACE _ <at _ _ <can red _ _ _ _> _> _>")
+    r = DryRobot({"red": (0.3, 0.1)})
+    r.command([t])
+    assert r.failed is None
+    for t in ("<GRAB <can red _ _ _> _ _>", "<GRAB <can red _ _ _ _> _ <can blue _ _ _ _>>", "<GO _ <in _ _ <field _ _ middle _ _> _>",
+              "<GO _ <in_front_of 30cm _ <goal _ A _ _ _> _> _>"):
+        assert not p.match(t), t
+
+
+def test_an_unknown_colour_can_be_written_and_is_refused_by_the_robot():
+    """A closed list of colours made the model move the yellow can when it was asked for the orange one."""
+    t = "<GRAB <can orange _ _ _ _> _ _>"
+    assert re.match(sentence_pattern(), t)
+    r = run_case(BY["e05"], answers([t]))
+    assert r["ok"] and "orange" in r["bad_sentence"][0]
+
+
+def test_the_status_in_plain_words():
+    r, go = DryRobot(dict(red=(0.3, 0.1)), faults=[("TRANSPORT", "unreachable")]), list(bring("red", goal("A")))
+    assert in_short([], r.status()) == "The gripper is empty."
+    r.command(go)
+    t = in_short(go, r.status())
+    assert "Command 2 of 3 FAILED (unreachable): <TRANSPORT" in t and "The red can is in the gripper" in t
+    r.command(go[1:2])
+    assert "not set down yet" in in_short(go[1:2], r.status())
+    r.command(go[2:])
+    assert in_short(go[2:], r.status()).startswith("All 1 commands are done. If this was all")

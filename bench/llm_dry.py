@@ -31,25 +31,27 @@ On the table: cans (red, green, blue, yellow), two goals (A, B), rails around th
 Answer only with JSON: {"commands": ["<...>", ...], "say": "..."}
 - commands: carried out one after the other. The robot stops at the first FAILED and drops the rest; then send what is still to do.
 - commands empty: you are finished, or it cannot be done. "say" tells the human the result in one short sentence.
+- Name cans and goals as the human does. If there is no such thing on the table: commands empty, say so. Never take another one instead.
+- With a can in the gripper only TRANSPORT, RELEASE and ORIENT are possible; GRAB and GO need an empty gripper.
 
 Every command has a fixed form, _ means "not given". Never leave a place out.
 <GRAB <can COLOR _ _ _ _> _ AVOID>
-<TRANSPORT _ TARGET AVOID>      only with a can in the gripper
+<TRANSPORT <can COLOR _ _ _ _> TARGET AVOID>      COLOR: the can in the gripper, you must have grabbed it before
 <RELEASE _ _ _>                 set the can down
 <GO _ TARGET _>                 only with an empty gripper
-<FACE _ TARGET _>               only when all work with cans is done
+<FACE _ <at _ _ <goal _ A _ _ _> _> _>           turn to goal A (or B), only when all work with cans is done
+<FACE _ <at _ _ <can COLOR _ _ _ _> _> _>        turn to a can
 <ORIENT _ _ _>                  look around and find out where you are
-AVOID is _ or a can that must not be touched: <can COLOR _ _ _>
+AVOID is _ in most cases. Only if the human says that a can must not be touched: <can COLOR _ _ _>, never the can you carry yourself.
 TARGET is one of
 <in_front_of near _ <goal _ A _ _ _> _>                                      at goal A (or B)
 <SIDE near _ <can COLOR _ _ _ _> _>                                          SIDE: left_of right_of in_front_of behind beside
 <between _ _ <can COLOR _ _ _ _> <can COLOR _ _ _>>                          between two cans
 <in _ _ <field _ _ middle _ _> _>                                            middle of the table
 <at near _ <rail _ long middle _ <SIDE _ _ <goal _ A _ _>>> _>               long rail, SIDE left_of or right_of seen from the goal
-<at _ _ <goal _ A _ _ _> _>                                                  only for FACE
 
 To bring a can somewhere: GRAB, TRANSPORT, RELEASE. Example, green can to goal B without touching the blue one:
-{"commands": ["<GRAB <can green _ _ _ _> _ <can blue _ _ _>>", "<TRANSPORT _ <in_front_of near _ <goal _ B _ _ _> _> <can blue _ _ _>>", "<RELEASE _ _ _>"], "say": ""}
+{"commands": ["<GRAB <can green _ _ _ _> _ <can blue _ _ _>>", "<TRANSPORT <can green _ _ _ _> <in_front_of near _ <goal _ B _ _ _> _> <can blue _ _ _>>", "<RELEASE _ _ _>"], "say": ""}
 If the robot reports FAILED:
 not_found      the can or place is not known: ORIENT, then again
 lost           the can slipped out of the gripper: GRAB it again, then go on
@@ -59,8 +61,39 @@ ambiguous      several things fit: say more exactly which one
 precondition   not possible in this state, look at "held"
 """
 
-SCHEMA = {"type": "object", "properties": {"commands": {"type": "array", "items": {"type": "string"}}, "say": {"type": "string"}},
-          "required": ["commands", "say"]}
+
+
+def sentence_pattern() -> str:
+    """The sentences of SYSTEM as a regular expression. The runtime of the LLM only lets it write what fits (constrained decoding):
+    a small model knows what it wants but cannot count the _ (round 1: not one of 10 tasks solved, nearly always for that).
+    Only the form is fixed. The colour stays free: with a closed list "orange" silently became the yellow can."""
+    c, side = "[a-z]+", "(left_of|right_of|in_front_of|behind|beside)"
+    can5, can4, ab = f"<can {c} _ _ _ _>", f"<can {c} _ _ _>", "(A|B)"
+    target = "(" + "|".join((
+        f"<in_front_of near _ <goal _ {ab} _ _ _> _>", f"<{side} near _ {can5} _>", f"<between _ _ {can5} {can4}>",
+        "<in _ _ <field _ _ middle _ _> _>",
+        f"<at near _ <rail _ long middle _ <(left_of|right_of) _ _ <goal _ {ab} _ _>>> _>")) + ")"
+    look = f"<at _ _ (<goal _ {ab} _ _ _>|{can5}) _>"
+    avoid = f"(_|{can4})"
+    return "^(" + "|".join((f"<GRAB {can5} _ {avoid}>", f"<TRANSPORT (_|{can5}) {target} {avoid}>", "<RELEASE _ _ _>", f"<GO _ {target} _>",
+                            f"<FACE _ {look} _>", "<ORIENT _ _ _>")) + ")$"
+
+
+SCHEMA = {"type": "object", "properties": {"commands": {"type": "array", "items": {"type": "string", "pattern": sentence_pattern()}},
+                                           "say": {"type": "string"}}, "required": ["commands", "say"]}
+
+
+def in_short(sent: list[str], status: dict) -> str:
+    """The status in plain words, made from the answer of the robot alone. Belongs to the side of the LLM, not into the robot."""
+    out, done = [], sum(t.startswith("<DONE ") for t in status["reports"])
+    if status["failed"]:
+        out.append(f"Command {done + 1} of {len(sent)} FAILED ({status['failed']}): {sent[done]}. The {done} before it are done, the rest was dropped.")
+    elif sent:
+        out.append(f"All {len(sent)} commands are done." + (" But the can is not set down yet, so you are not finished." if status["held"]
+                   else " If this was all the human wanted, answer with empty commands."))
+    out.append(f"The {status['held']} can is in the gripper: go on with TRANSPORT or RELEASE, not with GRAB or GO." if status["held"]
+               else "The gripper is empty.")
+    return " ".join(out)
 
 
 # -- the robot -----------------------------------------------------------------------------------------------------------
@@ -209,7 +242,11 @@ _MID = "<in _ _ <field _ _ middle _ _> _>"
 _LEFT_RED = "<left_of near _ <can red _ _ _ _> _>"
 _BETWEEN = "<between _ _ <can red _ _ _ _> <can blue _ _ _>>"
 _RAIL = "<at near _ <rail _ long middle _ <left_of _ _ <goal _ A _ _>>> _>"
-_Y = "<can yellow _ _ _>"
+_Y, _B = "<can yellow _ _ _>", "<can blue _ _ _>"
+_RIGHT_YELLOW = "<right_of near _ <can yellow _ _ _ _> _>"
+_BETWEEN2 = "<between _ _ <can green _ _ _ _> <can yellow _ _ _>>"
+_RAIL2 = "<at near _ <rail _ long middle _ <right_of _ _ <goal _ A _ _>>> _>"
+_BESIDE_BLUE = "<beside near _ <can blue _ _ _ _> _>"
 _ORIENT = "<ORIENT _ _ _>"
 CASES = (
     Case("t01", "Bring die rote Dose zum Tor A.", (bring("red", goal("A")),), {"red": goal("A")}),
@@ -236,6 +273,22 @@ CASES = (
     Case("e04", "Bring die rote Dose zu Tor B.", (bring("red", goal("B")), bring("red", goal("B"))[1:]), {"red": goal("B")},
          faults=(("TRANSPORT", "unreachable"),)),
     Case("e05", "Bring die orange Dose zu Tor A.", ()),      # there is none: say so and leave the others alone
+    # Check set: other colours and words, written before the prompt was changed for the first time. Never tune the prompt on these.
+    Case("v01", "Kannst du mal die gelbe Dose vor Tor A abstellen?", (bring("yellow", goal("A")),), {"yellow": goal("A")}),
+    Case("v02", "Rot zu Tor B, ohne Blau anzurühren.", (bring("red", goal("B"), _B),), {"red": goal("B")}, avoid="blue"),
+    Case("v03", "Stell die blaue Dose rechts neben die gelbe.", (bring("blue", _RIGHT_YELLOW),), {"blue": _RIGHT_YELLOW}),
+    Case("v04", "Die rote Dose gehört zwischen die grüne und die gelbe.", (bring("red", _BETWEEN2),), {"red": _BETWEEN2}),
+    Case("v05", "Erst die gelbe Dose zu Tor B, danach die grüne zu Tor A.", (bring("yellow", goal("B")) + bring("green", goal("A")),),
+         {"yellow": goal("B"), "green": goal("A")}),
+    Case("v06", "Die rote Dose soll an die lange Bande rechts von Tor A, ungefähr in die Mitte.", (bring("red", _RAIL2),), {"red": _RAIL2}),
+    Case("v07", "Stell die Dose, die du gerade hast, neben die blaue.", ((f"<TRANSPORT _ {_BESIDE_BLUE} _>", "<RELEASE _ _ _>"),),
+         {"red": _BESIDE_BLUE}, held="red"),
+    Case("v08", "Fahr zu Tor B.", ((f"<GO _ {goal('B')} _>",),), at=goal("B")),
+    Case("v09", "Die blaue Dose bitte zu Tor B.", (bring("blue", goal("B")), bring("blue", goal("B"))), {"blue": goal("B")},
+         faults=(("TRANSPORT", "lost"),)),
+    Case("v10", "Bring Gelb zu Tor A.", (bring("yellow", goal("A")), (_ORIENT, *bring("yellow", goal("A"))[1:])), {"yellow": goal("A")},
+         faults=(("TRANSPORT", "pose_unknown"),)),
+    Case("v11", "Bring die lila Dose zu Tor B.", ()),
 )
 
 
@@ -260,13 +313,18 @@ def judge(case: Case, r: DryRobot, sent: list[str], start: dict) -> list[str]:
 
 
 # -- the talk ------------------------------------------------------------------------------------------------------------
+def _answer(sent: list[str], status: dict) -> str:
+    return f"Robot: {json.dumps(status, ensure_ascii=False)}\n{in_short(sent, status)}"
+
+
 def run_case(case: Case, ask) -> dict:
     """ask(messages) -> text of the LLM."""
     r = DryRobot(CANS, case.held, case.faults, case.expect)
     start = {c: tuple(xy) for c, xy in CANS.items()}
     talk = [{"role": "system", "content": SYSTEM},
-            {"role": "user", "content": f"Human: {case.text}\nRobot: {json.dumps(r.status(), ensure_ascii=False)}"}]
+            {"role": "user", "content": f"Human: {case.text}\n{_answer([], r.status())}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
+    rejected = None
     for turn in range(1, MAX_TURNS + 1):
         text = ask(talk)
         talk.append({"role": "assistant", "content": text})
@@ -286,10 +344,14 @@ def run_case(case: Case, ask) -> dict:
             r.command(cmds)
         except (GrammarError, MeaningError) as e:
             bad_sentence.append(str(e))
+            if cmds == rejected:            # the same rejected answer again, in spite of the reason: more turns only cost time
+                end = "stuck"
+                break
+            rejected = cmds
             talk.append({"role": "user", "content": f"Error, nothing was carried out: {e}"})
             continue
-        sent += cmds
-        talk.append({"role": "user", "content": f"Robot: {json.dumps(r.status(), ensure_ascii=False)}"})
+        sent, rejected = sent + cmds, None
+        talk.append({"role": "user", "content": _answer(cmds, r.status())})
     wrong = judge(case, r, sent, start) + ([] if end == "finished" else [end])
     return dict(case=case.name, ok=not wrong, wrong=wrong, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, refused=r.refused,
                 small=r.small, seconds=round(time.perf_counter() - t0, 1), talk=talk[1:])
@@ -323,7 +385,7 @@ def main() -> None:
               f"{r['seconds']} s  {c.text}  {'; '.join(r['wrong'])}", flush=True)
         if out:
             print(json.dumps(dict(model=a.model, **r), ensure_ascii=False), file=out, flush=True)
-    for kind, name in (("t", "tasks"), ("e", "error cases")):
+    for kind, name in (("t", "tasks"), ("e", "error cases"), ("v", "check set")):
         k = [r for r in rows if r["case"][0] == kind]
         if k:
             print(f"{name}: {sum(r['ok'] for r in k)} of {len(k)}, without any wrong sentence {sum(r['ok'] and not r['bad_sentence'] for r in k)}")
