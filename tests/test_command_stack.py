@@ -824,3 +824,10 @@ def test_done_at_a_free_target_needs_a_reserve_but_not_at_a_goal(monkeypatch):
     w = World(["<GRAB <can red _ _ _ _> _ _>", "<TRANSPORT _ <in _ _ <field _ _ middle _ _> _> _>"], cans={0: (0.45, 0.05)}).run(600)
     assert w.s.finished and margins[-1][1] >= margins[-1][2] > 0
     assert all(not done or m < need for done, m, need in margins[:-1])
+
+
+def test_the_search_for_a_can_to_be_avoided_goes_all_the_way_round_too():
+    """The target can is known, the marked one is not: with the cable kept count of, the robot swung around 90 deg and gave up."""
+    c = ["<GRAB <can red _ _ _ _> _ <can blue _ _ _>>", "<TRANSPORT _ <in_front_of near _ <goal _ A _ _ _> _> <can blue _ _ _>>"]
+    w, _ = looking(c, n=30, cable_twist=0.0)
+    assert w.actions == [TURN_LEFT] * 30 and w.s.wound > 360 and w.s.ref_search_steps == 0
