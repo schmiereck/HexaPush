@@ -8,7 +8,7 @@ from robot.planner.rl_push import OBS_V2_DIM
 from robot.profile import capture_params, live_defaults
 from sim.hexapush_sim import MOTION_LIVE, MOTION_V7, HexaPushSim, SimConfig
 from sim.percept_noise import CAN_CLASSES, COLORS, GOAL_CLASSES, PerceptNoise, visible
-from sim.rl_push_env_v2 import TASKS, RewardParamsV2, RLPushEnvV2, VecRLPushEnvV2, make_task
+from sim.rl_push_env_v2 import TASKS, RewardParamsV2, RLPushEnvV2, VecRLPushEnvV2, _target_xy, make_task
 
 
 def noise_file(p=1.0, vote=1.0, scale=1.0) -> dict:
@@ -91,6 +91,33 @@ def test_tasks_can_be_done(kind):
             assert 0.039 <= min(0.75 - abs(x), 0.40 - abs(y)) <= 0.101
         if kind == "avoid":
             assert all(c.split("<can ")[-1].count("_") == 3 for c in commands)
+
+
+def test_the_can_to_avoid_lies_by_the_way_to_the_real_target():
+    rng, elsewhere = np.random.default_rng(7), 0
+    for _ in range(60):
+        sc, commands, _ = make_task("avoid", rng)
+        tc = sc["task"] // 2
+        k = next(k for k in range(4) if f"<can {COLORS[k]} _ _ _>" in commands[1][-24:])
+        to = commands[1][len("<TRANSPORT _ "):commands[1].rindex(" <can ")]
+        end, at, c = _target_xy(sc, tc, to), np.array(sc["cans"][tc]), np.array(sc["cans"][k])
+        elsewhere += "goal _ " not in to or not to.startswith("<in_front_of near _ <goal")
+        assert COLORS[k] not in to
+        off = []
+        for p, q in ((np.zeros(2), at), (at, end)):
+            u = (q - p) / math.hypot(*(q - p))
+            along, side = float(u @ (c - p)) / math.hypot(*(q - p)), abs(float(u[0] * (c - p)[1] - u[1] * (c - p)[0]))
+            off.append(0.34 < along < 0.71 and side < 0.101)
+        assert any(off)
+    assert elsewhere >= 5
+
+
+def test_self_alarm_is_off_as_in_the_profile():
+    for mode in (None, "ask"):
+        env = RLPushEnvV2(noise_file(), **({} if mode is None else {"lost_alarm": mode}))
+        env.reset(3)
+        assert env.stack.lost_alarm == mode
+        env.close()
 
 
 def drive(env, seed):

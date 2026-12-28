@@ -40,6 +40,8 @@ TRAIN_SCENES = (100, 10_000)            # below 100: scenes of the checks and co
 AVOID_P = 0.35                          # the other tasks: a can close by is to be avoided
 PAN_MAX = 65.0
 GYRO_SD_DEG, TURN_VO_SD_DEG = 0.15, 1.2             # per step; the second is the turn from the pictures alone (2.6 deg median over 10 steps)
+GYRO_READ_SD_DEG = 1.0                  # on every reading, does not add up; as in bench/sim_obstacle. Upper bound: standing 0.05, turning up to 2
+                                        # against the overhead camera (live runs), most of it time offset. Change it only in both.
 SIDES = ("left_of", "right_of")
 
 
@@ -114,6 +116,16 @@ def _at_rail(rng) -> tuple[float, float]:
     return s * (TABLE_X - off), rng.choice([-1.0, 1.0]) * rng.uniform(0.18, 0.33)
 
 
+def _target_xy(sc: dict, tc: int, to: str) -> np.ndarray | None:
+    """Where the target block of a TRANSPORT lies on the true map; None = cannot be done."""
+    w = WorldState(tuple(sc["robot"]), {k: tuple(v) for k, v in sc["cans"].items()})
+    w.carried = tc
+    try:
+        return np.array(resolve(f"<TRANSPORT _ {to} _>", w, "planner").target_xy, float)
+    except (Refusal, MeaningError):
+        return None
+
+
 def make_task(kind: str, rng: np.random.Generator) -> tuple[dict, list[str], bool]:
     """-> scene, commands, only GRAB counts. Every sentence was resolved once on the true map, so it can be done."""
     for _ in range(200):
@@ -128,7 +140,12 @@ def make_task(kind: str, rng: np.random.Generator) -> tuple[dict, list[str], boo
         at = np.array(sc["cans"][tc])
         away = int(min(others, key=lambda k: math.hypot(*(np.array(sc["cans"][k]) - at))))
         if kind == "avoid":                                     # one can close to the straight way, before or after the grab
-            p, q = (np.zeros(2), at) if rng.random() < 0.5 else (at, GOALS_XY[tg].astype(float))
+            free = [k for k in others if CAN_COLORS[k] not in to]       # a can the target refers to would move the target
+            away = away if away in free else int(rng.choice(free))
+            end = _target_xy(sc, tc, to)
+            if end is None:
+                continue
+            p, q = (np.zeros(2), at) if rng.random() < 0.5 else (at, end)
             u = (q - p) / math.hypot(*(q - p))
             f, side = rng.uniform(0.35, 0.7), rng.choice([-1.0, 1.0]) * rng.uniform(0.04, 0.10)
             if not _place_target(rng, sc, away, lambda _: p + f * (q - p) + side * np.array([-u[1], u[0]])):
@@ -152,19 +169,21 @@ class RLPushEnvV2:
     """tasks: shares of make_task(), or "deliver": the scenes and the command sequence of the pixel simulator (bench/sim_obstacle
     push_cross: deliver, set down, go home), for comparing the two. carrying_scale: goal bearing with a can in the pusher,
     reported / true, uniform per episode and without the factor of the profile; None = as measured, with the factor, which is
-    the robot of today. Use one or the other, never both."""
+    the robot of today. Use one or the other, never both. lost_alarm: as in CommandStack; None = off, as in the profiles. The
+    comparison with the pixel simulator (wiki/20 section 12.7) ran with "ask" on both sides."""
     obs_dim, act_dim = OBS_V2_DIM, RL_ACT_DIM
 
     def __init__(self, noise: PerceptNoise | str | Path | dict, net=None, tasks: dict | str | None = None, profile: str = "robot_v3",
                  carrying_scale: tuple[float, float] | None = (0.65, 1.05), gyro_p: float = 0.7, slip_p: float = 0.7,
-                 lying_p: float = 0.08, max_steps: int = 400, reward: RewardParamsV2 | None = None, stack_cls=CommandStack):
+                 lying_p: float = 0.08, max_steps: int = 400, reward: RewardParamsV2 | None = None, stack_cls=CommandStack,
+                 lost_alarm: str | None = None):
         self.noise = noise if isinstance(noise, PerceptNoise) else PerceptNoise(noise)
         self.net, self.ask = net, None if net is not None else _Asked()
         self.tasks = tasks or TASKS
         live = robot_profile.live_defaults(profile)
         self.capture = robot_profile.capture_params(live)
         self.can_bearing, self.rail_pose = bool(live["can_bearing"]), bool(live["rail_pose"])
-        self.stack_args = dict(side_steps=live["side_steps"], capture_map=live["capture_map"], wall_map=live["wall_map"],
+        self.stack_args = dict(lost_alarm=lost_alarm, side_steps=live["side_steps"], capture_map=live["capture_map"], wall_map=live["wall_map"],
                                look_head=live["stack_look_head"], release_steps=live["release_steps"],
                                **robot_profile.stack_params(profile, live["bearing_head"]))
         self.carrying_scale = carrying_scale
@@ -210,7 +229,7 @@ class RLPushEnvV2:
         self.gyro_sd = GYRO_SD_DEG if rng.random() < self.gyro_p else TURN_VO_SD_DEG
         pf = GyroPose(pan_max=PAN_MAX, yaw0=float(sc["robot"][2]), rail_pose=self.rail_pose)
         self.stack = self.stack_cls(self.net if self.net is not None else self.ask, commands, pf, origin="planner", fix_pan_max_deg=PAN_MAX,
-                                    lost_alarm="ask", cable_twist=0.0, **self.stack_args)
+                                    cable_twist=0.0, **self.stack_args)
         self._vote_for = self.stack.expert.tc
         self._yaw, self._angle = float(self.sim.robot_pose()[2]), 0.0
         self.t = self.net_steps = self.blocked = self.bits = 0
@@ -237,7 +256,7 @@ class RLPushEnvV2:
         self._angle += math.degrees(math.remainder(self.pose[2] - self._yaw, math.tau)) + rng.normal(0.0, self.gyro_sd)
         self._yaw = float(self.pose[2])
         pos, vis, bearing = self.percept.sight(rel, self.held, lying, pan, tilt)
-        s.pf.gyro(self._angle + rng.normal(0.0, 1.0))
+        s.pf.gyro(self._angle + rng.normal(0.0, GYRO_READ_SD_DEG))
         s.pf.bearing(bearing[4:], bearing[:4] if self.can_bearing else None)
         tc = s.expert.tc
         if tc != self._vote_for:
