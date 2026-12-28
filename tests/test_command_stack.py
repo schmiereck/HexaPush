@@ -725,3 +725,28 @@ def test_no_answer_from_orient_keeps_the_old_pose_and_stops_asking():
     w.run(300)
     assert w.s.self_orients == len(w.s.alarms) == 2 and all(o["pose"] is None for o in w.s.orients)
     assert w.s.failed != "pose_unknown"
+
+
+TWO = ["<GRAB <can red _ _ _ _> _ _>", "<TRANSPORT _ <in_front_of near _ <goal _ A _ _ _> _> _>", "<RELEASE _ _ _>",
+       "<GRAB <can yellow _ _ _ _> _ _>", "<TRANSPORT _ <in_front_of near _ <goal _ B _ _ _> _> _>", "<RELEASE _ _ _>"]
+
+
+def test_the_target_can_stays_the_held_one_when_another_grab_follows():
+    """Until 2026-12-28 the second can became the target as soon as the first was in the gripper: the robot left the red one,
+    brought the other to goal A and reported the red one there (found in bench/llm_sim, live runs had one can per sequence)."""
+    w = World(TWO, cans={0: (-0.35, 0.05), 3: (0.35, -0.05)})
+    seen = set()
+
+    def each(w, t):
+        if w.s.order is not None and w.s.order.action in ("GRAB", "TRANSPORT"):
+            seen.add((w.s.i, w.s.expert.tc, w.s.rl.tc))
+    w.run(800, each)
+    assert w.s.finished and seen == {(0, 0, 0), (1, 0, 0), (3, 3, 3), (4, 3, 3)}
+    assert w.m.cans[0][0] < -0.5 and w.m.cans[3][0] > 0.5
+
+
+def test_a_follow_up_with_a_can_in_the_gripper_keeps_it_as_target():
+    w = World(TWO[:1], cans={0: (-0.35, 0.05), 3: (0.35, -0.05)}).run()
+    assert w.s.finished and w.s.held == 0
+    w.s.follow_up(TWO[1:], "llm")
+    assert w.s.held == 0 and w.s.expert.tc == w.s.rl.tc == 0

@@ -395,7 +395,11 @@ class CommandStack:
 
     # -- command bookkeeping -----------------------------------------------------------------------------------------
     def _point_tc(self) -> None:
-        """The capture vote outside reads expert.tc: name the can of the next GRAB before that order is resolved."""
+        """The capture vote outside reads expert.tc: name the can of the next GRAB before that order is resolved. A can in the
+        gripper stays the target until it is set down or lost, whatever is grabbed after it."""
+        if self.held is not None:
+            self.rl.tc = self.expert.tc = self.held
+            return
         for c in self.commands[self.i:]:
             k = next((k for k, name in enumerate(CAN_COLORS) if c.startswith(f"<GRAB <can {name} ")), None)
             if k is not None:
