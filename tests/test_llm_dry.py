@@ -3,7 +3,8 @@ import re
 
 import pytest
 
-from bench.llm_dry import CASES, SYSTEM, DryRobot, bring, goal, run_case, sentence_pattern, in_short
+from bench.llm_dry import (CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, bring, disagree, goal, in_short, run_case,
+                           sentence_pattern)
 from robot.language.grammar import parse
 
 BY = {c.name: c for c in CASES}
@@ -71,7 +72,7 @@ def test_faults_change_the_world_as_on_the_robot():
 
 
 def test_the_examples_in_the_prompt_are_right_answers_but_solve_no_case():
-    lines = [x for x in SYSTEM.splitlines() if x.startswith('{"commands"') and "GRAB" in x]
+    lines = [x for x in SYSTEM.splitlines() if x.startswith('{"asked"') and "GRAB" in x]
     assert len(lines) == 2
     for line in lines:
         cmds = json.loads(line)["commands"]
@@ -134,3 +135,95 @@ def test_the_status_in_plain_words():
     assert "not set down yet" in in_short(go[1:2], r.status())
     r.command(go[2:])
     assert in_short(go[2:], r.status()).startswith("All 1 commands are done. If this was all")
+
+
+# -- the form: first what is wanted, then the commands, compared without an LLM --------------------------------------------
+def want(can, place, *cans, no="none", do="bring"):
+    return {"do": do, "can": can, "place": place, "place_cans": list(cans), "not_touch": no}
+
+
+FORMS = {"x01": [want("green", "goal_B", no="red")], "x02": [want("blue", "left_of_can", "green")], "x05": [want("red", "rail_left_of_B")],
+         "x06": [want("green", "table_middle")], "x07": [want("red", "between_cans", "blue", "yellow")],
+         "x08": [want("blue", "goal_B"), want("yellow", "goal_A")], "x09": [want("yellow", "beside_can", "red", no="blue")],
+         "x10": [want("yellow", "table_middle")], "x11": [want("none", "goal_A", do="turn")], "x13": [want("green", "rail_right_of_A")]}
+
+
+@pytest.mark.parametrize("name", list(FORMS))
+def test_right_commands_fit_the_form(name):
+    c = BY[name]
+    assert disagree(FORMS[name], list(c.good[0]), c.held, set()) == []
+
+
+def test_every_place_that_can_be_filled_in_can_be_said():
+    for p in PLACES:
+        n = {"between_cans": 2}.get(p, 1 if p in SIDES else 0)
+        to = _place(want("red", p, *("blue", "green")[:n]))
+        assert (to is None) == (p in ("can", "unknown"))
+        assert to is None or re.match(sentence_pattern(), f"<TRANSPORT _ {to} _>")
+
+
+@pytest.mark.parametrize("cmds, part", [
+    ([f"<GO _ {goal('A')} _>"], "no TRANSPORT brings it"),                                   # what the model did in the simulator
+    ([], "no TRANSPORT brings it"),
+    (bring("red", goal("B")), "not the place in asked (goal_A)"),
+    (bring("red", goal("A"), "<can blue _ _ _>"), "AVOID must be _"),
+    (bring("blue", goal("A")), "asked does not name it"),
+])
+def test_commands_that_do_something_else_are_noticed(cmds, part):
+    assert any(part in b for b in disagree([want("red", "goal_A")], list(cmds), None, set()))
+
+
+def test_what_is_done_already_need_not_be_sent_again():
+    both = [want("red", "goal_A"), want("blue", "goal_B")]
+    first, second = bring("red", goal("A")), bring("blue", goal("B"))
+    assert disagree(both, list(second), None, set()) and disagree(both, list(second), None, {"red"}) == []
+    assert _brought(list(first), None, set()) == {"red"} and _brought(list(first[:1]), None, {"red"}) == set()
+    assert disagree([want("orange", "goal_A")], [], None, set()) == [] == disagree([want("blue", "unknown")], [], None, set())
+
+
+def form(wanted, cmds):
+    return json.dumps({"asked": wanted, "commands": list(cmds), "say": ""})
+
+
+def test_an_objection_goes_back_and_nothing_is_carried_out():
+    w = [want("red", "goal_A")]
+    r = run_case(BY["t01"], answers(form(w, [f"<GO _ {goal('A')} _>"]), form(w, bring("red", goal("A"))), form(w, [])))
+    assert r["ok"] and r["turns"] == 3 and len(r["objections"]) == 1
+    assert "do not fit together" in r["talk"][2]["content"]
+
+
+def test_finished_without_having_brought_the_can_is_asked_once():
+    w = [want("red", "goal_A")]
+    r = run_case(BY["t01"], answers(form(w, []), form(w, [])))
+    assert not r["ok"] and r["turns"] == 2 and len(r["objections"]) == 1 and "finished" not in r["wrong"]
+
+
+def test_the_examples_in_the_prompt_fit_their_own_form():
+    for line in SYSTEM.splitlines():
+        if line.startswith('{"asked"'):
+            a = json.loads(line)
+            assert disagree(a["asked"], a["commands"], None, set()) == []
+
+
+def test_what_cannot_be_done_needs_empty_commands_and_an_empty_form_does_not_end_the_order():
+    assert disagree([want("orange", "goal_A")], [], None, set()) == []
+    assert disagree([want("orange", "goal_A")], ["<ORIENT _ _ _>"], None, set())
+    assert disagree([want("blue", "unknown")], list(bring("blue", goal("A"))), None, set())
+    w = [want("red", "goal_A")]
+    r = run_case(BY["t01"], answers(form(w, bring("red", goal("B"))), form([], []), form([], [])))
+    assert len(r["objections"]) == 2 and r["turns"] == 3 and not r["ok"]
+
+
+def test_the_third_check_set_is_also_there_in_english():
+    assert [c.name for c in CASES if c.en] == [n for n in BY if n[0] == "x"]
+    said = []
+
+    def ask(talk):
+        said.append(talk[1]["content"])
+        return END
+    run_case(BY["x04"], ask, english=True)
+    assert said[0].startswith("Human: Take the yellow can")
+
+
+def test_an_unknown_can_in_the_form_gets_a_plain_answer():
+    assert "there is no orange can" in disagree([want("orange", "goal_A")], ["<GRAB <can orange _ _ _ _> _ _>"], None, set())[0]

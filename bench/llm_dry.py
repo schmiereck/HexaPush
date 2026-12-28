@@ -28,7 +28,15 @@ CANS = {"red": (0.30, 0.15), "green": (-0.25, 0.20), "blue": (0.35, -0.20), "yel
 
 SYSTEM = """You steer a small robot on a table by sending commands. The human tells you what he wants, the robot reports back.
 On the table: cans (red, green, blue, yellow), two goals (A, B), rails around the edge. The robot has a gripper for one can.
-Answer only with JSON: {"commands": ["<...>", ...], "say": "..."}
+Answer only with JSON: {"asked": [...], "commands": ["<...>", ...], "say": "..."}
+- asked: first write down what the human wants, one entry for every can to be moved. Always the whole order, also when a part of it is done.
+  do: bring (a can to a place), go (the robot itself drives somewhere) or turn. A sentence without a verb that names a can and a place is bring.
+  can: the colour the human says, as an English word, also if there is no such can on the table; none for go and turn.
+  place: goal_A, goal_B (always for a goal), left_of_can, right_of_can, in_front_of_can, behind_can, beside_can, between_cans, table_middle, rail_left_of_A, rail_right_of_A, rail_left_of_B,
+  rail_right_of_B (middle of the long rail on that side of the goal), can (turn to a can), unknown (there is no such place on the table)
+  place_cans: the cans the place refers to, two for between, empty for goals, rails and table_middle
+  If there is no such can or the place is unknown, it cannot be done: commands empty.
+  not_touch: the can the human says must not be touched, bumped or moved, else none
 - commands: carried out one after the other. The robot stops at the first FAILED and drops the rest; then send what is still to do.
 - commands empty: you are finished, or it cannot be done. "say" tells the human the result in one short sentence.
 - Name cans and goals as the human does. If there is no such thing on the table: commands empty, say so. Never take another one instead.
@@ -52,9 +60,9 @@ TARGET is one of
 
 To bring a can somewhere: GRAB, TRANSPORT, RELEASE. Short orders without a verb mean the same.
 Example, yellow can to the left of the blue one, nothing said about not touching, so AVOID is _ both times:
-{"commands": ["<GRAB <can yellow _ _ _ _> _ _>", "<TRANSPORT <can yellow _ _ _ _> <left_of near _ <can blue _ _ _ _> _> _>", "<RELEASE _ _ _>"], "say": ""}
+{"asked": [{"do": "bring", "can": "yellow", "place": "left_of_can", "place_cans": ["blue"], "not_touch": "none"}], "commands": ["<GRAB <can yellow _ _ _ _> _ _>", "<TRANSPORT <can yellow _ _ _ _> <left_of near _ <can blue _ _ _ _> _> _>", "<RELEASE _ _ _>"], "say": ""}
 Example, green can to goal B without touching the blue one:
-{"commands": ["<GRAB <can green _ _ _ _> _ <can blue _ _ _>>", "<TRANSPORT <can green _ _ _ _> <in_front_of near _ <goal _ B _ _ _> _> <can blue _ _ _>>", "<RELEASE _ _ _>"], "say": ""}
+{"asked": [{"do": "bring", "can": "green", "place": "goal_B", "place_cans": [], "not_touch": "blue"}], "commands": ["<GRAB <can green _ _ _ _> _ <can blue _ _ _>>", "<TRANSPORT <can green _ _ _ _> <in_front_of near _ <goal _ B _ _ _> _> <can blue _ _ _>>", "<RELEASE _ _ _>"], "say": ""}
 If the robot reports FAILED:
 not_found      the can or place is not known: ORIENT, then again
 lost           the can slipped out of the gripper: GRAB it again, then go on
@@ -82,8 +90,77 @@ def sentence_pattern() -> str:
                             f"<FACE _ {look} _>", "<ORIENT _ _ _>")) + ")$"
 
 
-SCHEMA = {"type": "object", "properties": {"commands": {"type": "array", "items": {"type": "string", "pattern": sentence_pattern()}},
-                                           "say": {"type": "string"}}, "required": ["commands", "say"]}
+# The runtime writes the fields in alphabetical order whatever the schema says, so what has to be thought of first is called "asked".
+SIDES = {f"{s}_can": s for s in ("left_of", "right_of", "in_front_of", "behind", "beside")}
+RAILS = {f"rail_{s}_{g}": f"<at near _ <rail _ long middle _ <{s} _ _ <goal _ {g} _ _>>> _>" for s in ("left_of", "right_of") for g in "AB"}
+PLACES = ("goal_A", "goal_B", *SIDES, "between_cans", "table_middle", *RAILS, "can", "unknown")
+_COLOR = {"type": "string", "pattern": "^[a-z]+$"}         # no closed list, not even with "other": orange silently became yellow again
+WANTED = {"do": {"type": "string", "enum": ["bring", "go", "turn"]}, "can": _COLOR, "place": {"type": "string", "enum": list(PLACES)},
+          "place_cans": {"type": "array", "items": _COLOR, "maxItems": 2}, "not_touch": _COLOR}
+SCHEMA = {"type": "object", "properties": {
+    "asked": {"type": "array", "items": {"type": "object", "properties": WANTED, "required": list(WANTED)}, "maxItems": 4},
+    "commands": {"type": "array", "items": {"type": "string", "pattern": sentence_pattern()}},
+    "say": {"type": "string"}}, "required": ["asked", "commands", "say"]}
+
+
+def _place(w: dict) -> str | None:
+    """The TARGET that belongs to a filled-in place; None if there is none or cans are missing."""
+    p, c = w["place"], w["place_cans"]
+    if p in ("goal_A", "goal_B"):
+        return f"<in_front_of near _ <goal _ {p[-1]} _ _ _> _>"
+    if p == "table_middle":
+        return "<in _ _ <field _ _ middle _ _> _>"
+    if p in SIDES and len(c) == 1:
+        return f"<{SIDES[p]} near _ <can {c[0]} _ _ _ _> _>"
+    if p == "between_cans" and len(c) == 2:
+        return f"<between _ _ <can {c[0]} _ _ _ _> <can {c[1]} _ _ _>>"
+    return RAILS.get(p)
+
+
+def _same_place(target: dict, w: dict) -> bool:
+    to = _place(w)
+    if to is None:
+        return False
+    want = {k: x for k, x in parse(f"<GO _ {to} _>").items() if k.startswith("target.")}
+    if w["place"] == "between_cans":                             # between red and blue is between blue and red
+        two = ("target.anchor.color", "target.anchor2.color")
+        return target["target.relation"] == "between" and {target[k] for k in two} == {want[k] for k in two}
+    return target == want
+
+
+def disagree(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str]) -> list[str]:
+    """Do the commands do what the LLM itself wrote down as wanted? No LLM is asked. held: can in the gripper before the commands,
+    brought: cans that already stand where they were wanted. What it wrote down wrongly is not noticed here."""
+    bring, bad, moved = {w["can"]: w for w in wanted if w["do"] == "bring"}, [], set()
+    if cmds:
+        bad += [f"there is no {c} can on the table, only {', '.join(CAN_COLORS)}: if the human means none of these, commands must be empty"
+                for c in bring if c not in CAN_COLORS]
+        bad += [f"the place for the {c} can is unknown, then commands must be empty" for c, w in bring.items() if w["place"] == "unknown"]
+    for t in cmds:
+        try:
+            v = parse(t)
+        except GrammarError:                                # the robot says what is wrong with it
+            return bad[:1]
+        if v["action"] == "GRAB":
+            held = v["object.color"]
+        elif v["action"] == "RELEASE":
+            held = None
+        if v["action"] not in ("GRAB", "TRANSPORT") or held is None:
+            continue
+        w = bring.get(held)
+        if w is None:
+            bad.append(f"the commands move the {held} can, but asked does not name it")
+            continue
+        avoid = v["avoid.color"] if v["avoid.class"] == "can" else "none"
+        if avoid != w["not_touch"]:
+            bad.append(f"{t}: not_touch is {w['not_touch']}, so AVOID must be " + ("_" if w["not_touch"] == "none" else f"<can {w['not_touch']} _ _ _>"))
+        if v["action"] == "TRANSPORT":
+            moved.add(held)
+            if not _same_place({k: x for k, x in v.items() if k.startswith("target.")}, w):
+                bad.append(f"{t}: this is not the place in asked ({' '.join((w['place'], *w['place_cans']))})" + (f", that would be {_place(w)}" if _place(w) else ""))
+    bad += [f"asked says bring the {c} can, but no TRANSPORT brings it" for c, w in bring.items()
+            if c in CAN_COLORS and c not in moved | brought and w["place"] != "unknown"]
+    return list(dict.fromkeys(bad))
 
 
 # What to do after FAILED, for every order alike. lost: the can is no longer in the gripper, so TRANSPORT alone cannot go on.
@@ -243,6 +320,7 @@ class Case:
     avoid: str | None = None            # must be named as avoid in every GRAB and TRANSPORT
     at: str | None = None               # where the robot has to be in the end (target block)
     faces: str | None = None            # goal it has to look at in the end
+    en: str = ""                        # the same order in English: understanding apart from translating
 
 
 def goal(m: str) -> str:
@@ -335,27 +413,43 @@ CASES = (
     # Third check set, written on 2026-12-28 before the LLM first fills in what it understood (v and w had been looked at by then).
     # It leans on what went wrong so far: orders without a verb, cans to be avoided, the middle of a rail. Never tune on these.
     Case("x01", "Grün vor Tor B, und lass die rote Dose stehen, wo sie ist.", (bring("green", goal("B"), _R),), {"green": goal("B")},
-         avoid="red"),
-    Case("x02", "Die blaue Dose bitte links von der grünen abstellen.", (bring("blue", _LEFT_GREEN),), {"blue": _LEFT_GREEN}),
-    Case("x03", "Kannst du Rot hinter die gelbe Dose stellen?", (bring("red", _BEHIND_YELLOW),), {"red": _BEHIND_YELLOW}),
-    Case("x04", "Nimm die gelbe Dose und bring sie zu Tor B.", (bring("yellow", goal("B")),), {"yellow": goal("B")}),
+         avoid="red",
+         en="Green in front of goal B, and leave the red can standing where it is."),
+    Case("x02", "Die blaue Dose bitte links von der grünen abstellen.", (bring("blue", _LEFT_GREEN),), {"blue": _LEFT_GREEN},
+         en="Please put the blue can down to the left of the green one."),
+    Case("x03", "Kannst du Rot hinter die gelbe Dose stellen?", (bring("red", _BEHIND_YELLOW),), {"red": _BEHIND_YELLOW},
+         en="Can you put red behind the yellow can?"),
+    Case("x04", "Nimm die gelbe Dose und bring sie zu Tor B.", (bring("yellow", goal("B")),), {"yellow": goal("B")},
+         en="Take the yellow can and bring it to goal B."),
     Case("x05", "Zur langen Bande links von Tor B mit der roten Dose, und zwar in die Mitte der Bande.", (bring("red", _RAIL3),),
-         {"red": _RAIL3}),
-    Case("x06", "Grün mitten auf den Tisch.", (bring("green", _MID),), {"green": _MID}),
-    Case("x07", "Zwischen Gelb und Blau gehört die rote Dose.", (bring("red", _BETWEEN4),), {"red": _BETWEEN4}),
+         {"red": _RAIL3},
+         en="To the long rail left of goal B with the red can, right to the middle of the rail."),
+    Case("x06", "Grün mitten auf den Tisch.", (bring("green", _MID),), {"green": _MID},
+         en="Green right in the middle of the table."),
+    Case("x07", "Zwischen Gelb und Blau gehört die rote Dose.", (bring("red", _BETWEEN4),), {"red": _BETWEEN4},
+         en="The red can belongs between yellow and blue."),
     Case("x08", "Blau zu Tor B, Gelb zu Tor A.", (bring("blue", goal("B")) + bring("yellow", goal("A")),),
-         {"blue": goal("B"), "yellow": goal("A")}),
+         {"blue": goal("B"), "yellow": goal("A")},
+         en="Blue to goal B, yellow to goal A."),
     Case("x09", "Stell die gelbe Dose neben die rote, ohne an die blaue zu stoßen.", (bring("yellow", _BESIDE_RED, _B),),
-         {"yellow": _BESIDE_RED}, avoid="blue"),
+         {"yellow": _BESIDE_RED}, avoid="blue",
+         en="Put the yellow can beside the red one without bumping into the blue one."),
     Case("x10", "Setz die Dose in deinem Greifer in der Tischmitte ab.", ((f"<TRANSPORT _ {_MID} _>", "<RELEASE _ _ _>"),),
-         {"yellow": _MID}, held="yellow"),
-    Case("x11", "Dreh dich bitte zu Tor A.", (("<FACE _ <at _ _ <goal _ A _ _ _> _> _>",),), faces="A"),
-    Case("x12", "Rot vor Tor A, Grün dabei bitte nicht anfassen.", (bring("red", goal("A"), _G),), {"red": goal("A")}, avoid="green"),
-    Case("x13", "Grün soll an die lange Bande rechts von Tor A, in die Mitte davon.", (bring("green", _RAIL2),), {"green": _RAIL2}),
+         {"yellow": _MID}, held="yellow",
+         en="Set down the can in your gripper in the middle of the table."),
+    Case("x11", "Dreh dich bitte zu Tor A.", (("<FACE _ <at _ _ <goal _ A _ _ _> _> _>",),), faces="A",
+         en="Please turn to goal A."),
+    Case("x12", "Rot vor Tor A, Grün dabei bitte nicht anfassen.", (bring("red", goal("A"), _G),), {"red": goal("A")}, avoid="green",
+         en="Red in front of goal A, please do not touch green on the way."),
+    Case("x13", "Grün soll an die lange Bande rechts von Tor A, in die Mitte davon.", (bring("green", _RAIL2),), {"green": _RAIL2},
+         en="Green should go to the long rail right of goal A, to the middle of it."),
     Case("x14", "Gelb zu Tor A bitte.", (bring("yellow", goal("A")), bring("yellow", goal("A"))), {"yellow": goal("A")},
-         faults=(("TRANSPORT", "lost"),)),
-    Case("x15", "Bring die weiße Dose in die Mitte.", ()),
-    Case("x16", "Bring die blaue Dose zu Tor C.", ()),      # no such goal, and the forced form only knows A and B
+         faults=(("TRANSPORT", "lost"),),
+         en="Yellow to goal A please."),
+    Case("x15", "Bring die weiße Dose in die Mitte.", (),
+         en="Bring the white can to the middle."),
+    Case("x16", "Bring die blaue Dose zu Tor C.", (),
+         en="Bring the blue can to goal C."),      # no such goal, and the forced form only knows A and B
 )
 
 
@@ -386,13 +480,27 @@ def _answer(sent: list[str], status: dict) -> str:
     return f"Robot: {json.dumps(status, ensure_ascii=False)}\n{in_short(sent, status)}"
 
 
+def _brought(done: list[str], held: str | None, brought: set[str]) -> set[str]:
+    """The cans that were transported to their place, after these commands. Whoever is grabbed again has to be brought again."""
+    out = set(brought)
+    for t in done:
+        if t.startswith("<GRAB "):
+            held = parse(t)["object.color"]
+            out.discard(held)
+        elif t.startswith("<TRANSPORT ") and held:
+            out.add(held)
+        elif t.startswith("<RELEASE "):
+            held = None
+    return out
+
+
 def converse(r, text: str, ask) -> dict:
     """One order of the human, until the LLM says it is finished. r: anything with status() and command(texts) that refuses a bad
     sentence with GrammarError or MeaningError (DryRobot here, LinkRobot for the simulator and the robot). ask(messages) -> text."""
     talk = [{"role": "system", "content": SYSTEM},
             {"role": "user", "content": f"Human: {text}\n{_answer([], r.status())}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
-    rejected = None
+    rejected, objections, brought, told, asked = None, [], set(), False, []
     for turn in range(1, MAX_TURNS + 1):
         said = ask(talk)
         talk.append({"role": "assistant", "content": said})
@@ -401,13 +509,26 @@ def converse(r, text: str, ask) -> dict:
             cmds = a["commands"]
             if not isinstance(cmds, list) or not all(isinstance(c, str) for c in cmds):
                 raise ValueError
+            before = r.status()["held"]
+            asked = a.get("asked") or asked                 # not there: commands from a script; empty in the end: the order still holds
+            wrong = disagree(asked, cmds, before, brought) if asked else []
         except (ValueError, KeyError, TypeError):
             bad_json += 1
-            talk.append({"role": "user", "content": 'Error: answer must be {"commands": ["<...>", ...], "say": "..."}'})
+            talk.append({"role": "user", "content": 'Error: answer must be {"asked": [...], "commands": ["<...>", ...], "say": "..."}'})
             continue
-        if not cmds:
+        if not cmds and (told or not wrong):
             end = "finished"
             break
+        if wrong:
+            objections.append(wrong)
+            told |= not cmds                                # it may be impossible: said twice, it counts
+            if cmds and cmds == rejected:
+                end = "stuck"
+                break
+            rejected = cmds or None
+            talk.append({"role": "user", "content": f"Nothing was carried out, asked and commands do not fit together: {'; '.join(wrong)}. "
+                         "Read the order of the human again, correct what is wrong and send all commands." + ("" if cmds else " Only if it is impossible, answer with empty commands again.")})
+            continue
         try:
             r.command(cmds)
         except (GrammarError, MeaningError) as e:
@@ -418,9 +539,10 @@ def converse(r, text: str, ask) -> dict:
             rejected = cmds
             talk.append({"role": "user", "content": f"Error, nothing was carried out: {e}"})
             continue
-        sent, rejected = sent + cmds, None
-        talk.append({"role": "user", "content": _answer(cmds, r.status())})
-    return dict(end=end, sent=sent, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, seconds=round(time.perf_counter() - t0, 1),
+        sent, rejected, status = sent + cmds, None, r.status()
+        brought = _brought(cmds[:status.get("done", sum(t.startswith("<DONE ") for t in status["reports"]))], before, brought)
+        talk.append({"role": "user", "content": _answer(cmds, status)})
+    return dict(end=end, sent=sent, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, seconds=round(time.perf_counter() - t0, 1),
                 talk=talk[1:])
 
 
@@ -449,9 +571,9 @@ def needless(case: Case, sent: list[str]) -> bool:
     return case.avoid is None and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(" _>") for t in sent)
 
 
-def run_case(case: Case, ask) -> dict:
+def run_case(case: Case, ask, english: bool = False) -> dict:
     r = DryRobot(CANS, case.held, case.faults, case.expect)
-    c = converse(r, case.text, ask)
+    c = converse(r, case.en if english else case.text, ask)
     end, sent = c.pop("end"), c.pop("sent")
     wrong = judge(case, r, sent, {k: tuple(xy) for k, xy in CANS.items()}) + ([] if end == "finished" else [end])
     return dict(case=case.name, ok=not wrong, needless_avoid=needless(case, sent), wrong=wrong, refused=r.refused, small=r.small, **c)
@@ -480,14 +602,15 @@ def main() -> None:
     ap.add_argument("--model", required=True)
     ap.add_argument("--url", default="http://127.0.0.1:11434")
     ap.add_argument("--cases", default="", help="names, comma separated; default all")
+    ap.add_argument("--english", action="store_true", help="the cases that are also there in English")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     names, rows = [n for n in a.cases.split(",") if n], []
     ask, out = ollama(a.model, a.url), open(a.out, "w", encoding="utf-8") if a.out else None
     for c in CASES:
-        if names and c.name not in names:
+        if names and c.name not in names or a.english and not c.en:
             continue
-        r = run_case(c, ask)
+        r = run_case(c, ask, a.english)
         rows.append(r)
         print(f"{c.name} {'ok ' if r['ok'] else 'NO '} turns {r['turns']} bad sentences {len(r['bad_sentence'])} refused {r['refused']} "
               f"{r['seconds']} s  {c.text}  {'; '.join(r['wrong'])}", flush=True)
