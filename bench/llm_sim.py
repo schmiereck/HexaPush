@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bench.llm_dry import CANS, CASES, NEXT, Case, converse, misunderstood, needless, ollama
+from bench.llm_dry import CANS, CASES, NEXT, Case, converse, misunderstood, needless, ollama, unload
 from robot.language.describe import statement
 from robot.language.geometry import CAN_R, MeaningError, can_thing
 from robot.language.grammar import render
@@ -35,6 +35,7 @@ from sim.rl_push_env_v2 import RLPushEnvV2
 
 NOISE = Path(__file__).resolve().parents[2] / "NetResearch" / "results" / "obsv2_noise_v1b.json"
 STEPS = 250                     # for one sequence of commands, then FAILED unreachable as in live_fsm
+UNLOAD_EVERY = 10
 MOVED_M = 0.05                  # a can that should have stayed: pushed further than this
 JITTER_M = 0.03
 SIM_CASES = tuple(c for c in CASES if not c.faults)         # failures happen by themselves here
@@ -242,6 +243,8 @@ def main() -> None:
                 continue
             r = run_sim_case(env, c, seed, llm or right_commands(c))
             rows.append(r)
+            if a.model and len(rows) % UNLOAD_EVERY == 0:
+                unload(a.model, a.url)
             print(f"{c.name} seed {seed} {'-- ' if r['ok'] is None else 'ok ' if r['ok'] else 'NO '} turns {r.get('turns', 0)} FAILED {','.join(r.get('failed', [])) or '-'}"
                   f"  {c.text}  {'; '.join(r['wrong'])}", flush=True)
             if out:

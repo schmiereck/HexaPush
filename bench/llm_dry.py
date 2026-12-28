@@ -440,6 +440,12 @@ def ollama(model: str, url: str = "http://127.0.0.1:11434", timeout: float = 600
     return ask
 
 
+def unload(model: str, url: str = "http://127.0.0.1:11434") -> None:
+    """Give the memory back. The server keeps old talks: from 4 to 10 GB within two hours, then the whole computer stalled."""
+    q = urllib.request.Request(url + "/api/generate", json.dumps(dict(model=model, keep_alive=0)).encode(), {"Content-Type": "application/json"})
+    urllib.request.urlopen(q, timeout=60).close()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", required=True)
