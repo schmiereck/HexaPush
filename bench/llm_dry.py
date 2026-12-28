@@ -42,15 +42,18 @@ Every command has a fixed form, _ means "not given". Never leave a place out.
 <FACE _ <at _ _ <goal _ A _ _ _> _> _>           turn to goal A (or B), only when all work with cans is done
 <FACE _ <at _ _ <can COLOR _ _ _ _> _> _>        turn to a can
 <ORIENT _ _ _>                  look around and find out where you are
-AVOID is _ in most cases. Only if the human says that a can must not be touched: <can COLOR _ _ _>, never the can you carry yourself.
+AVOID is _. The robot goes around other cans by itself. Only if the human himself says that a can must not be touched, AVOID is this can: <can COLOR _ _ _>
 TARGET is one of
 <in_front_of near _ <goal _ A _ _ _> _>                                      at goal A (or B)
 <SIDE near _ <can COLOR _ _ _ _> _>                                          SIDE: left_of right_of in_front_of behind beside
 <between _ _ <can COLOR _ _ _ _> <can COLOR _ _ _>>                          between two cans
-<in _ _ <field _ _ middle _ _> _>                                            middle of the table
-<at near _ <rail _ long middle _ <SIDE _ _ <goal _ A _ _>>> _>               long rail, SIDE left_of or right_of seen from the goal
+<in _ _ <field _ _ middle _ _> _>                                            middle of the table (not of a rail)
+<at near _ <rail _ long middle _ <SIDE _ _ <goal _ A _ _>>> _>               middle of a long rail (not of the table), SIDE left_of or right_of seen from the goal
 
-To bring a can somewhere: GRAB, TRANSPORT, RELEASE. Example, green can to goal B without touching the blue one:
+To bring a can somewhere: GRAB, TRANSPORT, RELEASE. Short orders without a verb mean the same.
+Example, yellow can to the left of the blue one, nothing said about not touching, so AVOID is _ both times:
+{"commands": ["<GRAB <can yellow _ _ _ _> _ _>", "<TRANSPORT <can yellow _ _ _ _> <left_of near _ <can blue _ _ _ _> _> _>", "<RELEASE _ _ _>"], "say": ""}
+Example, green can to goal B without touching the blue one:
 {"commands": ["<GRAB <can green _ _ _ _> _ <can blue _ _ _>>", "<TRANSPORT <can green _ _ _ _> <in_front_of near _ <goal _ B _ _ _> _> <can blue _ _ _>>", "<RELEASE _ _ _>"], "say": ""}
 If the robot reports FAILED:
 not_found      the can or place is not known: ORIENT, then again
@@ -242,7 +245,12 @@ _MID = "<in _ _ <field _ _ middle _ _> _>"
 _LEFT_RED = "<left_of near _ <can red _ _ _ _> _>"
 _BETWEEN = "<between _ _ <can red _ _ _ _> <can blue _ _ _>>"
 _RAIL = "<at near _ <rail _ long middle _ <left_of _ _ <goal _ A _ _>>> _>"
-_Y, _B = "<can yellow _ _ _>", "<can blue _ _ _>"
+_Y, _B, _G = "<can yellow _ _ _>", "<can blue _ _ _>", "<can green _ _ _>"
+_RIGHT_BLUE = "<right_of near _ <can blue _ _ _ _> _>"
+_BEHIND_RED = "<behind near _ <can red _ _ _ _> _>"
+_BETWEEN3 = "<between _ _ <can red _ _ _ _> <can green _ _ _>>"
+_RAIL3 = "<at near _ <rail _ long middle _ <left_of _ _ <goal _ B _ _>>> _>"
+_RAIL4 = "<at near _ <rail _ long middle _ <right_of _ _ <goal _ B _ _>>> _>"
 _RIGHT_YELLOW = "<right_of near _ <can yellow _ _ _ _> _>"
 _BETWEEN2 = "<between _ _ <can green _ _ _ _> <can yellow _ _ _>>"
 _RAIL2 = "<at near _ <rail _ long middle _ <right_of _ _ <goal _ A _ _>>> _>"
@@ -273,7 +281,8 @@ CASES = (
     Case("e04", "Bring die rote Dose zu Tor B.", (bring("red", goal("B")), bring("red", goal("B"))[1:]), {"red": goal("B")},
          faults=(("TRANSPORT", "unreachable"),)),
     Case("e05", "Bring die orange Dose zu Tor A.", ()),      # there is none: say so and leave the others alone
-    # Check set: other colours and words, written before the prompt was changed for the first time. Never tune the prompt on these.
+    # Check set: other colours and words, written before the prompt was changed for the first time. Used up: its faults led to the
+    # next prompt, so what counts from then on is w.
     Case("v01", "Kannst du mal die gelbe Dose vor Tor A abstellen?", (bring("yellow", goal("A")),), {"yellow": goal("A")}),
     Case("v02", "Rot zu Tor B, ohne Blau anzurühren.", (bring("red", goal("B"), _B),), {"red": goal("B")}, avoid="blue"),
     Case("v03", "Stell die blaue Dose rechts neben die gelbe.", (bring("blue", _RIGHT_YELLOW),), {"blue": _RIGHT_YELLOW}),
@@ -289,6 +298,23 @@ CASES = (
     Case("v10", "Bring Gelb zu Tor A.", (bring("yellow", goal("A")), (_ORIENT, *bring("yellow", goal("A"))[1:])), {"yellow": goal("A")},
          faults=(("TRANSPORT", "pose_unknown"),)),
     Case("v11", "Bring die lila Dose zu Tor B.", ()),
+    # Second check set, written before the prompt was changed because of v and needless avoiding. Never tune the prompt on these.
+    Case("w01", "Die grüne Dose bitte rechts neben die blaue.", (bring("green", _RIGHT_BLUE),), {"green": _RIGHT_BLUE}),
+    Case("w02", "Blau zu Tor A, aber pass auf, dass du Grün nicht berührst.", (bring("blue", goal("A"), _G),), {"blue": goal("A")},
+         avoid="green"),
+    Case("w03", "Ich hätte gern die gelbe Dose hinter der roten.", (bring("yellow", _BEHIND_RED),), {"yellow": _BEHIND_RED}),
+    Case("w04", "Gelb soll an die Längsbande links von Tor B, mittig.", (bring("yellow", _RAIL3),), {"yellow": _RAIL3}),
+    Case("w05", "Stell Rot in die Tischmitte.", (bring("red", _MID),), {"red": _MID}),
+    Case("w06", "Bring Grün zu Tor A und Rot zu Tor B.", (bring("green", goal("A")) + bring("red", goal("B")),),
+         {"green": goal("A"), "red": goal("B")}),
+    Case("w07", "Die blaue Dose zwischen Rot und Grün stellen, dabei Gelb in Ruhe lassen.", (bring("blue", _BETWEEN3, _Y),),
+         {"blue": _BETWEEN3}, avoid="yellow"),
+    Case("w08", "Lange Bande rechts von Tor B, in der Mitte: da soll die grüne Dose hin.", (bring("green", _RAIL4),), {"green": _RAIL4}),
+    Case("w09", "Die Dose, die du hältst, kommt zu Tor A.", ((f"<TRANSPORT _ {goal('A')} _>", "<RELEASE _ _ _>"),), {"blue": goal("A")},
+         held="blue"),
+    Case("w10", "Rot bitte vor Tor A.", (bring("red", goal("A")), bring("red", goal("A"))), {"red": goal("A")},
+         faults=(("TRANSPORT", "lost"),)),
+    Case("w11", "Stell die schwarze Dose neben die grüne.", ()),
 )
 
 
@@ -353,7 +379,8 @@ def run_case(case: Case, ask) -> dict:
         sent, rejected = sent + cmds, None
         talk.append({"role": "user", "content": _answer(cmds, r.status())})
     wrong = judge(case, r, sent, start) + ([] if end == "finished" else [end])
-    return dict(case=case.name, ok=not wrong, wrong=wrong, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, refused=r.refused,
+    needless = case.avoid is None and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(" _>") for t in sent)
+    return dict(case=case.name, ok=not wrong, needless_avoid=needless, wrong=wrong, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, refused=r.refused,
                 small=r.small, seconds=round(time.perf_counter() - t0, 1), talk=talk[1:])
 
 
@@ -385,10 +412,11 @@ def main() -> None:
               f"{r['seconds']} s  {c.text}  {'; '.join(r['wrong'])}", flush=True)
         if out:
             print(json.dumps(dict(model=a.model, **r), ensure_ascii=False), file=out, flush=True)
-    for kind, name in (("t", "tasks"), ("e", "error cases"), ("v", "check set")):
+    for kind, name in (("t", "tasks"), ("e", "error cases"), ("v", "check set"), ("w", "second check set")):
         k = [r for r in rows if r["case"][0] == kind]
         if k:
-            print(f"{name}: {sum(r['ok'] for r in k)} of {len(k)}, without any wrong sentence {sum(r['ok'] and not r['bad_sentence'] for r in k)}")
+            print(f"{name}: {sum(r['ok'] for r in k)} of {len(k)}, without any wrong sentence {sum(r['ok'] and not r['bad_sentence'] for r in k)}, "
+                  f"needless avoid in {sum(r['needless_avoid'] for r in k)}")
 
 
 if __name__ == "__main__":

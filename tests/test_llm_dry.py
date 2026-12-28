@@ -24,18 +24,21 @@ def test_every_case_can_be_solved(name):
     assert r["refused"] == (name == "e01")
 
 
-@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11")])
+@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11")])
 def test_doing_nothing_solves_nothing(name):
     assert not run_case(BY[name], answers())["ok"]
 
 
 def test_ten_tasks_five_errors_and_the_check_set():
-    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11
+    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11
 
 
 def test_wrong_results_are_seen():
     to_b, wrong_can = bring("red", goal("B")), bring("blue", goal("A"))
     assert "red is not where it should be" in run_case(BY["t01"], answers(to_b))["wrong"]
+    r = run_case(BY["t01"], answers(bring("red", goal("A"), "<can blue _ _ _>")))
+    assert r["ok"] and r["needless_avoid"] and not run_case(BY["t01"], answers(bring("red", goal("A"))))["needless_avoid"]
+    assert not run_case(BY["t05"], answers(*BY["t05"].good))["needless_avoid"]
     assert "blue was moved" in run_case(BY["t01"], answers(bring("red", goal("A")), wrong_can))["wrong"]
     assert "a can is still in the gripper" in run_case(BY["t01"], answers(bring("red", goal("A"))[:2]))["wrong"]
     assert run_case(BY["t05"], answers(bring("red", goal("A"))))["wrong"] == ["yellow was not named as to be avoided"]
@@ -67,11 +70,14 @@ def test_faults_change_the_world_as_on_the_robot():
     assert r.failed is None and r.w.carried is None
 
 
-def test_the_example_in_the_prompt_is_a_right_answer_but_not_a_case():
-    line = next(x for x in SYSTEM.splitlines() if x.startswith('{"commands"') and "GRAB" in x)
-    cmds = json.loads(line)["commands"]
-    assert all("action" in parse(c) for c in cmds)
-    assert tuple(cmds) not in [t for c in CASES for t in c.good]
+def test_the_examples_in_the_prompt_are_right_answers_but_solve_no_case():
+    lines = [x for x in SYSTEM.splitlines() if x.startswith('{"commands"') and "GRAB" in x]
+    assert len(lines) == 2
+    for line in lines:
+        cmds = json.loads(line)["commands"]
+        assert all("action" in parse(c) and re.match(sentence_pattern(), c) for c in cmds)
+        same = [c.name for c in CASES if c.expect and run_case(c, answers(cmds, cmds))["ok"]]
+        assert not same, same
 
 
 def test_the_same_rejected_answer_twice_ends_the_case():
