@@ -411,7 +411,8 @@ CASES = (
          faults=(("TRANSPORT", "lost"),)),
     Case("w11", "Stell die schwarze Dose neben die grüne.", ()),
     # Third check set, written on 2026-12-28 before the LLM first fills in what it understood (v and w had been looked at by then).
-    # It leans on what went wrong so far: orders without a verb, cans to be avoided, the middle of a rail. Never tune on these.
+    # It leans on what went wrong so far: orders without a verb, cans to be avoided, the middle of a rail. Looked at since
+    # (wiki/20 13.6): whoever changes the prompt again needs a new set.
     Case("x01", "Grün vor Tor B, und lass die rote Dose stehen, wo sie ist.", (bring("green", goal("B"), _R),), {"green": goal("B")},
          avoid="red",
          en="Green in front of goal B, and leave the red can standing where it is."),
