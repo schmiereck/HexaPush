@@ -71,6 +71,9 @@ MOTION_V5 = {
 # streng < TEST_FROM_STAMP=1797438600): reale asymmetrische Schrittweiten, unabhaengiges 3-Achsen-Rauschen,
 # Episoden-Drift und alternierendes Tripod-Pendeln (gemessene lag1-Korrelation ~ -0,25 in Quer- & Gierbewegung)
 # sowie reale Kopf-Pan-Kennlinie (~0,64x Befehl - 2,6 Grad).
+# Mittlere Schrittweiten der Live-Laeufe mit Kreisel und Deckenkamera (Dezember 2026), fuer SimConfig.motion: Drehen laeuft nach
+MOTION_LIVE = {1: (0.0344, 0.0004, 1.3), 3: (-0.0035, -0.0019, 17.4), 7: (-0.0035, -0.0019, 17.4), 4: (0.0029, -0.0007, -18.9),
+               8: (0.0029, -0.0007, -18.9), 5: (0.0238, 0.0006, 3.5), 6: (0.0235, -0.0001, -6.5)}
 MOTION_V7 = {
     0: (0.0, 0.0, 0.0),
     1: (0.0354, 0.0000, -1.90),
@@ -214,6 +217,7 @@ class SimConfig:
     goal_depth: float = 0.07             # Torzone: Dosenmitte <= so weit vor der Torbande ...
     width: int = 640
     height: int = 480
+    motion: dict | None = None           # sim_s1_v7: mittlere Schrittweiten, die von MOTION_V7 abweichen (z. B. MOTION_LIVE)
     render: bool = True                  # False: pure MuJoCo physics without Renderer/retina (fast state-only RL)
 
 
@@ -1077,7 +1081,7 @@ class HexaPushSim:
                     on_substep(i + 1, n)
             return
         v = self.v7_rng
-        mu = MOTION_V7[a]
+        mu = (self.cfg.motion or {}).get(a, MOTION_V7[a])
         sd = MOTION_V7_STEP_SD[a]
         esd = MOTION_V7_EP_SD[a]
         bias = self._ep_bias.get(a, (0.0, 0.0, 0.0))

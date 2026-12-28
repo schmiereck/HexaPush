@@ -1,0 +1,207 @@
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from robot.planner.rl_push import OBS_V2_DIM
+from robot.profile import capture_params, live_defaults
+from sim.hexapush_sim import MOTION_LIVE, MOTION_V7, HexaPushSim, SimConfig
+from sim.percept_noise import CAN_CLASSES, COLORS, GOAL_CLASSES, PerceptNoise, visible
+from sim.rl_push_env_v2 import TASKS, RewardParamsV2, RLPushEnvV2, VecRLPushEnvV2, make_task
+
+
+def noise_file(p=1.0, vote=1.0, scale=1.0) -> dict:
+    """An error model with known numbers: everything in view is seen with p, the pusher says so with `vote`."""
+    row = dict(p_seen=p, p_seen_after_seen=p, p_seen_after_missed=p, range=dict(ratio=1.0, sd=0.01, rho=0.5, run_sd=0.005),
+               bearing_deg=dict(scale=scale, bias=0.0, sd=0.5, p_gross=0.0, sd_gross=1.0, rho=0.5, run_bias_sd=0.1))
+    none = dict(p=0.0, p_after_false=0.0, p_after_none=0.0, reported_bearing_deg_q10_50_90=[-20, 0, 20], reported_range_m_q10_50_90=[0.2, 0.5, 0.9])
+    chain = lambda v: dict(start=[1 - v, 0, 0, 0, 0, v], matrix=[[1 - v, 0, 0, 0, 0, v]] * 6, dist_le1=1.0)
+    goals = {w: {**{c: row for c in GOAL_CLASSES}, "false": {"A": none, "B": none}} for w in ("no_can", "with_can")}
+    cans = {"in_pusher": row, **{c: row for c in CAN_CLASSES}, "14-27 by colour": {c: row for c in COLORS},
+            "false": {"pusher empty": none, "another can in the pusher": none}, "lying red": {"in_pusher": row, "beside, in view": row}}
+    cip = {c: dict(standing=chain(vote), lying=chain(vote), near=chain(0.0), empty=chain(0.0), other=chain(0.0)) for c in COLORS}
+    return dict(schema="HexaObsV2Noise test", made_with={}, cans=cans, goals=goals, cip=cip)
+
+
+def episode(d, seed=0, **kw):
+    return PerceptNoise(d).episode(np.random.default_rng(seed), capture_params(live_defaults("robot_v3")), **kw)
+
+
+REL = np.array([[0.40, 0.05], [0.8, 0.3], [-0.4, 0.0], [0.6, -0.15], [-0.9, 0.0], [1.0, 0.1]])
+NONE = np.zeros(4, bool)
+
+
+def test_what_is_in_the_picture():
+    assert visible(REL, 0.0).tolist() == [True, True, False, True, False, True]
+    behind = REL.copy()
+    behind[1] = [0.8, 0.1]                                  # exactly behind can 0
+    assert not visible(behind, 0.0)[1]
+    assert not visible(REL, 60.0)[3]
+
+
+def test_sightings_carry_the_measured_error():
+    e = episode(noise_file(p=0.6, scale=0.8), carrying_scale=None)
+    seen, err = [], []
+    for _ in range(4000):
+        pos, vis, b = e.sight(REL, NONE, NONE, 0.0)
+        seen.append(vis)
+        if vis[3]:
+            err.append((b[3], math.hypot(*pos[3])))
+    s = np.mean(seen, 0)
+    assert np.allclose(s[[0, 1, 3, 5]], 0.6, atol=0.03) and not s[[2, 4]].any()
+    true = math.degrees(math.atan2(-0.15, 0.6))
+    assert np.mean(err, 0) == pytest.approx([0.8 * true, math.hypot(0.6, 0.15)], abs=0.2)
+
+
+def test_carrying_scale_replaces_the_measured_one_only_for_goals_and_only_with_a_can():
+    e = episode(noise_file(scale=0.8), carrying_scale=0.5)
+    true, can = math.degrees(math.atan2(0.1, 1.0)), math.degrees(math.atan2(-0.15, 0.6))
+    held = np.array([True, False, False, False])
+    free, full = (np.mean([e.sight(REL, h, NONE, 0.0)[2] for _ in range(300)], 0) for h in (NONE, held))
+    assert free[5] == pytest.approx(0.8 * true, abs=0.3) and full[5] == pytest.approx(0.5 * true, abs=0.3)
+    assert full[3] == pytest.approx(0.8 * can, abs=0.3)
+
+
+def test_pusher_chain_and_turned_head():
+    held = np.array([True, False, False, False])
+    e = episode(noise_file(vote=0.7))
+    px = [e.pusher(0, 0.135, held, NONE, 0.0) for _ in range(2000)]
+    assert np.mean([p[0] for p in px]) == pytest.approx(0.7, abs=0.04)
+    assert all(h[0] > 0.5 and d == 1 for p, h, d in px if p) and not any(e.pusher(0, 0.135, held, NONE, 30.0)[0] for _ in range(20))
+    assert not any(e.pusher(1, 0.5, held, NONE, 0.0)[0] for _ in range(50))         # another can in the pusher
+
+
+def test_a_value_that_was_not_measured_comes_from_the_next_class():
+    d = noise_file()
+    d["goals"] = {**d["goals"], "no_can": {**d["goals"]["no_can"], ">100": {"p_seen": 0.5, "p_seen_after_seen": 0.8}}}
+    w = PerceptNoise(d).goal[0][3]
+    assert w.scale == 1.0 and w.p == 0.5 and w.missed == pytest.approx(0.2)          # 0.5 = 0.5 * 0.8 + 0.5 * 0.2
+
+
+@pytest.mark.parametrize("kind", list(TASKS))
+def test_tasks_can_be_done(kind):
+    rng = np.random.default_rng(5)
+    for _ in range(15):
+        sc, commands, only_grab = make_task(kind, rng)
+        assert sc["scene_seed"] >= 100 and len(sc["cans"]) == 4 and commands[0].startswith("<GRAB ")
+        assert only_grab == (kind == "grab") and (len(commands) == 2 or only_grab)
+        if kind == "rail":
+            x, y = sc["cans"][sc["task"] // 2]
+            assert 0.039 <= min(0.75 - abs(x), 0.40 - abs(y)) <= 0.101
+        if kind == "avoid":
+            assert all(c.split("<can ")[-1].count("_") == 3 for c in commands)
+
+
+def drive(env, seed):
+    """Straight to the can and to the target, from the obs alone."""
+    obs, info = env.reset(seed)
+    total, last = 0.0, obs
+    while not env.done:
+        assert obs.shape == (OBS_V2_DIM,) and np.isfinite(obs).all() and info["legal_mask"].shape == (7,)
+        s, c = (obs[10], obs[11]) if obs[37] else (obs[3], obs[4])
+        b = math.degrees(math.atan2(s, c)) if obs[5] or obs[37] else 90.0
+        a = (3 if b > 0 else 4) if abs(b) > 12 else 5 if b > 4 else 6 if b < -4 else 1
+        last = obs
+        obs, r, done, info = env.step(a)
+        total += r
+    return total, info, last
+
+
+def test_episode_ends_by_the_robots_own_check_and_pays_for_the_truth():
+    env = RLPushEnvV2(noise_file(), tasks={"goal": 1.0}, carrying_scale=(1.0, 1.0), gyro_p=1.0, slip_p=0.0, lying_p=0.0)
+    out = [drive(env, s) for s in range(4)]
+    good = [(r, i) for r, i, _ in out if i["alone"]]
+    assert good, [i["reason"] for _, i, _ in out]           # a very simple driver
+    for r, i in good:
+        assert i["reason"] == "DONE" and r > RewardParamsV2().reached_bonus and i["log"][-1].startswith("<DONE ")
+    with pytest.raises(RuntimeError):
+        env.step(1)
+    again = drive(env, 0)
+    assert again[0] == out[0][0] and again[1]["steps"] == out[0][1]["steps"]            # same seed, same episode
+    env.close()
+
+
+def test_grab_alone_ends_with_the_can_in_the_pusher():
+    env = RLPushEnvV2(noise_file(), tasks={"grab": 1.0}, carrying_scale=None, slip_p=0.0, lying_p=0.0)
+    out = [drive(env, s) for s in range(4)]
+    assert sum(i["alone"] for _, i, _ in out) >= 2 and all(o[37] == 0 for _, _, o in out)
+    env.close()
+
+
+def test_false_done_costs_and_the_capture_pays_once():
+    env = RLPushEnvV2(noise_file(), tasks={"goal": 1.0}, slip_p=0.0, lying_p=0.0)
+    env.reset(0)
+    env._goal, env._over = None, True
+    assert env._end() == RewardParamsV2().false_end_penalty and env.reason == "DONE" and not env.info()["alone"]
+
+    env.reset(0)
+    env.captured, rp = True, env.rp
+    held, truth = np.arange(4) == env.tc, env._truth
+    env._truth = lambda: (truth(), setattr(env, "held", held))
+    env.had = False
+    assert env._move(0) == pytest.approx(rp.step_penalty + rp.stop_penalty, abs=0.02)    # caught again: nothing for it
+    env.close()
+
+
+def test_the_trained_answer_goes_through_the_same_stack():
+    """step(a) from outside and the same net inside the stack give the same run, step by step."""
+    class Net:
+        obs_dim = OBS_V2_DIM
+
+        def act_greedy(self, obs, mask=None):
+            s, c = (obs[10], obs[11]) if obs[37] else (obs[3], obs[4])
+            b = math.degrees(math.atan2(s, c)) if obs[5] or obs[37] else -90.0
+            return (3 if b > 0 else 4) if abs(b) > 12 else 1
+
+    d, kw = noise_file(p=0.8, vote=0.8), dict(slip_p=0.0, lying_p=0.0, tasks={"goal": 0.5, "point": 0.5})
+    inside, outside = RLPushEnvV2(d, net=Net(), **kw), RLPushEnvV2(d, **kw)
+    for seed in (1, 2, 3):                                  # 2 is over before the net is asked at all
+        a = inside.rollout(seed)
+        obs, b = outside.reset(seed)
+        while not outside.done:
+            obs, _, _, b = outside.step(Net().act_greedy(obs))
+        assert (a["steps"], a["reason"], a["log"]) == (b["steps"], b["reason"], b["log"])
+        assert np.array_equal(inside.cans, outside.cans) and np.array_equal(inside.stack.pf.pose, outside.stack.pf.pose)
+    inside.close(), outside.close()
+
+
+def test_vector_env_starts_anew():
+    env = VecRLPushEnvV2(2, noise_file(), base_seed=3, max_steps=4)
+    obs, infos = env.reset()
+    assert obs.shape == (2, OBS_V2_DIM) and len(infos) == 2
+    ended = 0
+    for _ in range(6):
+        obs, rew, done, infos = env.step([1, 0])
+        ended += int(done.sum())
+        assert all(("terminal_obs" in i) == bool(d) for i, d in zip(infos, done)) and np.isfinite(obs).all()
+    assert ended >= 2
+    env.close()
+
+
+def test_live_gait_is_only_used_when_asked_for():
+    turn = {}
+    for m in (None, MOTION_LIVE):
+        sim = HexaPushSim(SimConfig(spec="sim_s1_v7", render=False, max_steps=99, motion=m), seed=1)
+        sim.reset(0)
+        yaw = []
+        for _ in range(12):
+            a = sim.robot_pose()[2]
+            sim.step(3)
+            yaw.append(math.degrees(math.remainder(sim.robot_pose()[2] - a, math.tau)))
+        turn[m is None] = np.mean(yaw)
+        sim.close()
+    assert turn[False] - turn[True] == pytest.approx(MOTION_LIVE[3][2] - MOTION_V7[3][2], abs=0.05)
+
+
+@pytest.mark.skipif(not (f := Path.home() / "Projekte" / "NetResearch" / "results" / "obsv2_noise_v0.json").exists(), reason="no NetResearch")
+def test_measured_file_gives_the_live_share_of_votes():
+    m, held = PerceptNoise(f), np.arange(4)[None] == np.arange(4)[:, None]
+    for k, live in enumerate((0.942, 0.655, 0.923, 0.136)):
+        v = []
+        for s in range(60):
+            e = m.episode(np.random.default_rng(s), capture_params(live_defaults("robot_v3")))
+            for _ in range(40):
+                e.pusher(k, 0.135, held[k], NONE, 0.0)
+                v.append(e.votes[k][e.state])
+        assert np.mean(v) == pytest.approx(live, abs=0.05), COLORS[k]

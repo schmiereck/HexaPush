@@ -602,11 +602,7 @@ class CommandStack:
         if o.action == "GRAB" or (o.action == "TRANSPORT" and (any_target or o.goal.anchor.cls == "goal")):
             self._last_net = True
             self.rl._push_steps = 0                         # keeps RLPushStack's own arrival rule asleep
-            a = self.rl.decide(pan, cs, safety_bits)
-            if a in (TURN_LEFT, TURN_RIGHT) and not st.can_known[self.rl.tc] and not cs.pixel_target_in_pusher:
-                a = self._search_turn(a, safety_bits)
-                self.rl.last = (*self.rl.last[:2], a, self.rl.last[3])
-            return a
+            return self.net_action(self.rl.decide(pan, cs, safety_bits), safety_bits)
         if o.action == "ORIENT":
             ex.phase = "search" if self.held is None else "push_goal"
             self._last_net = False
@@ -648,6 +644,15 @@ class CommandStack:
         near = tag == "direct" and math.hypot(*(body - st.pose_xy_yaw[:2])) <= 0.16
         return self._act(Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, reverse_ok=near,
                                  phase_tag="home" if tag == "direct" else "home_detour"), st, cs)
+
+    def net_action(self, a: int, safety_bits: int = 0) -> int:
+        """What becomes of the push net's answer: while the can is unknown, the turn that unwinds the cable. Apart from _run
+        because in training (sim/rl_push_env_v2.py) the answer comes from outside, after decide()."""
+        st, cs = self._now
+        if a in (TURN_LEFT, TURN_RIGHT) and not st.can_known[self.rl.tc] and not cs.pixel_target_in_pusher:
+            a = self._search_turn(a, safety_bits)
+            self.rl.last = (*self.rl.last[:2], a, self.rl.last[3])
+        return a
 
     def _head(self, bearing: float, pan: float) -> int:
         self._last_net = False
