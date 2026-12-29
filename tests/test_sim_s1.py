@@ -328,6 +328,32 @@ def test_the_body_stops_at_the_rail_not_the_pusher_wires(x, y, yaw, lying):
     assert 0.06 < min(gaps) < 0.13                                           # closer than the wires allowed, but never over the rail
 
 
+@pytest.mark.parametrize("side", [-1, 1])
+def test_the_goal_board_stops_the_pusher_wires(side):
+    """The wires are above the rail and meet only the goal boards (user 2026-12-29); beside the board the body reaches the rail."""
+    from sim.hexapush_sim import CAN_H, GOAL_W, TABLE_X, Randomization
+
+    def closest(y):
+        sim = HexaPushSim(SimConfig(max_steps=10**6, spec="sim_s1_v7", render=False, rand=Randomization(distractors=(0, 0))), seed=5)
+        sim.reset(task_id=0)
+        for i, a in enumerate(sim.can_adr):
+            sim.data.qpos[a:a + 7] = (-0.15 + 0.1 * i, 0.0, CAN_H / 2, 1, 0, 0, 0)
+        sim.data.qvel[:] = 0
+        gaps = []
+        for _ in range(15):                                                  # straight at it again and again
+            sim.set_robot_pose(side * min(0.55, abs(sim.robot_pose()[0])) if gaps else side * 0.5, y, 0.0 if side > 0 else math.pi)
+            for _ in range(3):
+                sim.step(1)
+            gaps.append(TABLE_X - abs(sim.robot_pose()[0]))
+        g = sim.model.geom("goal_1_board" if side > 0 else "goal_0_board")
+        assert abs(g.pos[0]) + g.size[0] == pytest.approx(TABLE_X) and g.size[1] == pytest.approx(GOAL_W / 2)
+        sim.close()
+        return min(gaps)
+
+    assert 0.15 < closest(0.0) < 0.19
+    assert closest(0.25) < 0.13
+
+
 def test_the_wires_still_hold_a_can():
     """Turning swings the can along: only the wires at its sides can do that."""
     from sim.hexapush_sim import CAN_H

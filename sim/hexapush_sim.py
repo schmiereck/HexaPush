@@ -48,10 +48,11 @@ TOPPLE_GAP_M = 0.075                    # Dosenmitte bis zur Bande
 LYING_COS = math.cos(math.radians(45))  # Dosenachse mehr als 45 Grad geneigt = liegt
 # Live, Deckenkamera, 2411 Vorwaertsschritte aus 231 Laeufen vor vd14 auf eine Bande zu: Abstand der Koerpermitte zur Bande (m) ->
 # Anteil der Schritte, in denen er steht. Schraeg zur Bande (30 bis 50 Grad) bleibt er an der langen fast nie stehen; ob eine Dose
-# im Schieber ist, macht daneben kaum etwas aus. Geprueft an vd14 bis vd16 (ProveNet wiki/20 13.13).
+# im Schieber ist, macht daneben kaum etwas aus. Geprueft an vd14 bis vd16 (ProveNet wiki/20 13.13). Danach neu: kurze Bande ab
+# RAIL_STEEP nur aus Schritten mehr als 16 cm neben der Tormitte (337 aus 66 Laeufen), am Tor haelt die Tafel die Draehte auf.
 RAIL_GAP = (0.12, 0.155, 0.185, 0.22, 0.27)
 RAIL_STAND = (((0.44, 0.44, 0.41, 0.11, 0.02), (0.12, 0.05, 0.05, 0.05, 0.01)),      # schraeg: kurze Bande, Seitenbande
-              ((0.88, 0.63, 0.24, 0.12, 0.12), (0.66, 0.35, 0.20, 0.09, 0.07)))      # ab RAIL_STEEP
+              ((0.79, 0.27, 0.09, 0.09, 0.09), (0.66, 0.35, 0.20, 0.09, 0.07)))      # ab RAIL_STEEP
 RAIL_STEEP = math.sin(math.radians(50))
 RAIL_NEAR_M = 0.28
 RAIL_TURN_BACK_M = 0.0033               # je Drehschritt mit einer Bande naeher als 26 cm vor ihm (1080 Abschnitte, 88 Laeufe)
@@ -226,7 +227,8 @@ class SimConfig:
 
 def goal_geoms(look=None, tint=(1.0, 1.0, 1.0)) -> str:
     """Tor A (x = -0.75): weisse A5-Tafel mit 2x3-Schachbrett (Felder 7 x 7.5 cm); Tor B (x = +0.75):
-    weisse Tafel mit konzentrischer Zielscheibe. Nur sichtbar (die Bande dahinter haelt die Dosen auf).
+    weisse Tafel mit konzentrischer Zielscheibe. Die Tafel ist fest: Die Schieberdraehte liegen ueber der Bande und stossen
+    nur hier an (Bit 2, siehe _wires_miss_rails); die Muster darauf sind nur sichtbar.
     look (je Tor, aus _goal_look): {"white": rgb, "dark": rgb, "scale": f, "frame": rgb | None}; None = Standard.
     tint: Faktor je Kanal auf das Tafel-Weiss (sim_s1_v6: echte Tafeln wirken in der Kamera blaeulich-grau)."""
     out = []
@@ -237,7 +239,7 @@ def goal_geoms(look=None, tint=(1.0, 1.0, 1.0)) -> str:
         x = sx * (TABLE_X - 0.002)
         f = L[k]["scale"]
         out.append(f'  <geom name="goal_{k}_board" type="box" size="0.002 {f * GOAL_W / 2:.4f} {f * GOAL_H / 2:.4f}"'
-                   f' pos="{x} 0 {f * GOAL_H / 2:.4f}" rgba="{L[k]['white']} 1" contype="0" conaffinity="0"/>')
+                   f' pos="{x} 0 {f * GOAL_H / 2:.4f}" rgba="{L[k]['white']} 1" contype="2" conaffinity="2"/>')
         if L[k]["frame"] is not None:
             xf, w = x - sx * 0.0035, 0.008
             for y, z, sy, sz in ((0, f * GOAL_H - w / 2, f * GOAL_W / 2, w / 2), (0, w / 2, f * GOAL_W / 2, w / 2),
@@ -706,14 +708,14 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
 
 
 def _walls_as_body(xml: str) -> str:
-    """Banden in einen statischen Koerper verschieben, damit nur der Tischkontakt des Rumpfs ausgeschlossen ist."""
-    out, walls = [], []
+    """Banden und Tortafeln in einen statischen Koerper verschieben, damit nur der Tischkontakt des Rumpfs ausgeschlossen ist."""
+    out, walls, i = [], [], None
     for line in xml.split("\n"):
-        if 'class_="wall"' in line:
+        if 'class_="wall"' in line or 'name="goal_0_board"' in line or 'name="goal_1_board"' in line:
+            i = len(out) if 'name="goal_0_board"' in line else i
             walls.append(line.replace(' class_="wall"', ""))
         else:
             out.append(line)
-    i = out.index(next(l for l in out if 'name="goal_0_board"' in l))
     out[i:i] = ['  <body name="walls">'] + walls + ["  </body>"]
     return "\n".join(out)
 
@@ -809,8 +811,8 @@ class HexaPushSim:
         return self._observe(ACTION_STOP)
 
     def _wires_miss_rails(self) -> None:
-        """The pusher wires (bit 2) meet cans and other things on the table, not the rails. They are stiff here, and their tips held
-        the robot 17.7 cm from every rail; live it gets as close as 11 cm (ProveNet wiki/20 13.13). The body still stops there."""
+        """The pusher wires (bit 2) meet cans, the goal boards and other things on the table, not the rails: they are above them. Before,
+        their tips held the robot 17.7 cm from every rail; live it gets as close as 11 cm (ProveNet wiki/20 13.13). The body still stops there."""
         m = self.model
         walls, wires = m.body("walls").id, {m.geom(w).id for w in ("wire_l", "wire_r")}
         for k in np.flatnonzero(m.geom_contype == 1):
