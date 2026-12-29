@@ -43,3 +43,24 @@ def test_a_broken_picture_does_not_end_the_run():
     a = w.arrays(3)
     assert a["cmd_watch_error"].all() and np.isnan(a["cmd_watch_turn_deg"]).all()
     assert {len(v) for v in PictureWatch().arrays(0).values()} == {0}
+
+
+def test_without_a_gyro_the_block_leads():
+    """Picture moves by 12 pixels a step; then it says nothing, and the commanded turn stands in with a larger uncertainty."""
+    img, w, angles = room(), PictureWatch(leads=True), []
+    view = lambda x: img[:, x:x + 640]
+    for t in range(6):
+        w.step(view(600 + 12 * t), np.zeros((3, 48, 48), np.uint8), 0.0, 0.0, None, 5.0)
+        angles.append(w.angle)
+        assert w.turn_sd == (6.0 if t == 0 else 1.5)
+    d = np.diff(angles)
+    assert angles[0] == 0.0 and (d < -0.5).all() and np.ptp(d) < 0.5        # what was commanded does not matter
+    w.step(np.full((480, 640, 3), 90, np.uint8), np.zeros((3, 48, 48), np.uint8), 0.0, 0.0, None, 5.0)
+    assert w.angle == pytest.approx(angles[-1] + 5.0) and w.turn_sd == 6.0
+    w.step(np.zeros((0, 0, 3), np.uint8), np.zeros((3, 48, 48), np.uint8), 0.0, 0.0, None, 5.0)       # broken picture
+    assert w.angle == pytest.approx(angles[-1] + 10.0) and w.turn_sd == 6.0
+    w.standing()                                                             # pose given from outside: that turn is in it
+    w.step(view(600), np.zeros((3, 48, 48), np.uint8), 0.0, 0.0, None, 5.0)
+    assert w.angle == pytest.approx(angles[-1] + 10.0)
+    w.step(view(612), np.zeros((3, 48, 48), np.uint8), 0.0, 0.0, None, 5.0)
+    assert w.angle == pytest.approx(angles[-1] + 10.0 + d.mean(), abs=0.5)

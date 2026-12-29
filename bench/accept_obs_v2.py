@@ -1,8 +1,8 @@
 """Acceptance of an obs_v2 push net in the pixel simulator (rules: ProveNet wiki/20 sections 12.4 and 12.7, fixed before the training).
 
     python -m bench.accept_obs_v2 run --net new.npz  --pose gyro --out new_gyro.jsonl [--procs 6] [--sets goal,rail] [--limit 4]
-    python -m bench.accept_obs_v2 run --net old.npz  --pose gyro --out old_gyro.jsonl       # and both again with --pose h1 and --pose true
-    python -m bench.accept_obs_v2 judge --new new_gyro.jsonl new_h1.jsonl new_true.jsonl --old old_gyro.jsonl old_h1.jsonl old_true.jsonl
+    python -m bench.accept_obs_v2 run --net old.npz  --pose gyro --out old_gyro.jsonl       # and both again with --pose vo and --pose true
+    python -m bench.accept_obs_v2 judge --new new_gyro.jsonl new_vo.jsonl new_true.jsonl --old old_gyro.jsonl old_vo.jsonl old_true.jsonl
 
 Sets, always the same scenes for every net, none of them ever used before; do NOT choose a checkpoint on them:
     goal   240  normal scenes, target can to a goal            rail   48  the target can lies at a long rail
@@ -11,7 +11,7 @@ What decides (antigravity, 2026-12-28, before there was a new net): profile robo
 1a. Everything else is reported: the exact pose, and robot_v3 (--profile robot_v3 --sets goal,rail) if evC@0 is not confirmed live by then.
 Half of the scenes with contact slip. Commands GRAB, TRANSPORT, RELEASE; the way home does not depend on the push net and is left out.
 A net that knows the goals only (obs_v1) drives to free targets with the script push_point, so it is the comparison there by itself.
---pose: gyro = as the robot, h1 = without gyro, true = the exact pose in every frame (free targets only: skill apart from the map).
+--pose: gyro = as the robot, vo = without gyro, turn from the pictures (until 2026-12-29 the net h1), true = the exact pose in every frame (free targets only: skill apart from the map).
 The self alarm (pose_unknown) is off, as in the profiles and in the training; the comparison of the simulators in 12.7 had it on.
 Solved: no FAILED before the robot sets the can down, and at that moment it really stands where the command wants it.
 A run can be stopped and started again with the same --out: what is there already is not done again.
@@ -44,9 +44,9 @@ STEPS = 400
 TOUCHED_CM = 2.0                                    # a can moved further than this was touched
 WORSE_PP = 5.0                                      # "as good as" on normal goal scenes
 NET_MS = 0.5
-POSES = ("gyro", "h1", "true")
+POSES = ("gyro", "vo", "true")
 PROFILE = "robot_v4"
-DECIDES = {"gyro": ("1a", "1b", "2a", "2b", "3"), "h1": ("1a",)}        # the other rules are reported
+DECIDES = {"gyro": ("1a", "1b", "2a", "2b", "3"), "vo": ("1a",)}        # the other rules are reported
 
 
 # -- the tasks ------------------------------------------------------------------------------------------------------------
@@ -103,11 +103,7 @@ def names(pose: str, sets: list[str]) -> list[tuple[str, int]]:
 # -- one run --------------------------------------------------------------------------------------------------------------
 def player(profile: str, pose: str) -> str:
     from robot.profile import live_defaults, sim_player
-    if pose != "h1":
-        return sim_player(live_defaults(profile))
-    d = live_defaults(profile, "h1")
-    d.update(home_e3a="gyro")                                               # the name is built for gyro players only
-    return sim_player(d).replace("_gyro", "_h1")
+    return sim_player(live_defaults(profile)) + ("_vo" if pose == "vo" else "")
 
 
 def exact(pf, sim) -> None:
@@ -335,7 +331,7 @@ def report(new_files, old_files) -> bool:
 # -- command line ---------------------------------------------------------------------------------------------------------
 def _start(profile: str, pose: str, net: str, netresearch: str) -> None:
     from robot.profile import live_defaults
-    d = live_defaults(profile, "h1" if pose == "h1" else None)
+    d = live_defaults(profile)
     B._init_worker(d["encoder"], 0, 1, netresearch, d.get("home_e3a_weights"), d.get("home_e3a_yaw_var_scale"), "sim_s1_v7", net,
                    d["cip_encoder"], 0.1, 2, d["bearing_head"], profile)
 

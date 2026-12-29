@@ -329,6 +329,28 @@ def test_pose_with_the_gyro_of_the_robot(live, port, monkeypatch, new_software):
     assert abs(yaw[0]) < 0.01
 
 
+def test_pose_without_a_gyro_follows_the_pictures(live, monkeypatch):
+    """The robot sends no angle; the picture moves by 12 pixels a step although the net only walks forward."""
+    import cv2
+    img = (np.random.default_rng(0).random((60, 250, 3)) * 255).astype(np.uint8)
+    img, n = cv2.GaussianBlur(cv2.resize(img, (2000, 480), interpolation=cv2.INTER_CUBIC), (0, 0), 3), []
+
+    def capture(self):
+        n.append(1)
+        return np.ascontiguousarray(img[:, 600 + 12 * len(n):1240 + 12 * len(n)]), 0.0
+
+    def call(conn, head, arrays=None, old=L._call):
+        assert not head["op"].startswith("hexa_e3a") and "e3a" not in head         # no pose net on the server
+        h, a = old(conn, head, arrays)
+        return h, dict(a, vis=np.zeros((1, 6))) if head["op"] == "hexa_percept" else a
+    monkeypatch.setattr(L, "_call", call)
+    monkeypatch.setattr(Bridge, "capture_rgb", capture)
+    ep, _ = live("--home-e3a", "vo")
+    angle, yaw = ep["vo_angle"], np.unwrap(ep["stack_pose_xy_yaw"][:, 2])
+    assert str(ep["stack_e3a"]) == "vo" and "gyro_angle" not in ep.files and len(angle) == len(ep["action_id"]) > 5
+    assert (np.diff(angle) < -0.5).all() and np.allclose(np.degrees(yaw - yaw[0]), angle - angle[0], atol=0.1)
+
+
 @pytest.mark.parametrize("server", ["new", "cans", "old", "off"])
 def test_bearing_head(live, monkeypatch, server):
     """Goal A straight ahead for the position head, 10 deg to the left for the bearing head."""
@@ -401,5 +423,3 @@ def test_lost_alarm(live, port, monkeypatch, how):
         assert json.loads(str(ep["cmd_follow_ups"]))[0]["reason"] == "pose_unknown" and int(ep["cmd_self_orients"]) == 0
     else:
         assert int(ep["cmd_self_orients"]) >= 1 and orients and TURN_LEFT in ep["action_id"]
-
-

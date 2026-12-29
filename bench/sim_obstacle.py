@@ -63,6 +63,7 @@ from pathlib import Path
 import numpy as np
 
 HEXAPUSH = Path(__file__).resolve().parents[1]
+TURN_NOISE = "obsv2_noise_v2b.json"                    # NetResearch results: errors of the turn from the pictures, 51 live runs
 if str(HEXAPUSH) not in sys.path:
     sys.path.insert(0, str(HEXAPUSH))
 
@@ -360,6 +361,7 @@ def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_sca
     _W["rl_weights"] = rl_weights
     _W["rl_net"] = None
     _W["netresearch"] = netresearch
+    _W["turn_noise"] = None
 
 
 def _init_worker(*initargs):
@@ -665,6 +667,12 @@ class _Stack:
                 pf.reanchor(init, (sd[0], sd[0], math.radians(sd[1])), {})
             self._gyro_rng, self._gyro_yaw, self._gyro_angle, self._gyro_n = \
                 np.random.default_rng([self.seed, 77]), self.sim.robot_pose()[2], 0.0, 0
+            if "_vo" in self.variant:                  # no gyro: the same with the turn from the pictures
+                if _W.get("turn_noise") is None:
+                    from sim.percept_noise import TurnNoise
+                    d = json.loads((Path(_W["netresearch"]) / "results" / TURN_NOISE).read_text(encoding="utf-8"))
+                    _W["turn_noise"] = TurnNoise(d["turn_pictures"])
+                self._turn_ok = None
         elif use_b1 or use_b1u:
             from netresearch.hexa_e3a import E3aB1
             pan_eff = pan_override if pan_override is not None else (65.0 if (cam_frame or headlook) else 7.5)
@@ -724,18 +732,24 @@ class _Stack:
         if self.real_capture and self.sim is not None:
             self.sim.tracker.target_can = self._prev_tc
 
-    def _gyro(self) -> float:
+    def _gyro(self) -> tuple:
         """Angle the robot would send: the true turn with the faults measured live (vg3, ProveNet wiki/20): 1 deg that does
-        not add up, and a slow drift."""
+        not add up, and a slow drift. Player _vo: the true turn with the errors of the turn from the pictures, and their size for the
+        filter; TurnVO itself was never checked on pictures of the simulator."""
         yaw = float(self.sim.robot_pose()[2])
+        if "_vo" in self.variant:
+            error, self._turn_ok, sd = _W["turn_noise"].step(self._gyro_rng, self._turn_ok)
+            self._gyro_angle += math.degrees(math.remainder(yaw - self._gyro_yaw, math.tau)) + error
+            self._gyro_yaw = yaw
+            return self._gyro_angle, sd
         self._gyro_angle += math.degrees(math.remainder(yaw - self._gyro_yaw, math.tau)) + float(self._gyro_rng.normal(0, 0.15))
         self._gyro_yaw = yaw
-        return self._gyro_angle + float(self._gyro_rng.normal(0, 1.0))
+        return (self._gyro_angle + float(self._gyro_rng.normal(0, 1.0)),)
 
     def act(self, pos, vis, obs):
         from robot.planner.contracts import CaptureState
         if hasattr(self.stack.pf, "gyro"):
-            self.stack.pf.gyro(self._gyro())
+            self.stack.pf.gyro(*self._gyro())
             rd = _W.get("reader")
             if getattr(rd, "Bh", None) is not None:
                 b, _ = rd.bearing(obs["fovea_rgb"][None], obs["periph_rgb"][None],

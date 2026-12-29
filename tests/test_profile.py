@@ -27,6 +27,12 @@ def test_h1_switches_off_what_needs_the_gyro():
     assert d["side_steps"] == 12
 
 
+def test_without_a_gyro_the_pictures_give_the_turn_and_nothing_else_changes():
+    a, b = live_defaults("robot_v4"), live_defaults("robot_v4", "vo")
+    assert {k for k in a if a[k] != b[k]} == {"home_e3a"} and b["home_e3a"] == "vo" and a.keys() == b.keys()
+    assert label("robot_v4", SimpleNamespace(**b)) == "robot_v4/vo"
+
+
 def test_label_names_what_a_run_set_differently():
     d = live_defaults("robot_v1")
     assert label("robot_v1", SimpleNamespace(**d)) == "robot_v1"

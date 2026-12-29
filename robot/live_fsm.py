@@ -41,8 +41,9 @@ if str(HEXAPUSH_ROOT) not in sys.path:
 
 from robot.episode_io import EpisodeRecorder
 from robot.planner.contracts import CaptureState
-from robot.target_memory import ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
+from robot.target_memory import MOTION_TRAIN, ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.capture import CaptureVote, head_thresholds
+from robot import turn_vo
 from robot.picture_watch import PictureWatch
 from robot.profile import capture_params, label as profile_label, live_defaults, stack_params
 from robot.overhead_client import DeferredStates, OverheadClient, summarize as overhead_summarize, to_arrays as overhead_arrays
@@ -221,11 +222,12 @@ def main() -> None:
     ap.add_argument("--stack-look-head", action="store_true",
                     help="Kopfschwenk-Blicke (Compass look_head=True + kurze "
                          "Mittel-Schiebe-Blicke im Experten; fuer Kamerarahmen-Encoder ab v18c + E3aH)")
-    ap.add_argument("--home-e3a", choices=["h1", "gyro"], default="gyro",
+    ap.add_argument("--home-e3a", choices=["h1", "gyro", "vo"], default="gyro",
                     help="Posequelle; "
                          "gyro = Drehung vom Gyro des Roboters + gesehene Tore (planner/gyro_pose.py, braucht "
                          "Adeept_RaspClaws ab FT55, Heimstart wie h1, schreibt gyro_log mit); "
-                         "h1 = NetResearch E3aH1/H2 im policy_server (Heimstart: Roboter steht in der "
+                         "vo = dasselbe ohne Gyro: Drehung aus den Kamerabildern (robot/turn_vo.py), noch nie live gefahren; "
+                         "h1 = NetResearch E3aH1/H2 im policy_server (faellt weg, sobald vo live bestaetigt ist; Heimstart: Roboter steht in der "
                          "Mitte mit Blick +x bei geraden, -x bei ungeraden Aufgaben; h1 fuer --encoder v17t)")
     ap.add_argument("--side-steps", type=int, default=0,
                     help="--commands: steht die Dose laut eigener Pose noch neben der Torplatte, so viele Schritte weiterschieben, "
@@ -297,8 +299,10 @@ def main() -> None:
         ap.error("--rail-pose braucht --can-bearing")
     if args.can_bearing and not args.bearing_head:
         ap.error("--can-bearing braucht --bearing-head")
-    if args.bearing_head and args.home_e3a != "gyro":
-        ap.error("--bearing-head braucht --home-e3a gyro")
+    if args.bearing_head and args.home_e3a == "h1":
+        ap.error("--bearing-head braucht --home-e3a gyro oder vo")
+    if args.home_e3a == "vo" and turn_vo.cv2 is None:
+        ap.error("--home-e3a vo braucht OpenCV")
     phase = "capture"
     total_steps = args.steps + args.home_steps
     vote = CaptureVote(capture_params(vars(args)))
@@ -333,7 +337,7 @@ def main() -> None:
     memory = ObjectMemory() if args.target_memory else None
     link = None
     fix_pan = float(args.stack_fix_pan) if args.stack_fix_pan is not None else (65.0 if args.stack_look_head else 7.5)
-    if args.home_e3a == "gyro":
+    if args.home_e3a != "h1":
         from robot.planner.gyro_pose import GyroPose
         pose_src = GyroPose(pan_max=fix_pan, yaw0=yaw_start, rail_pose=bool(args.rail_pose))
     else:
@@ -346,7 +350,7 @@ def main() -> None:
         rl_net, args.command or goal_commands(args.task), pose_src,
         origin="llm" if args.command else "planner", fix_pan_max_deg=fix_pan,
         look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
-        turn_on_deg=0.0 if args.home_e3a == "gyro" else TURN_ON_DEG,        # the gyro sees that turn itself
+        turn_on_deg=TURN_ON_DEG if args.home_e3a == "h1" else 0.0,          # gyro and pictures see that turn themselves
         lost_alarm=None if args.lost_alarm is None else "ask" if args.command_port else "orient",
         side_steps=int(args.side_steps), capture_map=bool(args.capture_map),
         cable_twist=args.cable_twist, wall_map=bool(args.wall_map),
@@ -408,7 +412,8 @@ def main() -> None:
     prev_exec = ACTION_STOP
     t0 = time.monotonic()
     gyro, gyro_angle = None, []             # gyro_angle: what the pose estimate got, None = no value
-    watch = PictureWatch()       # writes down only, nothing reads it during the run
+    watch = PictureWatch(leads=args.home_e3a == "vo")       # with a gyro it writes down only, nothing reads it during the run
+    vo_angle = []                           # --home-e3a vo: the same from the pictures
     gyro_step_t = []                        # when the picture of each step was asked for, same clock as gyro_log
     if args.gyro_log or args.home_e3a == "gyro":
         from robot.gyro_log import GyroLog
@@ -475,7 +480,11 @@ def main() -> None:
             if args.home_e3a == "gyro":
                 gyro_angle.append(gyro.angle(step_t0 - t0 - 0.1))        # 0.1 s: fits the overhead camera best (vg3)
                 stack.pf.gyro(gyro_angle[-1])
-            watch.step(rgb, fovea, pan_deg, tilt_deg, gyro_angle[-1] if gyro_angle else None)
+            watch.step(rgb, fovea, pan_deg, tilt_deg, gyro_angle[-1] if gyro_angle else None,
+                       MOTION_TRAIN[prev_exec][2] * prev_cyc if prev_exec in LOCOMOTION else 0.0)
+            if watch.leads:
+                vo_angle.append(watch.angle)
+                stack.pf.gyro(watch.angle, watch.turn_sd)
             if server_e3a:
                 h_e3a, a_e3a = _call(conn, {"op": "hexa_e3a_step"},
                                      {"fov": arrs["fov"], "per": arrs["per"], "head": arrs["head"],
@@ -586,6 +595,9 @@ def main() -> None:
                     if link.wait(lambda cmds, **hints: stack.follow_up(cmds, ORIGIN, **hints), stop_key, wait_s):
                         if args.home_e3a == "gyro" and stack.follow_ups[-1]["pose"] is not None:
                             stack.pf.standing(gyro.angle(time.monotonic() - t0))
+                        elif watch.leads and stack.follow_ups[-1]["pose"] is not None:
+                            watch.standing()
+                            stack.pf.standing(watch.angle)
                         stack.follow_ups[-1]["wait_s"] = round(time.monotonic() - t_wait, 1)
                         print("[live_fsm] Folgebefehle:\n  " + "\n  ".join(stack.follow_ups[-1]["commands"]), flush=True)
                         quit_req, reason, home_done = False, "steps_done", 0
@@ -750,6 +762,10 @@ def main() -> None:
     if link is not None:
         payload.update(cmd_follow_ups=np.asarray(json.dumps(stack.follow_ups)))
     payload.update(watch.arrays(len(phases)))
+    if watch.leads:
+        payload.update(vo_angle=np.asarray(vo_angle[:len(phases)], float))
+        if pc_bears:
+            payload.update(percept_bearing=np.asarray(pc_bears[:len(phases)], np.float32))
     if gyro is not None:
         gyro_rows = gyro.stop()
         payload.update(gyro_log=gyro_rows, gyro_step_t=np.asarray(gyro_step_t[:len(phases)]))

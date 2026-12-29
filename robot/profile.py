@@ -21,15 +21,15 @@ def load(name: str) -> dict:
 
 
 def live_defaults(name: str, home_e3a: str | None = None) -> dict:
-    """Defaults for live_fsm's parser. With another pose source than the gyro everything that needs the gyro is off."""
+    """Defaults for live_fsm's parser. "vo" is the same robot with the turn from the pictures; with h1 everything that needs GyroPose is off."""
     p = load(name)
     d = dict(p["live"])
     d["rl_weights"] = str(DATA / d["rl_weights"])
     if home_e3a not in (None, d["home_e3a"]):
         d["home_e3a"] = home_e3a
-        for k in p["needs_gyro"]:
-            d[k] = None if isinstance(d[k], str) else False
         if home_e3a == "h1":
+            for k in p["needs_gyro"]:
+                d[k] = None if isinstance(d[k], str) else False
             d.update(H1, home_e3a_weights=str(DATA / H1["home_e3a_weights"]))
     return d
 

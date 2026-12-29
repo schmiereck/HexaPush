@@ -44,8 +44,7 @@ def test_the_exact_pose_is_for_free_targets_only():
 
 def test_players_with_and_without_gyro():
     assert "_gyro" in A.player("robot_v4", "gyro") and "_canb" in A.player("robot_v4", "gyro")
-    h1 = A.player("robot_v4", "h1")
-    assert "_h1" in h1 and not any(x in h1 for x in ("_gyro", "_canb", "_wmap", "_railp"))
+    assert A.player("robot_v4", "vo") == A.player("robot_v4", "gyro") + "_vo"       # the same robot, only the turn comes from the pictures
 
 
 def row(solved=True, marked=None, held=False, foreign=0.0, wrong=False):
@@ -96,21 +95,21 @@ def test_an_incomplete_run_is_not_accepted(tmp_path, capsys):
     assert not A.report([f], [f]) and "NOT COMPLETE" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("gyro, h1, accepted", [
+@pytest.mark.parametrize("gyro, vo, accepted", [
     (BETTER, {}, True),                                     # without gyro only "at most 5 points worse at the goals" decides
     (BETTER, dict(goal=188), True),
     (BETTER, dict(goal=187), False),
     ({**BETTER, "free": 20}, BETTER, False),
 ])
-def test_what_decides(tmp_path, gyro, h1, accepted):
-    new = [write(tmp_path / "ng", "new", results(**gyro)), write(tmp_path / "nh", "new", results(**h1), "h1")]
-    old = [write(tmp_path / "og", "old", results()), write(tmp_path / "oh", "old", results(), "h1")]
+def test_what_decides(tmp_path, gyro, vo, accepted):
+    new = [write(tmp_path / "ng", "new", results(**gyro)), write(tmp_path / "nh", "new", results(**vo), "vo")]
+    old = [write(tmp_path / "og", "old", results()), write(tmp_path / "oh", "old", results(), "vo")]
     assert A.report(new, old) == accepted
 
 
 def test_exact_pose_and_robot_v3_are_reported_and_decide_nothing(tmp_path, capsys):
     new, old = results(**BETTER), results()
-    files = lambda net, r, bad: [write(tmp_path / f"{net}g", net, r), write(tmp_path / f"{net}h", net, r, "h1"),
+    files = lambda net, r, bad: [write(tmp_path / f"{net}g", net, r), write(tmp_path / f"{net}h", net, r, "vo"),
                                  write(tmp_path / f"{net}t", net, {"free": {i: row(not bad) for i in range(60)}}, "true"),
                                  write(tmp_path / f"{net}3", net, {"goal": {i: row(not bad) for i in range(240)}}, profile="robot_v3")]
     assert A.report(files("new", new, True), files("old", old, False))

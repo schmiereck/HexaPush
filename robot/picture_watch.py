@@ -1,8 +1,8 @@
-"""What the camera says about the robot's own movement, written down in every --commands run. Nothing reads it during the
-run (ProveNet wiki/20 section 11, step 3c); it becomes a signal only after new live runs have confirmed it.
+"""What the camera says about the robot's own movement, written down in every --commands run. With a gyro nothing reads it during
+the run (ProveNet wiki/20 section 11, step 3c). Without one (--home-e3a vo) its turn feeds the own pose (wiki/20 13.18).
 
-turn:   NetResearch's TurnVO (robot/turn_vo.py), turn since the previous picture in deg. The gyro leads, so the block is
-        told what the gyro booked.
+turn:   NetResearch's TurnVO (robot/turn_vo.py), turn since the previous picture in deg. Where the gyro leads, the block is
+        told what the gyro booked; without one the commanded turn stands in where the picture says nothing.
 still:  mean difference between this fovea and the one three steps ago, moved sideways to where they fit best. Small =
         the robot has not moved (NetResearch 47636a7: below 7.4 near a rail 59 % of the standstills at 5 % false alarms).
         Only with the head at rest. Whether the robot wanted to walk is in action_id and is not looked at here.
@@ -19,6 +19,7 @@ from robot.turn_vo import TurnVO
 PAN_CMD = np.array([-30.0, -15.0, 0.0, 15.0, 30.0])     # commanded -> actual head pan, NetResearch hexa_percept.pan_actual
 PAN_ACT = np.array([-18.6, -9.4, 0.0, 7.0, 18.4])
 PAN_GAIN_OUT = 0.61
+TURN_SD_DEG = {True: 1.5, False: 6.0}   # how far the pose may trust the turn of a step, picture valid or not (51 live runs, NetResearch 795024c)
 BACK, SHIFT, ROWS, COLS = 3, 16, slice(16, 32), slice(8, 40)
 
 
@@ -37,17 +38,29 @@ def still(a: np.ndarray, b: np.ndarray) -> float:
 
 
 class PictureWatch:
-    def __init__(self):
-        self.vo = TurnVO()
+    def __init__(self, leads: bool = False):
+        """leads: no gyro, `angle` and `turn_sd` are what the own pose gets."""
+        self.vo, self.leads = TurnVO(), bool(leads)
+        self.angle, self.turn_sd = 0.0, TURN_SD_DEG[False]
+        self._stood = True                  # nothing turned since the last picture that counts
         self._fov: list[tuple[np.ndarray, float]] = []
         self._gyro = [np.nan, np.nan]       # angle at the last two steps
         self.rows: list[tuple] = []
 
-    def step(self, rgb, fovea, pan_deg: float, tilt_deg: float, gyro_deg: float | None) -> None:
+    def standing(self) -> None:
+        """The pose was just given from outside: what the legs turned since the last picture is in it already."""
+        self.vo.reset()
+        self._stood = True
+
+    def step(self, rgb, fovea, pan_deg: float, tilt_deg: float, gyro_deg: float | None, commanded_deg: float = 0.0) -> None:
+        """commanded_deg: turn of the action carried out since the last call, by the table; used only if this block leads."""
         t0 = time.perf_counter()
         g = np.nan if gyro_deg is None else float(gyro_deg)
         prior, applied = g - self._gyro[1], self._gyro[1] - self._gyro[0]
         self._gyro = [self._gyro[1], g]
+        if self.leads:
+            prior, applied = 0.0 if self._stood else float(commanded_deg), None
+            fallback, self._stood = prior, False
         turn, votes, valid, back, raw = np.nan, 0, False, 0, np.nan
         try:                                # a measurement must never end a live run
             r = self.vo.step(np.ascontiguousarray(rgb), pan_actual(pan_deg), tilt_deg, prior, applied)
@@ -59,6 +72,9 @@ class PictureWatch:
             err = True
         else:
             err = False
+        if self.leads:
+            self.angle += float(turn) if valid else fallback
+            self.turn_sd = TURN_SD_DEG[bool(valid)]
         self._fov = (self._fov + [(np.array(fovea), float(pan_deg))])[-BACK - 1:]
         rest = len(self._fov) == BACK + 1 and np.ptp([p for _, p in self._fov]) <= 0.1
         s = still(self._fov[0][0], self._fov[-1][0]) if rest else np.nan
