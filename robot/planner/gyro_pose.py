@@ -43,6 +43,9 @@ class GyroPoseParams:
     range_sd_m: float = 0.05        # + range_rel * distance
     range_rel: float = 0.12
     goal_pan_max_deg: float = 7.5   # goals seen with the head turned further do not count
+    # A goal moves the pose only when the encoder is this sure of it, cans count from vis_min (0.5) on. 288 new scenes in the simulator:
+    # own position 4.9 -> 4.4 cm, better in 169 and worse in 100; solved 150 -> 163 may be chance (ProveNet wiki/20 13.15).
+    goal_vis_min: float = 0.9
     # The rails: the robot's centre never gets further out than this (99 % of ~11000 steps under the overhead camera), and
     # pushing towards a rail from close by it makes only part of the way.
     reach_x: float = 0.64
@@ -213,7 +216,7 @@ class GyroPose(RemotePose):
     def observe(self, pos, vis, pan: float = 0.0, tilt: float = 0.0) -> None:
         self._predict()
         if vis is not None and pos is not None and abs(float(pan)) < self.p.goal_pan_max_deg:
-            fits = [self._goal(g, pos[4 + g]) for g in (0, 1) if vis[4 + g] > self.vis_min]
+            fits = [self._goal(g, pos[4 + g]) for g in (0, 1) if vis[4 + g] > self.p.goal_vis_min]
             if fits:
                 self._doubt = 0 if any(fits) else self._doubt + 1
                 if self._doubt >= self.p.doubt:

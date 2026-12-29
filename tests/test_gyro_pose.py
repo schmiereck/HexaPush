@@ -242,3 +242,16 @@ def test_goal_bearing_factor_moves_the_robot_sideways_only_while_carrying():
 
     assert believed_y(2, 1.27) > believed_y(2, 1.0) + 0.003
     assert believed_y(None, 1.27) == believed_y(None, 1.0) == believed_y(2, 1.0)
+
+
+@pytest.mark.parametrize("sure, moves", [(0.6, False), (0.89, False), (0.95, True)])
+def test_only_a_sure_goal_sighting_moves_the_pose(sure, moves):
+    """Weak ones are mostly far off; they still count as "a goal was in view", and cans go on the map from 0.5 on as before."""
+    q = GyroPose()
+    pos, vis = sight((0.10, 0.05, 0.0), goals=(1,))
+    vis[5] = sure
+    pos[0], vis[0] = (0.30, 0.0), 0.6
+    q.gyro(0.0)
+    q.observe(pos, vis)
+    assert (abs(q.pose[0]) > 1e-3) == moves
+    assert q.fixes == 1 and q.cans_known()[0]

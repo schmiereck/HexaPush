@@ -1,7 +1,7 @@
 """Does the pose get better in driving when goal sightings count only from a higher confidence on? (ProveNet wiki/20 13.9)
 
-    python -m bench.goal_vis run --thr 0.5 --out a.jsonl [--procs 8] [--limit 2]      # as today
-    python -m bench.goal_vis run --thr 0.9 --out b.jsonl
+    python -m bench.goal_vis run --thr 0.5 --out a.jsonl [--procs 8] [--limit 2]      # as until 2026-12-29
+    python -m bench.goal_vis run --thr 0.9 --out b.jsonl                              # accepted and built in: GyroPoseParams.goal_vis_min
     python -m bench.goal_vis judge --old a.jsonl --new b.jsonl
     python -m bench.goal_vis run --thr 0.5 --shrink 0.7 0.7 --net o2m_p1_s3.npz --sets free --out c.jsonl     # what would a better goal head bring?
     python -m bench.goal_vis head --old o2m_free.jsonl e6.jsonl --new c.jsonl e6_goal_shrunk.jsonl
@@ -82,11 +82,8 @@ def _start(net: str, netresearch: str, thr: float, shrink=(1.0, 1.0)) -> None:
             return observe(self, pos, vis, pan, tilt)
         if tuple(shrink) != (1.0, 1.0) and pos is not None and _observe.sim is not None:
             pos = _better(self, _observe.sim, pos, shrink)
-        v, fixes = np.array(vis, float), self.fixes
-        weak = (np.arange(6) >= 4) & (v <= thr)
-        observe(self, pos, np.where(weak, 0.0, v), pan, tilt)
-        if self.fixes == fixes and abs(float(pan)) < self.pan_max and (v[4:6] > self.vis_min).any():
-            self.fixes += 1                                          # who asks when a goal was last seen gets the same answer as today
+        self.p.goal_vis_min = thr
+        observe(self, pos, vis, pan, tilt)
     errors: list[float] = []
     _observe.sim, _observe.errors = None, errors
     GyroPose.observe = _observe
