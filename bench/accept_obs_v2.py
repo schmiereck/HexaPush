@@ -36,9 +36,10 @@ from robot.language.world import CAN_COLORS, WorldState
 from robot.planner.command_stack import goal_commands
 
 SETS = {"goal": 240, "rail": 48, "free": 60, "avoid": 120}
-GOAL_SEEDS, RAIL_SEED = (41, 42, 43, 44), 47        # scene seeds of make_scene; training draws from 100 on, the gate used 11 to 29
+GOAL_SEEDS, RAIL_SEED = (31, 32, 33, 34), 37        # scene seeds of make_scene; training draws from 100 on, the gate used 11 to 29. Used up:
+#                                                     (41 to 44), 47, 20261228 here (o2m_p1_s3, 2026-12-29) and 51 to 58 in bench/goal_vis
 BASE_SCENES = (60, 100)                             # the scenes free and avoid tasks are built from
-TASK_SEED = 20261228
+TASK_SEED = 20261231
 STEPS = 400
 TOUCHED_CM = 2.0                                    # a can moved further than this was touched
 WORSE_PP = 5.0                                      # "as good as" on normal goal scenes
