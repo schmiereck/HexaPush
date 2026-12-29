@@ -34,7 +34,8 @@ from bench import accept_obs_v2 as A
 
 SETS = {"goal": 120, "rail": 48, "free": 120}
 HEAD_MORE = 12                                                   # free targets solved more, for a goal head to be worth it
-GOAL_SEEDS, RAIL_SEED, TASK_SEED = (51, 52), 57, 20261229        # acceptance: 41 to 44, 47, 20261228; gate 11 to 29; training from 100 on
+GOAL_SEEDS, RAIL_SEED, TASK_SEED = (53, 54), 58, 20261230        # used up: (51, 52), 57, 20261229 here, in the simulator before the change at the
+# rails (ProveNet wiki/20 13.13); acceptance 41 to 44, 47, 20261228; gate 11 to 29; training from 100 on
 
 
 def shrunk(rel, seen, bearing_deg, factor: float, k) -> tuple:
