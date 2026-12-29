@@ -336,6 +336,30 @@ def test_turn_from_the_pictures_reaches_the_filter_with_its_uncertainty(monkeypa
     assert math.remainder(error, 360.0) == pytest.approx(0.0, abs=1e-6)
 
 
+def test_a_can_out_of_view_is_mostly_reported_near_its_true_place():
+    """Hidden behind another can, just beyond the edge, far away: each with its own share, and the true can or a place that is not there."""
+    d, q = noise_file(), dict(reported_bearing_deg_q10_50_90=[-1, 0, 1], reported_range_m_q10_50_90=[0.29, 0.3, 0.31])
+    c = lambda p, true, **kw: dict(p=p, p_after_seen=p, p_after_missed=p, near_true=true, **q,
+                                   error=dict(toward_middle_deg=5.0, bearing_sd_deg=0.5, range_ratio=0.9, range_sd=0.01), **kw)
+    away = c(0.05, 0.5)
+    del away["error"]                                       # not measured: never the true can
+    for w in d["cans"]["false"].values():
+        w.update(hidden=c(0.6, 1.0), edge=c(0.2, 0.5, max_bearing_deg=45.0), away=away)
+    rel = REL.copy()
+    rel[1] = [0.8, 0.1]                                                                          # behind can 0
+    rel[3] = 0.6 * math.cos(math.radians(-42)), 0.6 * math.sin(math.radians(-42))                # beyond the edge, right
+    assert visible(rel, 0.0)[:4].tolist() == [True, False, False, False] and visible(rel, 0.0, cover=False)[1]
+    e = episode(d)
+    out = [e.sight(rel, NONE, NONE, 0.0) for _ in range(6000)]
+    vis = np.array([o[1] for o in out])
+    assert vis[:, :4].mean(0) == pytest.approx([1.0, 0.6, 0.05, 0.2], abs=0.03)
+    at = lambda i: np.array([(o[2][i], math.hypot(*o[0][i])) for o in out if o[1][i]])
+    assert at(1).mean(0) == pytest.approx([math.degrees(math.atan2(0.1, 0.8)) - 5.0, 0.9 * math.hypot(0.8, 0.1)], abs=0.1)
+    edge, true = at(3), at(3)[:, 0] < -20.0
+    assert true.mean() == pytest.approx(0.5, abs=0.06) and edge[true].mean(0) == pytest.approx([-37.0, 0.54], abs=0.2)
+    assert edge[~true].mean(0) == pytest.approx([0.0, 0.3], abs=0.2) and at(2)[:, 1].mean() == pytest.approx(0.3, abs=0.02)
+
+
 @pytest.mark.parametrize("held", [False, True])
 def test_the_new_file_keeps_its_shares(held):
     """A goal that stays in one class for long: the shares of the levels are those the measured chain settles at."""

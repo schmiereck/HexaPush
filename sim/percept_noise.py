@@ -1,12 +1,13 @@
 """What GyroPose and robot.capture get on the real robot, drawn from the truth instead of a picture: the error model NetResearch
 measured on live runs (results/obsv2_noise_*.json, scripts/hexa_obsv2_noise.py explains every key).
 
-Assumptions where nothing was measured: a false sighting stays in its place as long as it lasts, and so does the error of a goal reported
-from beyond the edge of the picture; the numbers for the head straight ahead also hold with the head turned; lying cans of every colour
+Assumptions where nothing was measured: a false sighting stays in its place as long as it lasts, and so does the error of a thing that is
+reported although it is beyond the edge of the picture or behind another can (measured: 0.56 to 0.70 from step to step); the numbers for the head straight ahead also hold with the head turned; lying cans of every colour
 behave like the red one, with more spread between episodes.
 
 From obsv2_noise_v2 on goals are seen in two levels, unsure (0.5 to 0.9) and sure: GyroPose moves the pose with sure ones only, everybody else
-counts both. Older files know one level, always sure. The new file also has the errors of the turn taken from the pictures (TurnNoise)."""
+counts both. Older files know one level, always sure. The new file also has the errors of the turn taken from the pictures (TurnNoise).
+obsv2_noise_v2b: two of three "false" cans are the true can as well, just beyond the edge or hidden behind another one."""
 
 from __future__ import annotations
 
@@ -30,8 +31,8 @@ PAN_CIP_DEG = 2.0                       # head turned further: the pusher is out
 GOAL_VIS = (0.0, 0.7, 0.95)             # what the encoder would say: goal not seen, unsure, sure
 
 
-def visible(rel: np.ndarray, pan: float, tilt: float = 0.0) -> np.ndarray:
-    """[6] things (robot frame) in the picture; a can behind a nearer one does not count."""
+def visible(rel: np.ndarray, pan: float, tilt: float = 0.0, cover: bool = True) -> np.ndarray:
+    """[6] things (robot frame) in the picture; a can behind a nearer one does not count (cover=False: it does)."""
     a, half = math.radians(pan), np.array([CAN_R] * 4 + [GOAL_HALF] * 2)
     x = math.cos(a) * rel[:, 0] + math.sin(a) * rel[:, 1] - LENS_X
     y = -math.sin(a) * rel[:, 0] + math.cos(a) * rel[:, 1]
@@ -39,7 +40,7 @@ def visible(rel: np.ndarray, pan: float, tilt: float = 0.0) -> np.ndarray:
     c = tilt + PITCH
     lo, hi = np.degrees(np.arctan2(-LENS_Z, r)), np.degrees(np.arctan2(np.array([0.11] * 4 + [0.15] * 2) - LENS_Z, r))
     v = (np.abs(b) < HFOV / 2 + 0.5 * np.degrees(np.arctan2(half, r))) & (hi >= c - FOVY / 2) & (lo <= c + FOVY / 2)
-    for k in range(4):
+    for k in range(4 if cover else 0):
         for j in range(4):
             if j != k and r[j] < r[k] and abs(b[j]) < 60 and abs(b[j] - b[k]) < math.degrees(math.atan2(CAN_R, r[j])):
                 v[k] = False
@@ -88,13 +89,35 @@ class _Levels:
         return int(np.searchsorted(self.start if before is None else self.matrix[before], rng.random(), side="right"))
 
 
+class _Off:
+    """The true thing is reported although it is not in view: too close to the middle of the picture."""
+
+    def __init__(self, e: dict):
+        self.b, self.b_sd, self.ratio, self.r_sd = (float(e[k]) for k in ("toward_middle_deg", "bearing_sd_deg", "range_ratio", "range_sd"))
+
+    def new(self, rng) -> tuple[str, float, float]:
+        return "true", rng.normal(0.0, self.b_sd), math.exp(rng.normal(0.0, self.r_sd))
+
+    def at(self, ghost, off: float, r: float, pan: float) -> tuple[float, float]:
+        """off: true bearing from where the head looks."""
+        return pan + off - math.copysign(self.b, off) + ghost[1], r * self.ratio * ghost[2]
+
+
 class _Edge:
-    """A goal just out of the picture: mostly the true board is reported, too close to the middle."""
+    """A goal just out of the picture."""
 
     def __init__(self, d: dict):
-        e = d["error"]
-        self.levels, self.near_true, self.max = _Levels(d["levels"]), d["near_true"], float(d["max_bearing_deg"])
-        self.b, self.b_sd, self.ratio, self.r_sd = (float(e[k]) for k in ("toward_middle_deg", "bearing_sd_deg", "range_ratio", "range_sd"))
+        self.levels, self.near_true, self.max, self.off = _Levels(d["levels"]), d["near_true"], float(d["max_bearing_deg"]), _Off(d["error"])
+
+
+class _Unseen:
+    """A can that is not in view: hidden behind another one, just out of the picture, or away."""
+
+    def __init__(self, d: dict, whole: dict):
+        self.p, self.seen, self.missed = float(d["p"]), float(d["p_after_seen"]), float(d["p_after_missed"])
+        self.off = _Off(d["error"]) if "error" in d else None
+        self.near_true = float(d["near_true"]) if self.off else 0.0
+        self.place = _False({**whole, **{k: v for k, v in d.items() if k.startswith("reported_")}}).place
 
 
 class TurnNoise:
@@ -143,6 +166,10 @@ class PerceptNoise:
         self.can_lying_held = _Row([c["lying red"]["in_pusher"], c["in_pusher"]], 0)
         self.goal = [[_Row([g[w][n] for n in GOAL_CLASSES], i) for i in range(4)] for w in ("no_can", "with_can")]
         self.false_can = [_False(c["false"][w]) for w in ("pusher empty", "another can in the pusher")]
+        self.unseen_can = None
+        if "hidden" in c["false"]["pusher empty"]:
+            self.unseen_can = [{n: _Unseen(c["false"][w][n], c["false"][w]) for n in ("hidden", "edge", "away")} for w in ("pusher empty", "another can in the pusher")]
+            self.can_edge = [float(c["false"][w]["edge"]["max_bearing_deg"]) for w in ("pusher empty", "another can in the pusher")]
         self.false_goal = [[_False(g[w]["false"][m]) for m in "AB"] for w in ("no_can", "with_can")]
         self.two_levels = "edge" in g["no_can"]["false"]
         if self.two_levels:
@@ -172,7 +199,7 @@ class EpisodeNoise:
         self.on, self.inside, self.ghost = np.zeros(6, bool), np.zeros(6, bool), [None] * 6
         self.run_b, self.run_r = rng.standard_normal(6), rng.standard_normal(6)
         self.z_b, self.z_r = rng.standard_normal(6), rng.standard_normal(6)
-        self.level, self.where = [0, 0], [None, None]           # goals in two levels: the last one, and view, edge or away
+        self.level, self.where = [0, 0], [None] * 6             # goals in two levels: the last one; view, hidden, edge or away
         self.state, self.case = 0, None
         self.u = {c: rng.standard_normal() for c in ("standing", "lying")}
         self.votes = np.array([[capture_vote(s >= 3, np.full(4, HEAD_P[s % 3]), k, 0.5,
@@ -186,6 +213,7 @@ class EpisodeNoise:
         m, rng, held = self.m, self.rng, bool(in_pusher.any())
         inside = visible(rel, pan, tilt)
         inside[:4] |= in_pusher & (abs(pan) < 7.5)
+        open_view = visible(rel, pan, tilt, cover=False) if m.unseen_can else None
         pos, vis, bearing = np.zeros((6, 2)), np.zeros(6), np.full(6, np.nan)
         for i in range(6):
             r, b = math.hypot(*rel[i]), math.degrees(math.atan2(rel[i, 1], rel[i, 0]))
@@ -206,6 +234,10 @@ class EpisodeNoise:
                 p = w.p if not self.inside[i] else w.seen if self.on[i] else w.missed
                 at = self._seen(i, w, r, b, pan, self.scale if self.scale is not None and i >= 4 and held else w.scale)
                 self.ghost[i] = None
+                if i < 4:
+                    self.where[i] = "view"
+            elif i < 4 and m.unseen_can:
+                p, at = self._unseen(i, r, b, bool(open_view[i]), int(held), pan)
             else:
                 p = f.p if self.inside[i] else f.again if self.on[i] else f.new
                 self.ghost[i] = at = self.ghost[i] or f.place(rng)
@@ -232,10 +264,10 @@ class EpisodeNoise:
         k = int(np.searchsorted(GOAL_BORDERS, r, side="right"))
         where = "view" if inside else "edge" if abs(off) < edge.max else "away"
         chain = {"view": m.goal_levels[h][k], "edge": edge.levels, "away": m.away[h][g]}[where]
-        if where != self.where[g]:
+        if where != self.where[i]:
             self.ghost[i] = None
-        level = self.level[g] = chain.draw(rng, self.level[g] if where == self.where[g] else None)
-        self.where[g] = where
+        level = self.level[g] = chain.draw(rng, self.level[g] if where == self.where[i] else None)
+        self.where[i] = where
         if inside:
             w = m.goal[h][k]
             at = self._seen(i, w, r, b, pan, self.scale if self.scale is not None and held else w.scale)
@@ -244,11 +276,23 @@ class EpisodeNoise:
         else:
             if self.ghost[i] is None:                           # a new one: the true board with its own error, or a place that is not there
                 true = where == "edge" and rng.random() < edge.near_true[level - 1]
-                self.ghost[i] = ("true", rng.normal(0.0, edge.b_sd), math.exp(rng.normal(0.0, edge.r_sd))) if true else false.place(rng)
+                self.ghost[i] = edge.off.new(rng) if true else false.place(rng)
             at = self.ghost[i]
             if at[0] == "true":
-                at = pan + off - math.copysign(edge.b, off) + at[1], r * edge.ratio * at[2]
+                at = edge.off.at(at, off, r, pan)
         return at, GOAL_VIS[level]
+
+    def _unseen(self, i: int, r: float, b: float, hidden: bool, h: int, pan: float) -> tuple[float, tuple[float, float]]:
+        """A can that is not in view -> chance that one is reported now, and where."""
+        off = math.remainder(b - pan, 360.0)
+        where = "hidden" if hidden else "edge" if abs(off) < self.m.can_edge[h] else "away"
+        u = self.m.unseen_can[h][where]
+        p = u.p if where != self.where[i] else u.seen if self.on[i] else u.missed
+        if where != self.where[i] or self.ghost[i] is None:
+            self.ghost[i] = u.off.new(self.rng) if self.rng.random() < u.near_true else u.place(self.rng)
+        self.where[i] = where
+        g = self.ghost[i]
+        return p, u.off.at(g, off, r, pan) if g[0] == "true" else g
 
     # -- pusher ------------------------------------------------------------------------------------------------------
     def pusher(self, k: int, dist: float, in_pusher: np.ndarray, lying: np.ndarray, pan: float) -> tuple[bool, np.ndarray, int]:
