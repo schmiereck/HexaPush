@@ -1,3 +1,4 @@
+import json
 import math
 from dataclasses import replace
 from pathlib import Path
@@ -282,3 +283,72 @@ def test_measured_file_gives_the_live_share_of_votes(name, needs, live):
                 e.pusher(k, 0.135, held[k], NONE, 0.0)
                 v.append(e.votes[k][e.state])
         assert np.mean(v) == pytest.approx(share, abs=0.05), COLORS[k]
+
+
+def two_levels(view=(0.2, 0.3, 0.5), edge=(0.6, 0.1, 0.3), away=(0.9, 0.06, 0.04), near_true=(1.0, 1.0), turn=((0.0, 0.0), (0.0, 0.0))) -> dict:
+    """The error model with goals in two levels; without memory from step to step."""
+    d, chain = noise_file(), lambda v: dict(start=list(v), matrix=[list(v)] * 3)
+    for g in d["goals"].values():
+        for c in GOAL_CLASSES:
+            g[c] = {**g[c], "levels": chain(view)}
+        g["false"] = {**{k: {**g["false"][k], "levels": chain(away)} for k in "AB"},
+                      "edge": dict(max_bearing_deg=45.0, levels=chain(edge), near_true=list(near_true),
+                                   error=dict(toward_middle_deg=10.0, bearing_sd_deg=1.0, range_ratio=1.1, range_sd=0.01))}
+    d["turn_pictures"] = dict(start_valid=0.5, matrix=[[0.5, 0.5], [0.5, 0.5]], at=[0, 1], error_deg=dict(invalid=list(turn[0]), valid=list(turn[1])),
+                              filter_turn_sd_deg=dict(valid=1.5, invalid=6.0))
+    return d
+
+
+def test_goals_are_seen_unsure_or_sure():
+    """Goal A behind the robot, B in view, then B just beyond the edge of the picture: the true board, too close to the middle."""
+    shares = lambda v: [np.mean(np.isclose(v, x)) for x in (0.0, 0.7, 0.95)]
+    e = episode(two_levels())
+    v = np.array([e.sight(REL, NONE, NONE, 0.0)[1] for _ in range(4000)])
+    assert shares(v[:, 5]) == pytest.approx([0.2, 0.3, 0.5], abs=0.03) and shares(v[:, 4]) == pytest.approx([0.9, 0.06, 0.04], abs=0.02)
+    assert v[:, 0].all()                                    # cans as before
+    for side in (1, -1):
+        rel = REL.copy()
+        rel[5] = 0.8 * math.cos(math.radians(42)), side * 0.8 * math.sin(math.radians(42))
+        assert not visible(rel, 0.0)[5]
+        out = [e.sight(rel, NONE, NONE, 0.0) for _ in range(3000)]
+        assert shares(np.array([o[1][5] for o in out])) == pytest.approx([0.6, 0.1, 0.3], abs=0.03)
+        got = np.array([(o[2][5], math.hypot(*o[0][5])) for o in out if o[1][5]])
+        assert got.mean(0) == pytest.approx([side * 32.0, 0.88], abs=0.3) and got[:, 0].std() == pytest.approx(1.0, abs=0.15)
+
+
+@pytest.mark.parametrize("gyro_p", [0.0, 1.0])
+def test_turn_from_the_pictures_reaches_the_filter_with_its_uncertainty(monkeypatch, gyro_p):
+    """Without a gyro: the errors of the file add up and the filter hears how far to trust them; with one nothing of it is used."""
+    from sim import rl_push_env_v2 as V
+    env, heard, gyro = RLPushEnvV2(two_levels(turn=((2.0, 2.0), (0.5, 0.5))), gyro_p=gyro_p), [], V.GyroPose.gyro
+    monkeypatch.setattr(V.GyroPose, "gyro", lambda self, a, sd=None: (heard.append((a, sd, env.pose[2])), gyro(self, a, sd))[1])
+    env.reset(3)
+    for _ in range(15):
+        if not env.done:
+            env.step(0)
+    env.close()
+    angle, sd, yaw = zip(*heard)
+    if gyro_p:
+        assert set(sd) == {None}
+        return
+    assert set(sd) == {1.5, 6.0} and len(sd) > 10
+    error = angle[-1] - angle[0] - math.degrees(yaw[-1] - yaw[0]) - sum(0.5 if v == 1.5 else 2.0 for v in sd[1:])
+    assert math.remainder(error, 360.0) == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_the_new_file_keeps_its_shares(held):
+    """A goal that stays in one class for long: the shares of the levels are those the measured chain settles at."""
+    if not (RESULTS / "obsv2_noise_v2.json").exists():
+        pytest.skip("no NetResearch")
+    m, inside = PerceptNoise(RESULTS / "obsv2_noise_v2.json"), np.arange(4) == (0 if held else 9)
+    g = json.loads((RESULTS / "obsv2_noise_v2.json").read_text(encoding="utf-8"))["goals"]["with_can" if held else "no_can"]
+    for bearing, want in ((0.0, g["60-100"]["levels"]), (42.0, g["false"]["edge"]["levels"]), (120.0, g["false"]["B"]["levels"])):
+        rel = REL.copy()
+        rel[5] = 0.8 * math.cos(math.radians(bearing)), 0.8 * math.sin(math.radians(bearing))
+        v = []
+        for s in range(40):
+            e = m.episode(np.random.default_rng(s), capture_params(live_defaults("robot_v3")))
+            v += [e.sight(rel, inside, NONE, 0.0)[1][5] for _ in range(250)]
+        assert [np.mean(np.isclose(v, x)) for x in (0.0, 0.7, 0.95)] == pytest.approx(np.linalg.matrix_power(np.array(want["matrix"]), 99)[0], abs=0.03), bearing
+    assert m.turn is not None and PerceptNoise(noise_file()).turn is None

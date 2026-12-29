@@ -83,6 +83,7 @@ class GyroPose(RemotePose):
         self._todo = (0, 0.0)               # executed action not yet in the pose
         self._angle: float | None = None    # last gyro angle, deg
         self._next: float | None = None     # the one of the coming frame
+        self._turn_sd: float | None = None  # how far to trust it, deg; None = as a gyro
         self._doubt = 0
         self._bearing = None                # goals A, B of the coming frame from the separate bearing head, deg
         self._can_bearing = None            # the same for the four cans
@@ -91,9 +92,11 @@ class GyroPose(RemotePose):
         self.rail_pose = bool(rail_pose)     # the two rules for the pose at the rails (GyroPoseParams)
         self.rail_fixes = 0                 # sightings that moved the pose
 
-    def gyro(self, angle_deg: float | None) -> None:
-        """Angle turned so far (deg, left positive, not wrapped) at the time of the coming frame; None = no value."""
+    def gyro(self, angle_deg: float | None, sd_deg: float | None = None) -> None:
+        """Angle turned so far (deg, left positive, not wrapped) at the time of the coming frame; None = no value.
+        sd_deg: uncertainty of the turn since the last frame, for an angle that does not come from a gyro (turn from the pictures)."""
         self._next = None if angle_deg is None or not math.isfinite(angle_deg) else float(angle_deg)
+        self._turn_sd = None if sd_deg is None else float(sd_deg)
 
     @property
     def angle(self) -> float | None:
@@ -137,7 +140,7 @@ class GyroPose(RemotePose):
         walks = a in WALK and cyc > 0
         dx, dy, dyaw = (float(v) * cyc for v in MOTION_TRAIN.get(a, (0.0, 0.0, 0.0)))
         if self._next is not None and self._angle is not None:
-            turn, sd = math.radians(self._next - self._angle), math.radians(p.turn_sd_deg)
+            turn, sd = math.radians(self._next - self._angle), math.radians(p.turn_sd_deg if self._turn_sd is None else self._turn_sd)
         else:
             turn, sd = math.radians(dyaw), math.radians(p.blind_turn_sd_deg if walks else 0.5)
             self.blind += 1

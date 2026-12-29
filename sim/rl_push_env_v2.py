@@ -180,7 +180,9 @@ class RLPushEnvV2:
     the robot of today. Use one or the other, never both. lost_alarm: as in CommandStack; None = off, as in the profiles. The
     comparison with the pixel simulator (wiki/20 section 12.7) ran with "ask" on both sides.
     noise: an error file, or [(file, share), ...]: one of them is drawn for every episode (info["noise"] = its place in the list).
-    Each file brings the pixel rule it was measured with (capture_head_needs_pixel), whatever the profile says."""
+    Each file brings the pixel rule it was measured with (capture_head_needs_pixel), whatever the profile says.
+    gyro_p: share of episodes with a gyro. The others take the turn from the pictures: with the errors in the file (from obsv2_noise_v2 on),
+    else with TURN_VO_SD_DEG, whose median is right but which lacks the large errors."""
     obs_dim, act_dim = OBS_V2_DIM, RL_ACT_DIM
 
     def __init__(self, noise: PerceptNoise | str | Path | dict, net=None, tasks: dict | str | None = None, profile: str = "robot_v3",
@@ -246,6 +248,8 @@ class RLPushEnvV2:
                                     cable_twist=0.0, **self.stack_args)
         self._vote_for = self.stack.expert.tc
         self._yaw, self._angle = float(self.sim.robot_pose()[2]), 0.0
+        self._turn = None if self.gyro_sd == GYRO_SD_DEG else self.noises[i].turn
+        self._turn_ok: bool | None = None                       # did the pictures say something about the last turn
         self.t = self.net_steps = self.blocked = self.bits = 0
         self.captured = self.had = self.wrong = False
         self.done, self.reason = False, ""
@@ -267,10 +271,18 @@ class RLPushEnvV2:
         c, si = math.cos(self.pose[2]), math.sin(self.pose[2])
         d = np.vstack([self.cans, GOALS_XY]) - self.pose[:2]
         rel, lying = np.stack([c * d[:, 0] + si * d[:, 1], -si * d[:, 0] + c * d[:, 1]], -1), sim.cans_lying()
-        self._angle += math.degrees(math.remainder(self.pose[2] - self._yaw, math.tau)) + rng.normal(0.0, self.gyro_sd)
+        turned = math.degrees(math.remainder(self.pose[2] - self._yaw, math.tau))
+        if self._turn is None:
+            self._angle += turned + rng.normal(0.0, self.gyro_sd)
+        else:
+            error, self._turn_ok, turn_sd = self._turn.step(rng, self._turn_ok)
+            self._angle += turned + error
         self._yaw = float(self.pose[2])
         pos, vis, bearing = self.percept.sight(rel, self.held, lying, pan, tilt)
-        s.pf.gyro(self._angle + rng.normal(0.0, GYRO_READ_SD_DEG))
+        if self._turn is None:
+            s.pf.gyro(self._angle + rng.normal(0.0, GYRO_READ_SD_DEG))
+        else:
+            s.pf.gyro(self._angle, turn_sd)
         s.pf.bearing(bearing[4:], bearing[:4] if self.can_bearing else None)
         tc = s.expert.tc
         if tc != self._vote_for:

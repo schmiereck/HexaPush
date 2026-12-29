@@ -1,8 +1,12 @@
 """What GyroPose and robot.capture get on the real robot, drawn from the truth instead of a picture: the error model NetResearch
 measured on live runs (results/obsv2_noise_*.json, scripts/hexa_obsv2_noise.py explains every key).
 
-Assumptions where nothing was measured: a false sighting stays in its place as long as it lasts; the numbers for the head straight
-ahead also hold with the head turned; lying cans of every colour behave like the red one, with more spread between episodes."""
+Assumptions where nothing was measured: a false sighting stays in its place as long as it lasts, and so does the error of a goal reported
+from beyond the edge of the picture; the numbers for the head straight ahead also hold with the head turned; lying cans of every colour
+behave like the red one, with more spread between episodes.
+
+From obsv2_noise_v2 on goals are seen in two levels, unsure (0.5 to 0.9) and sure: GyroPose moves the pose with sure ones only, everybody else
+counts both. Older files know one level, always sure. The new file also has the errors of the turn taken from the pictures (TurnNoise)."""
 
 from __future__ import annotations
 
@@ -23,6 +27,7 @@ GOAL_CLASSES, GOAL_BORDERS = ("<30", "30-60", "60-100", ">100"), (0.30, 0.60, 1.
 HEAD_P = (0.05, 0.3, 0.9)               # a value for each head level of the measurement
 LYING_SD = 0.8                          # spread between episodes with a lying can (3 runs measured): assumption
 PAN_CIP_DEG = 2.0                       # head turned further: the pusher is out of the picture
+GOAL_VIS = (0.0, 0.7, 0.95)             # what the encoder would say: goal not seen, unsure, sure
 
 
 def visible(rel: np.ndarray, pan: float, tilt: float = 0.0) -> np.ndarray:
@@ -73,6 +78,39 @@ class _Row:
         return run, within, float(np.clip((rho * sd ** 2 - run ** 2) / within ** 2, 0.0, 0.98))
 
 
+class _Levels:
+    """Not seen, unsure, sure: a chain from step to step."""
+
+    def __init__(self, d: dict):
+        self.start, self.matrix = np.cumsum(d["start"])[:2], np.cumsum(d["matrix"], axis=1)[:, :2]
+
+    def draw(self, rng, before: int | None) -> int:
+        return int(np.searchsorted(self.start if before is None else self.matrix[before], rng.random(), side="right"))
+
+
+class _Edge:
+    """A goal just out of the picture: mostly the true board is reported, too close to the middle."""
+
+    def __init__(self, d: dict):
+        e = d["error"]
+        self.levels, self.near_true, self.max = _Levels(d["levels"]), d["near_true"], float(d["max_bearing_deg"])
+        self.b, self.b_sd, self.ratio, self.r_sd = (float(e[k]) for k in ("toward_middle_deg", "bearing_sd_deg", "range_ratio", "range_sd"))
+
+
+class TurnNoise:
+    """Error of the turn from the pictures alone (robot/turn_vo.py) per step, and how far a filter may trust it."""
+
+    def __init__(self, d: dict):
+        self.start, self.after = float(d["start_valid"]), [float(m[1]) for m in d["matrix"]]
+        self.at, self.error = d["at"], [d["error_deg"][k] for k in ("invalid", "valid")]
+        self.sd = [float(d["filter_turn_sd_deg"][k]) for k in ("invalid", "valid")]
+
+    def step(self, rng, before: bool | None) -> tuple[float, bool, float]:
+        """before: did the pictures say something in the last step? -> error, do they now, sd for the filter (deg)"""
+        ok = bool(rng.random() < (self.start if before is None else self.after[int(before)]))
+        return float(np.interp(rng.random(), self.at, self.error[ok])), ok, self.sd[ok]
+
+
 class _False:
     def __init__(self, d: dict):
         self.p, self.again, self.new = float(d["p"]), float(d["p_after_false"]), float(d["p_after_none"])
@@ -106,6 +144,12 @@ class PerceptNoise:
         self.goal = [[_Row([g[w][n] for n in GOAL_CLASSES], i) for i in range(4)] for w in ("no_can", "with_can")]
         self.false_can = [_False(c["false"][w]) for w in ("pusher empty", "another can in the pusher")]
         self.false_goal = [[_False(g[w]["false"][m]) for m in "AB"] for w in ("no_can", "with_can")]
+        self.two_levels = "edge" in g["no_can"]["false"]
+        if self.two_levels:
+            self.goal_levels = [[_Levels(g[w][n]["levels"]) for n in GOAL_CLASSES] for w in ("no_can", "with_can")]
+            self.away = [[_Levels(g[w]["false"][m]["levels"]) for m in "AB"] for w in ("no_can", "with_can")]
+            self.edge = [_Edge(g[w]["false"]["edge"]) for w in ("no_can", "with_can")]
+        self.turn = TurnNoise(d["turn_pictures"]) if "turn_pictures" in d else None
         self.cip = [{case: self._case(d["cip"], k, case) for case in ("standing", "lying", "near", "empty", "other")} for k in range(4)]
 
     @staticmethod
@@ -128,6 +172,7 @@ class EpisodeNoise:
         self.on, self.inside, self.ghost = np.zeros(6, bool), np.zeros(6, bool), [None] * 6
         self.run_b, self.run_r = rng.standard_normal(6), rng.standard_normal(6)
         self.z_b, self.z_r = rng.standard_normal(6), rng.standard_normal(6)
+        self.level, self.where = [0, 0], [None, None]           # goals in two levels: the last one, and view, edge or away
         self.state, self.case = 0, None
         self.u = {c: rng.standard_normal() for c in ("standing", "lying")}
         self.votes = np.array([[capture_vote(s >= 3, np.full(4, HEAD_P[s % 3]), k, 0.5,
@@ -145,6 +190,12 @@ class EpisodeNoise:
         for i in range(6):
             r, b = math.hypot(*rel[i]), math.degrees(math.atan2(rel[i, 1], rel[i, 0]))
             f = m.false_can[int(held)] if i < 4 else m.false_goal[int(held)][i - 4]
+            if i >= 4 and m.two_levels:
+                at, vis[i] = self._goal(i - 4, r, b, bool(inside[i]), held, pan, f)
+                if vis[i] > 0:
+                    a = math.radians(at[0])
+                    pos[i], bearing[i] = (at[1] * math.cos(a), at[1] * math.sin(a)), at[0]
+                continue
             if inside[i]:
                 if i >= 4:
                     w = m.goal[int(held)][int(np.searchsorted(GOAL_BORDERS, r, side="right"))]
@@ -153,11 +204,7 @@ class EpisodeNoise:
                 else:
                     w = m.can_lying if lying[i] else m.can[i][int(np.searchsorted(CAN_BORDERS, r, side="right"))]
                 p = w.p if not self.inside[i] else w.seen if self.on[i] else w.missed
-                self.z_b[i] = w.b_rho * self.z_b[i] + math.sqrt(1 - w.b_rho ** 2) * rng.standard_normal()
-                self.z_r[i] = w.r_rho * self.z_r[i] + math.sqrt(1 - w.r_rho ** 2) * rng.standard_normal()
-                e = rng.normal(0.0, w.sd_gross) if rng.random() < w.p_gross else w.b_run * self.run_b[i] + w.b_sd * self.z_b[i]
-                scale = self.scale if self.scale is not None and i >= 4 and held else w.scale
-                at = pan + scale * math.remainder(b - pan, 360.0) + w.bias + e, r * w.ratio * math.exp(w.r_run * self.run_r[i] + w.r_sd * self.z_r[i])
+                at = self._seen(i, w, r, b, pan, self.scale if self.scale is not None and i >= 4 and held else w.scale)
                 self.ghost[i] = None
             else:
                 p = f.p if self.inside[i] else f.again if self.on[i] else f.new
@@ -169,6 +216,39 @@ class EpisodeNoise:
             else:
                 self.ghost[i] = None
         return pos, vis, bearing
+
+    def _seen(self, i: int, w: _Row, r: float, b: float, pan: float, scale: float) -> tuple[float, float]:
+        """Where a thing in the picture is reported: bearing (deg), distance."""
+        rng = self.rng
+        self.z_b[i] = w.b_rho * self.z_b[i] + math.sqrt(1 - w.b_rho ** 2) * rng.standard_normal()
+        self.z_r[i] = w.r_rho * self.z_r[i] + math.sqrt(1 - w.r_rho ** 2) * rng.standard_normal()
+        e = rng.normal(0.0, w.sd_gross) if rng.random() < w.p_gross else w.b_run * self.run_b[i] + w.b_sd * self.z_b[i]
+        return pan + scale * math.remainder(b - pan, 360.0) + w.bias + e, r * w.ratio * math.exp(w.r_run * self.run_r[i] + w.r_sd * self.z_r[i])
+
+    def _goal(self, g: int, r: float, b: float, inside: bool, held: bool, pan: float, false: _False) -> tuple[tuple[float, float] | None, float]:
+        """One goal in two levels -> (bearing in deg, distance), what the encoder says (GOAL_VIS)."""
+        m, rng, h, i, off = self.m, self.rng, int(held), g + 4, math.remainder(b - pan, 360.0)
+        edge = m.edge[h]
+        k = int(np.searchsorted(GOAL_BORDERS, r, side="right"))
+        where = "view" if inside else "edge" if abs(off) < edge.max else "away"
+        chain = {"view": m.goal_levels[h][k], "edge": edge.levels, "away": m.away[h][g]}[where]
+        if where != self.where[g]:
+            self.ghost[i] = None
+        level = self.level[g] = chain.draw(rng, self.level[g] if where == self.where[g] else None)
+        self.where[g] = where
+        if inside:
+            w = m.goal[h][k]
+            at = self._seen(i, w, r, b, pan, self.scale if self.scale is not None and held else w.scale)
+        elif level == 0:
+            self.ghost[i] = at = None
+        else:
+            if self.ghost[i] is None:                           # a new one: the true board with its own error, or a place that is not there
+                true = where == "edge" and rng.random() < edge.near_true[level - 1]
+                self.ghost[i] = ("true", rng.normal(0.0, edge.b_sd), math.exp(rng.normal(0.0, edge.r_sd))) if true else false.place(rng)
+            at = self.ghost[i]
+            if at[0] == "true":
+                at = pan + off - math.copysign(edge.b, off) + at[1], r * edge.ratio * at[2]
+        return at, GOAL_VIS[level]
 
     # -- pusher ------------------------------------------------------------------------------------------------------
     def pusher(self, k: int, dist: float, in_pusher: np.ndarray, lying: np.ndarray, pan: float) -> tuple[bool, np.ndarray, int]:
@@ -186,4 +266,4 @@ class EpisodeNoise:
         return px, head, 1 if px and self.rng.random() < c["near"] else 3
 
 
-__all__ = ["PerceptNoise", "EpisodeNoise", "visible"]
+__all__ = ["PerceptNoise", "EpisodeNoise", "TurnNoise", "visible"]
