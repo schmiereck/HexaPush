@@ -290,6 +290,62 @@ def test_rail_live_pushes_the_turning_robot_back():
     assert back(True, 0.0) == pytest.approx(back(False, 0.0), abs=1e-9)
 
 
+def test_the_robot_stands_at_the_long_rail_when_it_walks_straight_at_it():
+    """Live, 15 cm from it: at 40 deg it nearly never stands, at 90 deg in more than a third of the steps (ProveNet wiki/20 13.13)."""
+    def stands(yaw):
+        sim = _headless(5)
+        sim.reset(task_id=0)
+        n = 0
+        for _ in range(150):
+            sim.set_robot_pose(0.35, 0.25, math.radians(yaw))
+            x, y, _ = sim.robot_pose()
+            sim.step(1)
+            n += math.dist((x, y), sim.robot_pose()[:2]) < 0.01
+        sim.close()
+        return n / 150
+
+    assert stands(40) < 0.15 and 0.25 < stands(90) < 0.55
+
+
+@pytest.mark.parametrize("lying", [0.0, 0.4])
+@pytest.mark.parametrize("x, y, yaw", [(0.4, 0.15, 90), (0.4, -0.15, -90), (0.4, 0.15, 60), (0.45, 0.25, 0), (-0.45, 0.25, 180), (-0.45, 0.25, 150)])
+def test_the_body_stops_at_the_rail_not_the_pusher_wires(x, y, yaw, lying):
+    """Live the middle of the robot gets to 11 cm from a rail; the wire tips are 17.5 cm ahead (ProveNet wiki/20 13.13)."""
+    from sim.hexapush_sim import CAN_H, TABLE_X, TABLE_Y, Randomization
+
+    sim = HexaPushSim(SimConfig(max_steps=10**6, spec="sim_s1_v7", render=False, rand=Randomization(distractors=(0, 0), can_lying_p=lying)), seed=5)
+    sim.reset(task_id=0)
+    for i, a in enumerate(sim.can_adr):                                      # all cans out of the way
+        sim.data.qpos[a:a + 7] = (-0.15 + 0.1 * i, 0.0, CAN_H / 2, 1, 0, 0, 0)
+    sim.data.qvel[:] = 0
+    sim.set_robot_pose(x, y, math.radians(yaw))
+    gaps = []
+    for _ in range(25):
+        sim.step(1)
+        px, py, _ = sim.robot_pose()
+        gaps.append(min(TABLE_Y - abs(py), TABLE_X - abs(px)))              # whichever rail it reaches first
+    sim.close()
+    assert 0.06 < min(gaps) < 0.13                                           # closer than the wires allowed, but never over the rail
+
+
+def test_the_wires_still_hold_a_can():
+    """Turning swings the can along: only the wires at its sides can do that."""
+    from sim.hexapush_sim import CAN_H
+
+    sim = _headless(5)
+    sim.reset(task_id=0)
+    for i, a in enumerate(sim.can_adr):
+        sim.data.qpos[a:a + 7] = ((0.13, 0.0) if i == 0 else (-0.3, -0.2 + 0.1 * i)) + (CAN_H / 2, 1, 0, 0, 0)
+    sim.data.qvel[:] = 0
+    sim.set_robot_pose(0.0, 0.0, 0.0)
+    for _ in range(5):
+        sim.step(3)
+    yaw, can = sim.robot_pose()[2], sim.cans_xyz()[0]
+    inside = sim.can_in_pusher()[0]
+    sim.close()
+    assert inside and yaw > 0.5 and math.atan2(can[1], can[0]) == pytest.approx(yaw, abs=0.25)
+
+
 # -- lying cans (ProveNet wiki/20, vd16e_2) --------------------------------------------------------------------------------
 def _headless(seed=0, **rand):
     return HexaPushSim(SimConfig(max_steps=100_000, spec="sim_s1_v7", render=False,

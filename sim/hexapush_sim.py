@@ -43,13 +43,16 @@ CAN_RGB = ((0.80, 0.12, 0.10), (0.15, 0.62, 0.20), (0.12, 0.25, 0.80), (0.92, 0.
 CAN_REAL_RGB = ((0.80, 0.14, 0.10), (0.52, 0.86, 0.52), (0.06, 0.62, 0.86), (0.86, 0.70, 0.18))
 GOAL_W, GOAL_H = 0.21, 0.15
 CAN_ROLL_M = 0.0008                     # Rollwiderstand (m) der Dosen mit can_lying_p oder can_topple_p
-TOPPLE_RAD_S = 9.0                      # reicht, um sie ueber die Kante zu kippen
+TOPPLE_RAD_S = 10.0                     # reicht, um sie ueber die Kante zu kippen
 TOPPLE_GAP_M = 0.075                    # Dosenmitte bis zur Bande
 LYING_COS = math.cos(math.radians(45))  # Dosenachse mehr als 45 Grad geneigt = liegt
-# Live, Deckenkamera, 3700 Vorwaertsschritte aus ueber 100 Laeufen auf eine Bande zu (mehr als 30 Grad): Abstand der Koerpermitte
-# zur Bande (m) -> Anteil der Schritte, in denen er steht (kurze Bande, Seitenbande). ProveNet wiki/20, 2026-12-26.
+# Live, Deckenkamera, 2411 Vorwaertsschritte aus 231 Laeufen vor vd14 auf eine Bande zu: Abstand der Koerpermitte zur Bande (m) ->
+# Anteil der Schritte, in denen er steht. Schraeg zur Bande (30 bis 50 Grad) bleibt er an der langen fast nie stehen; ob eine Dose
+# im Schieber ist, macht daneben kaum etwas aus. Geprueft an vd14 bis vd16 (ProveNet wiki/20 13.13).
 RAIL_GAP = (0.12, 0.155, 0.185, 0.22, 0.27)
-RAIL_STAND = ((0.91, 0.62, 0.26, 0.09, 0.05), (0.71, 0.41, 0.17, 0.05, 0.05))
+RAIL_STAND = (((0.44, 0.44, 0.41, 0.11, 0.02), (0.12, 0.05, 0.05, 0.05, 0.01)),      # schraeg: kurze Bande, Seitenbande
+              ((0.88, 0.63, 0.24, 0.12, 0.12), (0.66, 0.35, 0.20, 0.09, 0.07)))      # ab RAIL_STEEP
+RAIL_STEEP = math.sin(math.radians(50))
 RAIL_NEAR_M = 0.28
 RAIL_TURN_BACK_M = 0.0033               # je Drehschritt mit einer Bande naeher als 26 cm vor ihm (1080 Abschnitte, 88 Laeufe)
 GOALS_XY = np.array([[-TABLE_X, 0.0], [TABLE_X, 0.0]], dtype=np.float32)
@@ -756,10 +759,8 @@ class HexaPushSim:
         rx, ry, ryaw = start["robot"]
         self.data.qpos[[self.j["rx"], self.j["ry"], self.j["ryaw"]]] = rx, ry, ryaw
         self.data.ctrl[:] = rx, ry, ryaw
+        self._wires_miss_rails()
         if self.cfg.rand.can_lying_p > 0 or self.cfg.rand.can_topple_p > 0:
-            m.geom_contype[m.geom_contype == 1] = m.geom_conaffinity[m.geom_conaffinity == 1] = 3
-            for w in ("wire_l", "wire_r"):                # collide with whatever has bit 2, see _free_wires()
-                m.geom_contype[m.geom(w).id] = m.geom_conaffinity[m.geom(w).id] = 2
             for i in range(4):
                 k = m.body(f"can_{i}").geomadr[0]
                 m.geom_condim[k] = 6                      # only then MuJoCo looks at the rolling friction
@@ -806,6 +807,14 @@ class HexaPushSim:
                              "jpeg": int(c.integers(30, 90)) if c.random() < 0.7 else None,
                              "defocus": c.uniform(0.0, 1.2)}
         return self._observe(ACTION_STOP)
+
+    def _wires_miss_rails(self) -> None:
+        """The pusher wires (bit 2) meet cans and other things on the table, not the rails. They are stiff here, and their tips held
+        the robot 17.7 cm from every rail; live it gets as close as 11 cm (ProveNet wiki/20 13.13). The body still stops there."""
+        m = self.model
+        walls, wires = m.body("walls").id, {m.geom(w).id for w in ("wire_l", "wire_r")}
+        for k in np.flatnonzero(m.geom_contype == 1):
+            m.geom_contype[k] = m.geom_conaffinity[k] = 2 if k in wires else 1 if m.geom_bodyid[k] == walls else 3
 
     def lay_cans(self) -> None:
         """can_lying_p: lay some cans down where they stand, if they fit there."""
@@ -1128,15 +1137,15 @@ class HexaPushSim:
     def _rail_live(self, a: int, x: float, y: float, yaw: float, fwd: float, free: float) -> float:
         """Way forward with a rail ahead as measured live; free: the way without any slip. Elsewhere fwd stays."""
         ahead = [(TABLE_X - abs(x), math.cos(yaw) * math.copysign(1.0, x)), (TABLE_Y - abs(y), math.sin(yaw) * math.copysign(1.0, y))]
-        near = [(gap, i) for i, (gap, face) in enumerate(ahead) if face > 0.5 and gap < RAIL_NEAR_M]
+        near = [(gap, i, face) for i, (gap, face) in enumerate(ahead) if face > 0.5 and gap < RAIL_NEAR_M]
         if not near:
             return fwd
-        gap, i = min(near)
+        gap, i, face = min(near)
         if a in (3, 4, 7, 8):
             return fwd - (RAIL_TURN_BACK_M if gap < 0.26 else 0.0)
         if a not in (1, 5, 6):
             return fwd
-        if self.v7_rng.random() < float(np.interp(gap, RAIL_GAP, RAIL_STAND[i])):
+        if self.v7_rng.random() < float(np.interp(gap, RAIL_GAP, RAIL_STAND[int(face >= RAIL_STEEP)][i])):
             return free * float(self.v7_rng.uniform(-0.05, 0.15))
         return free * float(self.v7_rng.uniform(0.5, 1.0))
 
