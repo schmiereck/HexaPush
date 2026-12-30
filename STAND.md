@@ -1,23 +1,21 @@
 # HexaPush — Aktueller Stand, Architektur-Leitplanken & Fahrplan
 
-**Stand:** 2026-12-26 (`HexaPush 9b718c4`, `ProveNet wiki/20` Abschnitt 10, `NetResearch 26655ce`)  
-**Architektin & Reviewerin:** `antigravity` (von Thomas am 2026-12-26 wieder in den Vordergrund gestellt; verbindliche Langfassung in `ProveNet/wiki/20_Roboter_Sprache_und_Auftragsebene.md`).
+**Stand:** 2026-12-30 (`HexaPush 57b24cc`, `ProveNet wiki/20 §13.33` & `wiki/21`, `NetResearch 7a72cc3`)  
+**Architektin & Reviewerin:** `antigravity` (verbindliche Langfassung in `ProveNet/wiki/20_Roboter_Sprache_und_Auftragsebene.md` und Forschungs-Ausblick in `ProveNet/wiki/21_Offene_Objektkarte_JEPA_und_Doppelspur.md`).
 
 ---
 
 ## 1. Erreichte Basis (Sim & Live)
 
-- **Sprach- und Auftragsschicht (Stufen 1–3 umgesetzt):**
-  - Abhängigkeitsfreie Roboter-Sprache in `robot/language/` (`grammar.py`, `vectors.py`, `geometry.py`, `world.py`, `resolver.py`, `describe.py`) + Ausführer `robot/planner/command_stack.py` + lokale Schnittstelle `robot/planner/command_link.py` (`/status`, `/command`, `/end`) + `robot/planner/arrival.py` + `robot/planner/orient.py`.
-  - Herkunftsregel (`human` vs. `llm`): Kein Mikromanagement durch Kleinbefehle vor `GRAB`/`TRANSPORT`.
-- **RL-Push-Skill (`obs_v1` — erster gelernter Planer-Skill, Stand 2026-12-22):**
-  - **`ppo_e6_s0.npz`** (reines NumPy in `robot/planner/rl_push.py`, bit-identisch zu PyTorch `< 1e-5`, kein `torch` im Live-Prozess nötig).
-  - Läuft über `E0` (`safety_v2.8`, formal bewiesen) und lieferte in den Serien `vh10`–`vd13` **mit externer Hilfe** regelmäßig 3–4 von 4 Dosen über den ganzen Tisch (**ohne Hilfe** z. B. `vd5` 1/4, `vd6` 1/4, `vd12` 3/4, `vd13` 3/4).
-  - **Noch offen (Stufe 4):** Nur auf die zwei Tore A/B trainiert, `avoid` noch ohne Wirkung, Fremddosen werden teils noch verschoben, kein Training auf `rail_live`.
-- **Wahrnehmung, Pose & Hardware:**
-  - Vision-Encoder **`v18c@1`** + Schieber-Kopf **`v17sfyc`** / **`v17s`**, Richtungskopf **`b1@0`** (experimentell), **50-Hz-Gyro** auf dem Pi (`Adeept_RaspClaws FT55`) + `robot/planner/gyro_pose.py` (`--home-e3a gyro`; deutlich robuster als reine Bild-Pose, aber noch nicht fehlerfrei: z. B. `vd7` 7,3 % grob verirrte Schritte vor dem 8-Schritt-Filter, `vd9` Lauf 5 8,7 % vor 15°-Zweifelgrenze, `vd12` Lauf 1 bis 28 cm Drift an der Bande), Server-Paket-Fix (`be62695`).
-  - Realistische Simulation `sim_s1_v7` inkl. `--real-eval`, `--real-slip`, `--real-capture`, `--cip-encoder`, `--rail-live`.
-  - **Auflösung & Retina (`NetResearch 92c40e6`):** `r64`/`r128` widerlegt (48×48 bleibt); gleichmäßig verteilte `u48` schlagen die heutige Fovea in 4/4 neuen Seeds (`−21 %` gesamt, `−27 %` fern, Trefferquote fern `53 → 74 %`). Nachlauf `(a)` prüft `u64`/`u96` vs. `u48` in Sim; noch keine Änderung am Roboter.
+- **Aktuelles Standard-Profil: `robot_v5` (`HexaPush 7d06ae8`, live & im Sim bestätigt):**
+  - **Wahrnehmung:** `v18c@1` (Position/Sicht) + `b1@0` (Richtungskopf inkl. `1,27×`-Faktor mit Dose im Schieber) + **`evC@0`** (gleichmäßige `48×48`-Retina, live auf `vd17` nach allen 5 Kriterien bestätigt: Gelb `77,5 %`, Grün `92,5 %`, Blau `97,0 %`, `0/14` Fehlgriffe).
+  - **Fahren (Doppelspur `TwoNets`, `robot/planner/avoid_net.py`):** `ppo_e6_s0` (`obs_v1`, 36 Werte) als bewährtes Grundnetz + **`t2_r2` (`AvoidNet`, `obs_v2`, 46 Werte)** nahe markierter `avoid`-Dosen mit automatischem Rückfall auf `ppo_e6_s0` (`10` ohne Fortschritt / `40` Schritte) gemäß „lieber abliefern“. Im Pixel-Simulator mit und ohne Gyro bestanden (`§13.28`) und live in `vd18` bestätigt (`§13.30`).
+  - **Pose & Sichtbarkeit:** `GyroPose` (`goal_vis_min = 0,9`, `beside_fails_m = 0,105`) + **`TurnVO` (`2a`)** als live angenommene visuelle Drehung (`0,5°` Median gegen Gyro in `vd17`, `--home-e3a vo`). Passive 2D-Karten-Visualisierung (`robot/map_view.py`, `57b24cc`) im Live-HUD (`live_fsm.py`) und in `sim_view.py`.
+  - **Sicherheit:** `E0` (`safety_v2.8`, formal bewiesen) bleibt unverändert aktiv.
+- **Sprach- und Auftragsschicht (`robot/language/`, `CommandStack`, `CommandLink`):**
+  - Mit lokalem `qwen3:4b-instruct` im Trockentest (`12/16` mit `asked`-Formular, stille Falschausführungen `5 → 1`) und im Simulator hinter `/status` + `/command` validiert (`§13.4`, `§13.6`). Choice-/Logit-API als Merkposten in `§13.7`.
+- **Schritt B „Blick nach unten (`−9,93°`)“ für liegende Dosen (`NetResearch 7a72cc3`):**
+  - Live am stehenden Roboter bestanden (`6/12` liegend vs. `0/12` gerade, `4/4` stehend, `0/17` falsche Farbe) → **Schritt C** (kleine bestätigende Kopf-Aktion im Simulator) freigegeben.
 
 ---
 
@@ -40,9 +38,10 @@
 
 | Schritt | Ziel |
 |---|---|
-| **0. Festzurren** ✅ | Leitplanken, Rollen & Fahrplan in `ProveNet/wiki/20` + `HexaPush/STAND.md` + ACC-Abstimmung (3/3 bestätigt) |
-| **1. `res_v1` (Nachlauf `(a)`)** | `48×48` bleibt; `u48 > r48` (4/4 Seeds); Sim-Nachlauf `(a)` `u64`/`u96` vs. `u48`, danach `(b)` Live-Encoder vor etwaigem Wechsel `(c)` |
-| **2. Visuelle Eigenbewegung (`VO`)** | **2a (`TurnVO 9b69fee`) Vertrag abgenommen** (Gyro führt, VO ersetzt ohne Gyro & kontrolliert mit); **2b** seitlich ausgerichteter Stillstand (`0,89`); zuerst mitschreiben + Abnahme auf neuen `--raw-dir`-Läufen |
-| **3. Konsolidierung & Autonomie** | Schalterliste (`wiki/20` Abschn. 11) im Review freigegeben; Umsetzung nach Banden-Live-Serie + interner `stuck`-Melder |
-| **4. Stufe 4 (`obs_v2`-RL)** | Retina-unabhängiger Vertrag `obs_v2` (zufällige Zielpunkte inkl. Ecken/Banden, `avoid`, Toleranz) + Training auf `--rail-live` mit stabilem `VO/Gyro`-Rauschen (wartet nicht auf `(b)`) |
-| **5. Klein-LLM-Test & Live ohne Hilfe** | Erst Text-Trockentest mit kleinem LLM gegen `robot/language`, dann Live-Abnahme ohne Decken-`pose` im Normalbetrieb |
+| **0. Festzurren** ✅ | Leitplanken, Rollen & Fahrplan in `ProveNet/wiki/20` + `HexaPush/STAND.md` + ACC-Abstimmung |
+| **1. `res_v1` (`evC@0`)** ✅ | `48×48` gleichmäßig (`u48`); `evC@0` live auf `vd17` nach allen 5 Bedingungen bestätigt (`Gelb 77,5 %`, `0/14` Fehlgriffe) |
+| **2. Visuelle Eigenbewegung (`VO`)** ✅ | `TurnVO` (`2a`) live angenommen (`0,5°` Median gegen Gyro in `vd17`); kurzer Live-Check ohne Gyro (`--home-e3a vo`) folgt nach Servo-Tausch |
+| **3. Konsolidierung & Autonomie** ✅ | Standard-Profil `robot_v5` (`7d06ae8`), Altcode entfernt, passive Map-Visualisierung (`57b24cc`), Schritt B Blick nach unten bestanden → Schritt C im Sim |
+| **4. Stufe 4 (`obs_v2`-RL)** | `TwoNets` (`ppo_e6_s0 + t2_r2`) im Sim (mit/ohne Gyro) & live (`vd18`) bestanden; Backlog fürs spätere Grundnetz: freie Ziele, verdeckte Zieldose, zweite Dose im Tor |
+| **5. Klein-LLM-Test & Live ohne Hilfe** | Trockentest & Sim-Test mit `qwen3:4b` + `asked`-Formular erledigt; nächster Meilenstein: Live über `/command` + `/status` ohne Decken-Hilfe (API-Modell oder Choice-/Logit-API) |
+| **6. Ausblick: Doppelspur, 16-Objekt-Karte & Aktions-JEPA** `[I]` | Stabile Basis-Spur A immer parallel zu lernender/experimenteller Spur B; generischer `16`-Objekt-Vektor `(obj, dx, dy, radius, z)` für unbekannte Hindernisse & Aktions-JEPA im Wach-/Schlaf-Zyklus (`ProveNet/wiki/21`) |
