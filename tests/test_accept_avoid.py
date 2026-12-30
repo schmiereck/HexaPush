@@ -11,7 +11,7 @@ def test_scenes_are_new_go_to_a_goal_and_have_a_mark():
     a = [V.task("mark", i) for i in range(12)]
     assert a[3] == V.task("mark", 3) and len({json.dumps(t["scene"], sort_keys=True) for t in a}) == 12
     for t in a:
-        assert "<goal _ " in t["commands"][1] and t["commands"][0].endswith(f"<can {CAN_COLORS[t['marked']]} _ _ _>>") and t["marked"] != t["scene"]["task"] // 2
+        assert t["commands"][1].startswith("<TRANSPORT _ <in_front_of near _ <goal _ ") and t["commands"][0].endswith(f"<can {CAN_COLORS[t['marked']]} _ _ _>>") and t["marked"] != t["scene"]["task"] // 2
     s = [V.task("same", i) for i in range(4)]
     assert all(t["marked"] is None and t["commands"][0].endswith("_ _>") for t in s) and len({json.dumps(t["scene"], sort_keys=True) for t in s}) == 4
 

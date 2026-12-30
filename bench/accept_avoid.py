@@ -5,7 +5,8 @@
     python -m bench.accept_avoid judge --new new_gyro.jsonl new_vo.jsonl --old old_gyro.jsonl old_vo.jsonl
 
 Sets, the same scenes for both, none of them ever used before; do NOT choose anything on them:
-    mark   400  target can to a goal, a marked can 4 to 10 cm beside the straight way, before or after the grab
+    mark   400  target can to a goal board, a marked can 4 to 10 cm beside the straight way, before or after the grab. In the run of 2026-12-30
+                (HexaPush 0c7b0a2, e6_t2r2, accepted) 114 of the 400 had another target: the filter took every place that mentions a goal
     same    48  every second one a goal scene, the others with the target can at the rail, no mark: here both have to drive alike, step by step
 Delivering comes first (Thomas, 2026-12-30), so in this order, with gyro and without, each judged alone and all of them needed:
     1  the can stands at the goal (10.5 cm beside the middle, as the main number of the live series): at most 5 points less often
@@ -27,7 +28,7 @@ from bench import accept_obs_v2 as A
 from robot.language.world import CAN_COLORS
 
 SETS = {"mark": 400, "same": 48}
-SEED = 20270102                                     # 20270101 was for trying the script out; draw a new one for the next candidate
+SEED = 20270102                                     # used up, like 20270101: draw a new one for the next candidate
 POSES = ("gyro", "vo")
 SPARED_CM, P_SOLVED = 5.0, 0.01
 ALIKE = ("reason", "steps", "blocked", "down", "foreign_cm", "wrong_capture", "grip", "regrabs", "log")
@@ -37,7 +38,7 @@ def task(name: str, i: int) -> dict:
     if name == "same":
         t = A.task("rail" if i % 2 else "goal", i // 2)                     # used before, but nothing is chosen or judged by how well it goes
         return {**t, "set": name, "i": i}
-    sc, commands = A._drawn("avoid", i, SEED, "<goal _ ")
+    sc, commands = A._drawn("avoid", i, SEED, "<TRANSPORT _ <in_front_of near _ <goal _ ")
     mark = commands[0][commands[0].rindex("<can "):-1]
     return dict(set=name, i=i, scene=sc, commands=[*commands, "<RELEASE _ _ _>"], slip=bool(i // 8 % 2), marked=CAN_COLORS.index(mark.split()[1]))
 
