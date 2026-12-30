@@ -1,7 +1,7 @@
 """Two push nets and the rule that chooses between them (ProveNet wiki/20 13.23, decided by the architect).
 
 Is a can that is to be avoided close to the way or to the robot, the net that learned to drive around drives, everywhere else the
-other one, exactly as it would alone. The rule looks at the robot's own map only; a net drives in every step, never a script.
+other one, exactly as it would alone. If driving around takes too long, the other one finishes the command (13.25). The rule looks at the robot's own map only; a net drives in every step, never a script.
 The training asks the planner by the same rule (sim/avoid_teacher.py), so there is one rule and not two.
 
 Both nets are in one file (join_nets), load_rl_checkpoint returns them as TwoNets, CommandStack binds them to itself.
@@ -16,7 +16,8 @@ import numpy as np
 
 PATH_M, BODY_M = 0.21, 0.25         # marked can this close to the straight way, or to the robot's centre (99 % of the steps where it matters)
 HOLD = 0.125                        # a held can rides this far in front of the robot's centre
-AVOID = "avoid__"                   # in the file: in front of the names of the weights of the second net
+STUCK_STEPS, MAX_STEPS = 10, 40     # when the first net takes over again; chosen by NetResearch on its set H, judged on E and F (LOGBUCH 2026-12-30)
+AVOID, AVOID_DIM = "avoid__", 46    # in the file: in front of all names of the second net; it is an obs_v2 net
 
 
 class Look:
@@ -59,38 +60,49 @@ def marked_close(stack, path_m: float = PATH_M, body_m: float = BODY_M) -> bool:
 
 
 class TwoNets:
-    """Looks like one push net from outside. bind() gives every CommandStack its own."""
+    """Looks like the first net from outside: it is asked with its own values, and what it cannot do stays with the scripts, as today.
+    The second one sees obs_v2. bind() gives every CommandStack its own.
+
+    Delivering comes first (Thomas, 2026-12-30): after STUCK_STEPS without progress or MAX_STEPS answers of the second net in one
+    command, the first net drives until this command ends, even if that pushes the marked can."""
 
     def __init__(self, base, avoid, stack=None):
-        if base.obs_dim != avoid.obs_dim:
-            raise ValueError(f"both nets have to see the same: {base.obs_dim} and {avoid.obs_dim} values")
+        if avoid.obs_dim != AVOID_DIM:
+            raise ValueError(f"the net that drives around has to see obs_v2: {avoid.obs_dim} instead of {AVOID_DIM} values")
         self.base, self.avoid, self.stack = base, avoid, stack
         self.obs_dim, self.act_dim, self.hidden = base.obs_dim, base.act_dim, base.hidden
-        self.steps = self.avoid_steps = self.switches = 0      # asked, answered by the second net, changes between the two
+        self.steps = self.avoid_steps = self.switches = self.handed_over = 0   # asked, answered by the second net, changes, commands given back
         self._last: bool | None = None
+        self._order, self._used, self._over = None, 0, False                    # of the running command
 
     def bind(self, stack) -> TwoNets:
         return TwoNets(self.base, self.avoid, stack)
 
     def act_greedy(self, obs: np.ndarray, mask: np.ndarray | None = None) -> int:
-        if self.stack is None:
+        s = self.stack
+        if s is None:
             raise RuntimeError("two nets need the map of a CommandStack: bind() first")
-        near = marked_close(self.stack)
+        if self._order is not s.order:
+            self._order, self._used, self._over = s.order, 0, False
+        near = not self._over and marked_close(s)
+        if near and (s.no_progress_steps >= STUCK_STEPS or self._used >= MAX_STEPS):
+            near, self._over = False, True
+            self.handed_over += 1
         self.steps += 1
+        self._used += near
         self.avoid_steps += near
         self.switches += self._last is not None and near != self._last
         self._last = near
-        return (self.avoid if near else self.base).act_greedy(obs, mask)
+        return self.avoid.act_greedy(s.rl.obs_v2, mask) if near else self.base.act_greedy(obs, mask)
 
 
 def join_nets(base: str | Path, avoid: str | Path, out: str | Path) -> Path:
-    """Two .npz files of push nets -> one: the first as before, the weights of the second beside it."""
+    """Two .npz files of push nets -> one: the first as before, the second beside it with AVOID in front of every name."""
     a, b = (np.load(str(p), allow_pickle=False) for p in (base, avoid))
-    head = [k for k in a.files if not k.startswith("sd__")]
-    if any(str(a[k]) != str(b[k]) for k in head):
-        raise ValueError("the two nets are not built alike")
-    np.savez(str(out), **{k: a[k] for k in a.files}, **{AVOID + k: b[k] for k in b.files if k.startswith("sd__")})
+    if int(b["obs_dim"]) != AVOID_DIM:
+        raise ValueError(f"{avoid}: the second net has to be an obs_v2 net")
+    np.savez(str(out), **{k: a[k] for k in a.files}, **{AVOID + k: b[k] for k in b.files})
     return Path(out)
 
 
-__all__ = ["TwoNets", "marked_close", "join_nets", "Look", "PATH_M", "BODY_M", "HOLD"]
+__all__ = ["TwoNets", "marked_close", "join_nets", "Look", "PATH_M", "BODY_M", "HOLD", "STUCK_STEPS", "MAX_STEPS"]

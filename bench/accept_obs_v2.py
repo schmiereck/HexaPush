@@ -63,14 +63,15 @@ def _to_rail(sc: dict, i: int) -> dict:
     raise RuntimeError(f"no place at the rail in scene {i}")
 
 
-def _drawn(kind: str, i: int) -> tuple[dict, list[str]]:
+def _drawn(kind: str, i: int, seed: int = TASK_SEED, want: str = "") -> tuple[dict, list[str]]:
+    """want: what has to be in the TRANSPORT"""
     from sim import rl_push_env_v2 as V
     keep = V.TRAIN_SCENES, V.AVOID_P
     V.TRAIN_SCENES, V.AVOID_P = BASE_SCENES, 0.0                            # make_task of the training, on scenes it never sees
     try:
         for n in range(100):
-            sc, commands, _ = V.make_task(kind, np.random.default_rng([TASK_SEED, {"point": 1, "avoid": 2}[kind], i, n]))
-            if len(commands) == 2:
+            sc, commands, _ = V.make_task(kind, np.random.default_rng([seed, {"point": 1, "avoid": 2}[kind], i, n]))
+            if len(commands) == 2 and want in commands[1]:
                 return sc, commands
     finally:
         V.TRAIN_SCENES, V.AVOID_P = keep
@@ -134,16 +135,17 @@ def aim(o, anchor0: dict, cans) -> np.ndarray:
     return p + np.mean([cans[k] - np.asarray(q) for k, q in anchor0.items()], axis=0) if anchor0 else p
 
 
-def run_task(job: tuple) -> dict:
+def run_task(job: tuple, t: dict | None = None, world: list[int] | None = None) -> dict:
+    """t, world: a task that is not from here and the numbers its world is drawn from (bench/accept_avoid.py)"""
     name, i, profile, pose = job
     from sim.hexapush_sim import HexaPushSim, Randomization, SimConfig
     from sim.safety_detector import apply_safety_shield_v1
     from robot.target_memory import with_range
-    t = task(name, i)
+    t = t or task(name, i)
     sc, tc = t["scene"], t["scene"]["task"] // 2
     rand = Randomization(can_bands_p=0.0, can_rubber_p=1.0, can_real_rgb_p=1.0, can_light_lid_p=0.0, can_rim_p=0.9, goal_look_p=0.0,
                          env_preset="real_lab", camera_look=True, contact_slip=t["slip"], rail_live=True)
-    seed = [TASK_SEED, sorted(SETS).index("avoid" if name == "plain" else name), i]
+    seed = world or [TASK_SEED, sorted(SETS).index("avoid" if name == "plain" else name), i]
     seed = int(np.random.default_rng(seed).integers(0, 2 ** 31 - 1))        # plain and avoid: the same world
     sim = HexaPushSim(SimConfig(max_steps=100_000, spec="sim_s1_v7", rand=rand), seed=seed)
     try:
@@ -201,7 +203,7 @@ def run_task(job: tuple) -> dict:
                     solved=bool(down and down["there"]), wrong_set_down=bool(down and not down["there"]), help=down is None and reason != "time",
                     down=down, wrong_capture=wrong, foreign_cm=max(moved[k] for k in others),
                     marked_cm=None if t["marked"] is None else moved[t["marked"]], marked_held=marked_held,
-                    grip=grip, avoid_net_steps=getattr(s.rl.net, "avoid_steps", 0), switches=getattr(s.rl.net, "switches", 0),
+                    grip=grip, avoid_net_steps=getattr(s.rl.net, "avoid_steps", 0), switches=getattr(s.rl.net, "switches", 0), handed_over=getattr(s.rl.net, "handed_over", 0),
                     regrabs=s.regrabs, ref_search_steps=s.ref_search_steps, log=[r for _, r in s.log][-6:])
     finally:
         sim.close()
@@ -209,12 +211,15 @@ def run_task(job: tuple) -> dict:
 
 def _truth(goal, goal_aim, cans, tc, pose, believed, n) -> dict:
     """The moment the robot starts to set the can down."""
-    w = WorldState(tuple(pose), {k: tuple(cans[k]) for k in range(4)})
+    w, at_14 = WorldState(tuple(pose), {k: tuple(cans[k]) for k in range(4)}), None
     try:
         m = float(goal_margin(goal, tuple(cans[tc]), CAN_R, w))
+        if goal.anchor.cls == "goal":                                       # at the board up to 14 cm beside its middle (Thomas, wiki/20 13.24)
+            x, y0 = float(cans[tc][0]), float(goal.anchor.xy[1])
+            at_14 = bool(abs(cans[tc][1] - y0) <= 0.14 and goal_margin(goal, (x, y0), CAN_R, w) >= 0)
     except MeaningError:                                                    # the cans it refers to have been pushed together
         m = -math.inf
-    return dict(step=n, there=m >= 0, short_cm=round(max(0.0, -100 * m), 1) if math.isfinite(m) else None,
+    return dict(step=n, there=m >= 0, at_14=at_14, short_cm=round(max(0.0, -100 * m), 1) if math.isfinite(m) else None,
                 target_cm=round(100 * float(math.dist(cans[tc], goal_aim)), 1), pose_cm=round(100 * float(math.dist(believed[:2], pose[:2])), 1),
                 yaw_deg=round(abs(math.degrees(math.remainder(float(believed[2] - pose[2]), math.tau))), 1))
 
@@ -363,16 +368,21 @@ def main() -> None:
     a = ap.parse_args()
     if a.cmd == "judge":
         raise SystemExit(0 if report(a.new, a.old) else 1)
+    drive(a, _work, names(a.pose, a.sets.split(",")), ap.error)
+
+
+def drive(a, work, tasks: list[tuple[str, int]], error) -> None:
+    """Drives what is not there yet and writes it to a.out."""
     out, key = Path(a.out), dict(net=Path(a.net).stem, pose=a.pose, profile=a.profile, code=code())
     there = [json.loads(x) for x in out.read_text(encoding="utf-8").splitlines()] if out.exists() else []
     if any({k: x.get(k) for k in key} != key for x in there):
-        ap.error(f"{out} belongs to another net, pose, profile or state of the code")
+        error(f"{out} belongs to another net, pose, profile or state of the code")
     have = {(x["set"], x["i"]) for x in there}
-    jobs = [(s, i, a.profile, a.pose) for s, i in names(a.pose, a.sets.split(",")) if (s, i) not in have and (not a.limit or i < a.limit)]
+    jobs = [(s, i, a.profile, a.pose) for s, i in tasks if (s, i) not in have and (not a.limit or i < a.limit)]
     print(f"{key}, net {net_ms(a.net):.3f} ms per step (allowed {NET_MS}), {len(have)} there, {len(jobs)} to do", flush=True)
     t0 = time.time()
     with Pool(a.procs, initializer=_start, initargs=(a.profile, a.pose, a.net, a.netresearch)) as pool, out.open("a", encoding="utf-8") as f:
-        for k, x in enumerate(pool.imap_unordered(_work, jobs), 1):
+        for k, x in enumerate(pool.imap_unordered(work, jobs), 1):
             print(json.dumps({**key, **x}), file=f, flush=True)
             if k % 20 == 0 or k == len(jobs):
                 print(f"{k} of {len(jobs)}, {time.time() - t0:.0f} s", flush=True)

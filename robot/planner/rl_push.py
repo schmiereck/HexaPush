@@ -320,18 +320,23 @@ def save_rl_checkpoint(net, path: str | Path, extra: dict | None = None) -> None
 
 def _load_rl_npz(path: Path):
     d = np.load(str(path), allow_pickle=False)
+    net, meta = _npz_net({k: d[k] for k in d.files if not k.startswith(AVOID)})
+    second = {k[len(AVOID):]: d[k] for k in d.files if k.startswith(AVOID)}
+    if second:                                                  # two nets in one file, avoid_net.join_nets
+        net = TwoNets(net, _npz_net(second)[0])
+    return net, {**meta, "nets": 1 + bool(second)}
+
+
+def _npz_net(d: dict):
     ver = str(d["obs_version"].item()) if "obs_version" in d else OBS_VERSION
     assert ver in OBS_DIMS, f"unknown {ver}"
     obs_dim = int(d["obs_dim"].item()) if "obs_dim" in d else OBS_DIMS[ver]
     assert obs_dim == OBS_DIMS[ver], f"{ver} has {OBS_DIMS[ver]} values, not {obs_dim}"
     act_dim = int(d["act_dim"].item()) if "act_dim" in d else RL_ACT_DIM
     hidden = int(d["hidden"].item()) if "hidden" in d else 128
-    weights = {k[4:]: d[k] for k in d.files if k.startswith("sd__")}
+    weights = {k[4:]: d[k] for k in d if k.startswith("sd__")}
     net = NumpyRLPushNet(weights, obs_dim=obs_dim, act_dim=act_dim, hidden=hidden)
-    second = {k[len(AVOID) + 4:]: d[k] for k in d.files if k.startswith(AVOID + "sd__")}
-    if second:                                                  # two nets in one file, avoid_net.join_nets
-        net = TwoNets(net, NumpyRLPushNet(second, obs_dim=obs_dim, act_dim=act_dim, hidden=hidden))
-    return net, {"obs_version": ver, "obs_dim": obs_dim, "act_dim": act_dim, "hidden": hidden, "backend": "numpy", "nets": 1 + bool(second)}
+    return net, {"obs_version": ver, "obs_dim": obs_dim, "act_dim": act_dim, "hidden": hidden, "backend": "numpy"}
 
 
 def load_rl_checkpoint(path: str | Path):
