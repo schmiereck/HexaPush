@@ -228,7 +228,7 @@ def main() -> None:
     ap.add_argument("--cases", default="", help="names, comma separated; default all without a given fault")
     ap.add_argument("--seeds", default="0", help="comma separated: other places of the cans (3 cm) and other errors")
     ap.add_argument("--noise", default=str(NOISE))
-    ap.add_argument("--profile", default="robot_v4")
+    ap.add_argument("--profile", default="robot_v5")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     if bool(a.model) == a.right:

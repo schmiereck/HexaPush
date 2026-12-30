@@ -17,7 +17,7 @@ Abbruch jederzeit mit ESC/x im Vorschaufenster oder Strg+C; danach immer stop_al
 Der alte Ablauf (FSM-Tabellen, Heim-FSM, Spiegeln, Planer ohne Befehle) steht im Git-Tag pre-step3-legacy-cleanup.
 
 Aufruf (ProveNet-venv, dort sind cv2 + zmq):
-    C:\\Users\\thomas\\Projekte\\ProveNet\\.venv\\Scripts\\python.exe robot/live_fsm.py --profile robot_v2 --task 0 --start-server
+    C:\\Users\\thomas\\Projekte\\ProveNet\\.venv\\Scripts\\python.exe robot/live_fsm.py --profile robot_v5 --task 0 --start-server
 """
 
 from __future__ import annotations
@@ -275,7 +275,7 @@ def main() -> None:
                          "SEC Sekunden auf eine Pose von aussen (--command-port). Kommt keine, orientiert er sich selbst "
                          "(ORIENT, hoechstens 2x je Lauf) und macht weiter. Standard: aus")
     ap.add_argument("--profile", default=None, metavar="NAME",
-                    help="Einstellungen aus profiles/NAME.json (robot/profile.py), z. B. robot_v1; Werte auf der Zeile gehen vor (Ja-Nein-Schalter lassen sich so nur ein-, nicht ausschalten)")
+                    help="Einstellungen aus profiles/NAME.json (robot/profile.py), Standard am Roboter ist robot_v5; Werte auf der Zeile gehen vor (Ja-Nein-Schalter lassen sich so nur ein-, nicht ausschalten)")
     pre, _ = ap.parse_known_args()
     if pre.profile:
         given = argparse.ArgumentParser(add_help=False)
