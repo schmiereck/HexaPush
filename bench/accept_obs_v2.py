@@ -201,7 +201,8 @@ def run_task(job: tuple) -> dict:
                     solved=bool(down and down["there"]), wrong_set_down=bool(down and not down["there"]), help=down is None and reason != "time",
                     down=down, wrong_capture=wrong, foreign_cm=max(moved[k] for k in others),
                     marked_cm=None if t["marked"] is None else moved[t["marked"]], marked_held=marked_held,
-                    grip=grip, regrabs=s.regrabs, ref_search_steps=s.ref_search_steps, log=[r for _, r in s.log][-6:])
+                    grip=grip, avoid_net_steps=getattr(s.rl.net, "avoid_steps", 0), switches=getattr(s.rl.net, "switches", 0),
+                    regrabs=s.regrabs, ref_search_steps=s.ref_search_steps, log=[r for _, r in s.log][-6:])
     finally:
         sim.close()
 
@@ -270,6 +271,7 @@ def describe(rows: list[dict]) -> str:
 def net_ms(path: str, calls: int = 3000) -> float:
     from robot.planner.rl_push import load_rl_checkpoint
     net, _ = load_rl_checkpoint(path)
+    net = getattr(net, "avoid", net)                                        # two nets in one file: one of them answers, both are the same size
     x = np.random.default_rng(0).normal(size=(64, getattr(net, "obs_dim", 36))).astype(np.float32)
     mask, t = np.ones(7, bool), []
     for k in range(calls):

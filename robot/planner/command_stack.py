@@ -51,6 +51,7 @@ from robot.target_memory import MOTION_TRAIN
 from .contracts import LOOK_HOME, LOOK_LEFT, LOOK_NONE, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, TURN_RIGHT, CaptureState, E3aState, Subgoal, to_body, wrap
 from .lost_alarm import LostAlarm
 from .orient import LAST, SIGMA, Turn
+from .avoid_net import TwoNets
 from .rl_push import OBS_V2_DIM, RL_ACT_DIM, RLPushStack, build_obs_v2, legal_action_mask, ray_wall_dists
 
 STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40}
@@ -91,6 +92,7 @@ class CommandStack:
             raise ValueError(f"lost_alarm: {lost_alarm}")
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
         self.release_steps, self.max_regrabs = int(release_steps), int(max_regrabs)
+        net = net.bind(self) if isinstance(net, TwoNets) else net
         self.rl = RLPushStack(net, 0, pose_filter, fix_pan_max_deg=fix_pan_max_deg, look_head=look_head,
                               push_tol_m=-1.0, release_steps=release_steps)
         self.i = 0                          # command being executed

@@ -18,6 +18,7 @@ import numpy as np
 
 from sim.safety_detector import apply_safety_shield_v1
 
+from .avoid_net import AVOID, TwoNets
 from .contracts import (ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, LOOK_GOAL_A, LOOK_GOAL_B, LOOK_HOME, LOOK_LEFT,
                         LOOK_PAN_LEFT, LOOK_PAN_RIGHT, LOOK_RIGHT, LOOK_SCAN, STOP, TURN_LEFT, TURN_RIGHT,
                         CaptureState, E3aState, Subgoal, to_body)
@@ -327,7 +328,10 @@ def _load_rl_npz(path: Path):
     hidden = int(d["hidden"].item()) if "hidden" in d else 128
     weights = {k[4:]: d[k] for k in d.files if k.startswith("sd__")}
     net = NumpyRLPushNet(weights, obs_dim=obs_dim, act_dim=act_dim, hidden=hidden)
-    return net, {"obs_version": ver, "obs_dim": obs_dim, "act_dim": act_dim, "hidden": hidden, "backend": "numpy"}
+    second = {k[len(AVOID) + 4:]: d[k] for k in d.files if k.startswith(AVOID + "sd__")}
+    if second:                                                  # two nets in one file, avoid_net.join_nets
+        net = TwoNets(net, NumpyRLPushNet(second, obs_dim=obs_dim, act_dim=act_dim, hidden=hidden))
+    return net, {"obs_version": ver, "obs_dim": obs_dim, "act_dim": act_dim, "hidden": hidden, "backend": "numpy", "nets": 1 + bool(second)}
 
 
 def load_rl_checkpoint(path: str | Path):

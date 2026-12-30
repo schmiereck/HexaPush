@@ -20,13 +20,12 @@ import numpy as np
 from robot.language.geometry import CAN_R, TABLE_X, TABLE_Y, MeaningError
 from robot.language.resolver import Refusal, goal_margin
 from robot.language.world import WorldState
+from robot.planner.avoid_net import BODY_M, HOLD, PATH_M, Look, marked_close
 from robot.planner.contracts import ARC_LEFT, ARC_RIGHT, BACKWARD, FORWARD, TURN_LEFT, TURN_RIGHT
 from robot.planner.rl_push import RL_ACT_DIM
 
 from .hexapush_sim import MOTION_LIVE, MOTION_V7
 
-PATH_M, BODY_M = 0.21, 0.25         # asked: marked can this close to the straight way, or to the robot's centre (99 % of the steps where it matters)
-HOLD = 0.125                        # a held can rides this far in front of the robot's centre
 WIDE_M = 0.06                       # from this distance on being close to a can costs
 HIT, NEAR, FOREIGN = 60.0, 6.0, 0.2  # steps: touching a marked can, just not touching it, share of both for the other cans
 TURN_HELD = 4.0                     # turning on the spot loses the held can more easily than an arc
@@ -121,28 +120,6 @@ def _gap(x, y, held: bool):
     return d - CAN_R
 
 
-class _Look:
-    """What the robot knows in this frame."""
-
-    def __init__(self, stack):
-        o, (st, cs) = stack.order, stack._now
-        self.order, self.tc = o, stack.rl.tc
-        self.pose = tuple(float(v) for v in st.pose_xy_yaw)
-        self.cans = np.array(st.cans_world_xy, float)
-        self.known = np.array(st.can_known, bool) & np.isfinite(self.cans).all(1)
-        self.pix = bool(cs.pixel_target_in_pusher)
-        self.c, self.s = math.cos(self.pose[2]), math.sin(self.pose[2])
-        self.rel = None
-        if self.known[self.tc]:
-            dx, dy = self.cans[self.tc] - self.pose[:2]
-            self.rel = self.c * dx + self.s * dy, -self.s * dx + self.c * dy
-        mouth = self.rel is not None and abs(self.rel[1]) < 0.05 and 0.08 < self.rel[0] < 0.185
-        self.held = o.action == "TRANSPORT" and (self.pix or mouth)
-        self.answer = bool(st.pose_valid) and (self.held or self.rel is not None)
-        if self.held:
-            self.cans[self.tc], self.known[self.tc] = np.add(self.pose[:2], (HOLD * self.c, HOLD * self.s)), True
-
-
 class AvoidTeacher:
     def __init__(self, path_m: float = PATH_M, body_m: float = BODY_M, wide_m: float = WIDE_M, replan_m: float = REPLAN_M):
         self.path_m, self.body_m, self.wide_m, self.replan_m = float(path_m), float(body_m), float(wide_m), float(replan_m)
@@ -154,25 +131,13 @@ class AvoidTeacher:
 
     def asked(self, stack) -> bool:
         """Does a marked can the robot knows of lie so close that the teacher and not the old net should answer?"""
-        if stack.order is None or stack.order.action not in ("GRAB", "TRANSPORT") or not stack.order.avoid:
-            return False
-        k = _Look(stack)
-        if not k.answer:
-            return False
-        a, b = (k.cans[k.tc], np.array(stack._target_now(stack._now[0]), float)) if k.held else (np.array(k.pose[:2]), k.cans[k.tc])
-        for j in k.order.avoid:
-            if j != k.tc and k.known[j]:
-                m, u = k.cans[j], b - a
-                f = min(1.0, max(0.0, float((m - a) @ u) / max(1e-9, float(u @ u))))
-                if math.hypot(*(m - a - f * u)) <= self.path_m or math.hypot(*(m - k.pose[:2])) <= self.body_m:
-                    return True
-        return False
+        return marked_close(stack, self.path_m, self.body_m)
 
     def costs(self, stack, mask=None) -> np.ndarray:
         out = np.full(RL_ACT_DIM, np.inf, np.float32)
         if stack.order is None or stack.order.action not in ("GRAB", "TRANSPORT"):
             return out
-        k = _Look(stack)
+        k = Look(stack)
         acts = [a for a in (HELD if k.held else FREE) if mask is None or mask[a]]
         if not k.answer or not acts:
             return out
@@ -205,7 +170,7 @@ class AvoidTeacher:
         j = round((p[1] + HOLD * math.sin(p[2]) - _MY[0]) / 0.02)
         return float(margins[min(max(i, 0), len(_MX) - 1), min(max(j, 0), len(_MY) - 1)])
 
-    def _planned(self, k: _Look, stack):
+    def _planned(self, k: Look, stack):
         old, start = self._plan, None
         if old is not None and old[0] is k.order and old[1] == k.held:
             a, b = (k.cans, old[3]) if k.held else (k.cans - k.cans[k.tc], old[3] - old[3][k.tc])
@@ -220,7 +185,7 @@ class AvoidTeacher:
         self.plans += 1
         return field, margins, self._plan[3]
 
-    def _terrain(self, k: _Look, stack):
+    def _terrain(self, k: Look, stack):
         cost = np.zeros(_X.shape, np.float32)
         for j in range(4):
             if j != k.tc and k.known[j]:
