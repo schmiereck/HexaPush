@@ -164,7 +164,9 @@ def goto(bridge, oh, target: tuple[float, float, float], cfg: GotoConfig = GotoC
     still = 0      # pulses in a row without any measured motion (d12 S1: Pi lost, commands went nowhere)
     best_d, stall = math.hypot(target[0] - pose[0], target[1] - pose[1]), 0
     while moves < max_moves:
-        if not in_bounds(pose[0], pose[1]):
+        # Outside the safe area (e.g. in a corner after a run, vd17b 2026-12-30): turning and walking back in is
+        # allowed; stop only when a pulse took it further away from the target than it ever was.
+        if not in_bounds(pose[0], pose[1]) and math.hypot(target[0] - pose[0], target[1] - pose[1]) > best_d + 0.02:
             reason = "pose_out_of_bounds"
             break
         placed = placed or math.hypot(target[0] - pose[0], target[1] - pose[1]) <= cfg.tol_m

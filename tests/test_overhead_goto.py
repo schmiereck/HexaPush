@@ -135,3 +135,24 @@ def test_goto_gives_up_without_progress_when_asked() -> None:
     assert res["reason"] == "no_progress" and res["moves"] <= 12, res
     w2 = _World(0.0, 0.25, -90.0, seed=2)
     assert goto(w2, w2, (0.0, 0.0, 0.0), sleep=w2.sleep, log=lambda *_: None, stall_moves=10)["ok"]
+
+
+def test_goto_walks_back_from_a_corner() -> None:
+    """vd17b 2026-12-30: after a run the robot stood in the corner beside goal B (0.65, -0.25), outside the safe area.
+    goto refused with pose_out_of_bounds; it should turn and walk back to the middle."""
+    for seed in range(5):
+        w = _World(0.65, -0.25, -53.0, seed=seed)
+        res = goto(w, w, (0.0, 0.0, 180.0), sleep=w.sleep, log=lambda *_: None, stall_moves=10)
+        assert res["ok"], (seed, res)
+
+
+def test_goto_stops_when_it_gets_further_out() -> None:
+    class _Out(_World):
+        def apply_action(self, a):
+            super().apply_action(a)
+            self.x += 0.03           # every pulse slides further towards the rail
+
+    w = _Out(0.65, 0.0, 0.0, seed=1)
+    w.fwd = 0.0
+    res = goto(w, w, (0.0, 0.0, 0.0), sleep=w.sleep, log=lambda *_: None)
+    assert res["reason"] == "pose_out_of_bounds" and res["moves"] <= 3, res
