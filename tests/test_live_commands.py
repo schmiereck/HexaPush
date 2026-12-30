@@ -13,11 +13,31 @@ import pytest
 
 import robot.live_fsm as L
 from robot.planner.contracts import FORWARD, STOP, TURN_LEFT
+from robot.planner.gyro_pose import GyroPose
 
 GOAL_R = 0.32       # measured distance to goal A: just out of reach and never getting closer
 
 
-live_resets = []
+class StandingPose(GyroPose):
+    """Always in front of goal A with the red can in the pusher, until somebody tells it another pose."""
+    start = (-0.43, 0.0, np.pi)
+    told, steps = [], []            # poses from outside or from ORIENT; last action of each frame
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.pose = np.array(self.start)
+        self._cans[0], self._local_can[0], self.can_age[0] = (-0.56, 0.0), True, 0
+
+    def reanchor(self, pose, sigma, cans):
+        self.told.append((tuple(pose), dict(cans)))
+        super().reanchor(pose, sigma, cans)
+
+    def _predict(self):
+        self.steps.append(self._todo)
+        self._todo, self._angle, self._next = (0, 0.0), self._next, None
+
+    def _goal(self, g, seen):
+        return True
 
 
 class Bridge:
@@ -43,24 +63,15 @@ def live(tmp_path, monkeypatch):
     w = {"body.0.weight": np.zeros((128, 36)), "body.0.bias": np.zeros(128), "body.2.weight": np.zeros((128, 128)),
          "body.2.bias": np.zeros(128), "policy.weight": np.zeros((7, 128)), "policy.bias": np.eye(7)[FORWARD]}
     np.savez(tmp_path / "net.npz", **{f"sd__{k}": v.astype(np.float32) for k, v in w.items()})
-    sent = []
-    live_resets.clear()
 
     def call(conn, head, arrays=None):
-        if head["op"] == "hexa_e3a_reset":
-            live_resets.append(head)
-            return {k: head[k] for k in ("pose",) if k in head}, {}
+        assert not head["op"].startswith("hexa_e3a") and "e3a" not in head         # no pose net on the server
         if head["op"] == "hexa_percept":
             pos, vis = np.zeros((1, 6, 2)), np.zeros((1, 6))
             pos[0, 4], vis[0, 4] = (GOAL_R, 0.0), 1.0
             return {}, {"pos": pos, "vis": vis, "dist_cls": np.full((1, 6), GOAL_R)}
         if head["op"] == "hexa_cip":
             return {"thr": 0.5}, {"p": np.array([[0.9, 0.0, 0.0, 0.0]])}
-        if head["op"] == "hexa_e3a_step":
-            sent.append((int(arrays["prev"][0]), float(arrays["cycles"][0])))
-            return {"pose_valid": True}, {
-                "pose_xy_yaw": np.array([-0.43, 0.0, np.pi]), "cov_pose": np.eye(3) * 1e-3,
-                "cans_world_xy": np.array([[-0.56, 0.0]] + [[np.nan] * 2] * 3), "can_age_steps": np.zeros(4)}
         return {}, {}
 
     class Conn:
@@ -71,15 +82,16 @@ def live(tmp_path, monkeypatch):
     monkeypatch.setattr(L, "connect_policy_server", lambda *a: (Conn(), None))
     monkeypatch.setattr(L, "_call", call)
 
-    def run(*extra):
-        sent.clear()
+    def run(*extra, pose=StandingPose):
+        StandingPose.told.clear(), StandingPose.steps.clear()
+        monkeypatch.setattr("robot.planner.gyro_pose.GyroPose", pose)
         out = tmp_path / "cmd"
         monkeypatch.setattr(sys, "argv", [
             "live_fsm.py", "--full-stack", "--commands", "--rl-weights", str(tmp_path / "net.npz"), "--range-head", "cls",
-            "--home-e3a", "h1", "--capture-learned", "--task", "0", "--steps", "14", "--home-steps", "0",
+            "--home-e3a", "vo", "--capture-learned", "--task", "0", "--steps", "14", "--home-steps", "0",
             "--no-gui", "--hold", "0", "--dt", "0", "--head-dt", "0", "--settle", "0", "--out-dir", str(out), *extra])
         L.main()
-        return np.load(next(out.glob("live_fsm_*.npz")), allow_pickle=False), list(sent)
+        return np.load(next(out.glob("live_fsm_*.npz")), allow_pickle=False), list(StandingPose.steps)
     return run
 
 
@@ -104,7 +116,7 @@ def test_standstill_is_reported_to_the_pose_memory(live):
     n = len(cmd["action_id"])
     assert len(still) == len(cmd["cmd_index"]) == len(sent_cmd) == n and still.any()
     for t in range(1, n):
-        assert sent_cmd[t] == ((STOP, 1.0) if still[t] else (int(cmd["action_id"][t - 1]), 1.0))
+        assert sent_cmd[t] == ((STOP, 0.0) if still[t] else (int(cmd["action_id"][t - 1]), 1.0))
     assert int(cmd["cmd_index"][-1]) == 1 and str(cmd["cmd_failed"]) == ""
     assert sum("DONE" in text for _, text in json.loads(str(cmd["cmd_log"]))) == 1      # grabbed, goal never within reach
 
@@ -191,7 +203,7 @@ def test_command_while_running_is_refused(port):
     link.close()
 
 
-def test_pose_from_outside_reaches_the_policy_server(live, port):
+def test_pose_from_outside_reaches_the_pose_memory(live, port):
     def sender():
         wait_for(port, "waiting")
         body = {"commands": ["<RELEASE _ _ _>"], "pose": [0.1, 0.0, 90]}
@@ -207,8 +219,7 @@ def test_pose_from_outside_reaches_the_policy_server(live, port):
     ep, _ = live("--command-port", str(port), "--command-wait", "20")
     done()
     assert str(ep["termination_reason"]) == "expert_done"
-    start, hint = live_resets
-    assert "pose" not in start and hint["pose"] == [0.1, 0.0, 1.0] and len(hint["cov"]) == 3
+    assert StandingPose.told == [((0.1, 0.0, 1.0), {0: (0.2, 0.1)})]
     assert json.loads(str(ep["cmd_follow_ups"]))[0]["cans"] == {"red": [0.2, 0.1]}
 
 
@@ -302,7 +313,6 @@ def test_pose_with_the_gyro_of_the_robot(live, port, monkeypatch, new_software):
             return f"INFO:50 3 40 7.4 | 0:300 | G:0.10,-0.20,20.00 A:0.00,0.10,9.81{tail}"
 
     def call(conn, head, arrays=None, old=L._call):
-        assert not head["op"].startswith("hexa_e3a") and "e3a" not in head         # no pose net on the server
         h, a = old(conn, head, arrays)
         return h, dict(a, vis=np.zeros((1, 6))) if head["op"] == "hexa_percept" else a
     monkeypatch.setattr(L, "_call", call)
@@ -311,18 +321,18 @@ def test_pose_with_the_gyro_of_the_robot(live, port, monkeypatch, new_software):
     args = "--home-e3a", "gyro", "--gyro-still", "0.5"
     if not new_software:
         with pytest.raises(SystemExit, match="Drehwinkel"):
-            live(*args)
+            live(*args, pose=GyroPose)
         return
     from robot.planner.command_link import CommandLink
     told, old = {}, CommandLink.publish
     monkeypatch.setattr(CommandLink, "publish",
                         lambda self, **kw: (told.update({kw["step"]: kw["gyro"]} if "act" in kw else {}), old(self, **kw))[1])
-    ep, sent = live(*args, "--side-steps", "12", "--capture-map", "--cable-twist", "-30",
-                    "--command-port", str(port), "--command-wait", "1")
+    ep, _ = live(*args, "--side-steps", "12", "--capture-map", "--cable-twist", "-30",
+                    "--command-port", str(port), "--command-wait", "1", pose=GyroPose)
     assert len(told) > 5 and all(ep["gyro_angle"][s] == pytest.approx(a) for s, a in told.items())
     assert json.loads(str(ep["cmd_side_steps"])) == [] and int(ep["cmd_map_holds"]) == 0
     n, angle, yaw = len(ep["action_id"]), ep["gyro_angle"], np.unwrap(ep["stack_pose_xy_yaw"][:, 2])
-    assert not sent and len(angle) == n and np.isfinite(angle).all() and len(ep["gyro_log"])
+    assert len(angle) == n and np.isfinite(angle).all() and len(ep["gyro_log"])
     low, high, end = ep["cmd_twist"]                        # -30 at the start plus what the gyro says
     assert end == pytest.approx(-30 + angle[-1] - angle[0], abs=0.1) and low <= -30 <= high
     assert angle[-1] - angle[0] > 5 and np.allclose(np.degrees(yaw - yaw[0]), angle - angle[0], atol=0.1)
@@ -340,12 +350,11 @@ def test_pose_without_a_gyro_follows_the_pictures(live, monkeypatch):
         return np.ascontiguousarray(img[:, 600 + 12 * len(n):1240 + 12 * len(n)]), 0.0
 
     def call(conn, head, arrays=None, old=L._call):
-        assert not head["op"].startswith("hexa_e3a") and "e3a" not in head         # no pose net on the server
         h, a = old(conn, head, arrays)
         return h, dict(a, vis=np.zeros((1, 6))) if head["op"] == "hexa_percept" else a
     monkeypatch.setattr(L, "_call", call)
     monkeypatch.setattr(Bridge, "capture_rgb", capture)
-    ep, _ = live("--home-e3a", "vo")
+    ep, _ = live("--home-e3a", "vo", pose=GyroPose)
     angle, yaw = ep["vo_angle"], np.unwrap(ep["stack_pose_xy_yaw"][:, 2])
     assert str(ep["stack_e3a"]) == "vo" and "gyro_angle" not in ep.files and len(angle) == len(ep["action_id"]) > 5
     assert (np.diff(angle) < -0.5).all() and np.allclose(np.degrees(yaw - yaw[0]), angle - angle[0], atol=0.1)
@@ -370,15 +379,14 @@ def test_bearing_head(live, monkeypatch, server):
     monkeypatch.setattr(Bridge, "robot", Robot(), raising=False)
     monkeypatch.setattr(Bridge, "capture_rgb", lambda self: (time.sleep(0.03), np.full((480, 640, 3), 90, np.uint8))[1:] + (0.0,))
     got = []
-    from robot.planner.gyro_pose import GyroPose
     monkeypatch.setattr(GyroPose, "bearing", lambda self, b, cans=None: got.append((list(b), cans if cans is None else list(cans))))
     args = ["--home-e3a", "gyro", "--gyro-still", "0.5"] + ["--bearing-head", "b1@0"] * (server != "off")
     args += ["--can-bearing", "--rail-pose"] * (server == "cans")
     if server == "old":
         with pytest.raises(SystemExit, match="policy_server"):
-            live(*args)
+            live(*args, pose=GyroPose)
         return
-    ep, _ = live(*args)
+    ep, _ = live(*args, pose=GyroPose)
     if server == "off":
         assert loads == [None] and not got and "percept_bearing" not in ep
         return
@@ -394,14 +402,7 @@ FAR = "<GO _ <in _ _ <field _ _ middle _ _> _> _>"
 @pytest.mark.parametrize("how", ["pose", "nobody", "end", "no link"])
 def test_lost_alarm(live, port, monkeypatch, how):
     """Goal A is measured straight ahead; a pose that looks at goal B from the middle cannot be right."""
-    call = L._call
-
-    def wrong_pose(conn, head, arrays=None):
-        h, a = call(conn, head, arrays)
-        if head["op"] == "hexa_e3a_step" and not any("pose" in r for r in live_resets):
-            a = dict(a, pose_xy_yaw=np.array([0.1, 0.25, -0.35]))
-        return h, a
-    monkeypatch.setattr(L, "_call", wrong_pose)
+    monkeypatch.setattr(StandingPose, "start", (0.1, 0.25, -0.35))
 
     def sender():
         s = wait_for(port, "waiting")

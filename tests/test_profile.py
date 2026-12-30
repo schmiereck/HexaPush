@@ -17,14 +17,7 @@ def test_every_profile_file_is_a_live_fsm_setting():
         p = load(f.stem)
         for k in p["live"]:
             assert f'"--{k.replace("_", "-")}"' in text, k
-        assert set(p["provisional"]) | set(p["needs_gyro"]) <= set(p["live"])
-
-
-def test_h1_switches_off_what_needs_the_gyro():
-    d = live_defaults("robot_v1", "h1")
-    assert d["home_e3a"] == "h1" and d["bearing_head"] is None and d["home_e3a_yaw_var_scale"] == 1.5
-    assert not (d["can_bearing"] or d["wall_map"] or d["rail_pose"])
-    assert d["side_steps"] == 12
+        assert set(p["provisional"]) <= set(p["live"])
 
 
 def test_without_a_gyro_the_pictures_give_the_turn_and_nothing_else_changes():
@@ -37,7 +30,6 @@ def test_label_names_what_a_run_set_differently():
     d = live_defaults("robot_v1")
     assert label("robot_v1", SimpleNamespace(**d)) == "robot_v1"
     assert label("robot_v1", SimpleNamespace(**dict(d, side_steps=0))) == "robot_v1 side_steps=0"
-    assert label("robot_v1", SimpleNamespace(**live_defaults("robot_v1", "h1"))) == "robot_v1/h1"
 
 
 def test_bench_player_of_the_profile():
@@ -50,7 +42,6 @@ def test_values_without_a_switch():
     assert load("robot_v3")["live"] == load("robot_v2")["live"] == load("robot_v1")["live"]
     assert factor("robot_v2", "b1@0") == factor("robot_v3", "b1@0") == 1.27
     assert factor("robot_v2", "b2@0") == factor("robot_v2", None) == factor("robot_v1", "b1@0") == factor(None, "b1@0") == 1.0
-    assert live_defaults("robot_v2", "h1")["bearing_head"] is None          # h1 takes no bearing head, so no factor
     assert [stack_params(p, None)["beside_fails_m"] for p in ("robot_v1", "robot_v2", "robot_v3", None)] == [None, None, 0.105, None]
 
 

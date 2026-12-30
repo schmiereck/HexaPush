@@ -2,7 +2,6 @@
   "name": "robot_v2",
   "about": "robot_v1 + the goal bearing of head b1@0 is corrected while a can is carried (ProveNet wiki/20 section 11, series vd15). Goes away with a new bearing head.",
   "provisional": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
-  "needs_gyro": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
   "goal_bearing_carrying": {"head": "b1@0", "factor": 1.27},
   "live": {
     "full_stack": true,

@@ -204,7 +204,7 @@ def test_expert1_home_face_accepts_ten_degrees():
 
 
 def test_remote_pose_feeds_the_stack():
-    """--home-e3a h1: the policy server's E3aState answer drives the stack; a goal in view counts as a fix."""
+    """The simulator's player h1: the policy server's E3aState answer drives the stack; a goal in view counts as a fix."""
     from robot.planner.e3a_remote import RemotePose
     rp = RemotePose()
     stk = PlannerStack(SingleCanToGoal(task=0), rp, fix_pan_max_deg=7.5)

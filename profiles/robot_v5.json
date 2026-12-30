@@ -2,7 +2,6 @@
   "name": "robot_v5",
   "about": "robot_v4 + a second push net (t2_r2) that drives around marked cans; ppo_e6_s0 drives everything else as before and takes over again after 10 steps without progress or 40 of the second net (robot/planner/avoid_net.py). Accepted in the simulator with and without gyro (ProveNet wiki/20 13.28), six live runs within the forecast (13.30). Standard profile since 2026-12-30.",
   "provisional": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
-  "needs_gyro": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
   "goal_bearing_carrying": {"head": "b1@0", "factor": 1.27},
   "beside_fails_m": 0.105,
   "live": {

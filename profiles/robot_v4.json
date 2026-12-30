@@ -2,7 +2,6 @@
   "name": "robot_v4",
   "about": "robot_v3 + evC@0 as pusher net (evenly spread fovea, threshold per colour from policy_server); its head alone may vote for yellow and green, without the pixel bit. Candidate of NetResearch b1cc54f, confirmed live in vd17 (NetResearch 0ee7bbf).",
   "provisional": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
-  "needs_gyro": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
   "goal_bearing_carrying": {"head": "b1@0", "factor": 1.27},
   "beside_fails_m": 0.105,
   "live": {

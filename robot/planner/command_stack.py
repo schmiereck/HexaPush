@@ -87,7 +87,7 @@ def goal_commands(task: int) -> list[str]:
 class CommandStack:
     def __init__(self, net, commands: list[str], pose_filter, origin: str, allow_small: bool = False,
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
-                 max_regrabs: int = 2, turn_on_deg: float = 0.0, lost_alarm: str | None = None, side_steps: int = 0,
+                 max_regrabs: int = 2, lost_alarm: str | None = None, side_steps: int = 0,
                  capture_map: bool = False, cable_twist: float | None = None, wall_map: bool = False,
                  goal_bearing_carrying: float = 1.0, beside_fails_m: float | None = None):
         if lost_alarm not in (None, "ask", "orient"):
@@ -106,7 +106,6 @@ class CommandStack:
         self.failed: str | None = None
         self.finished = False
         self.stopped = False                # STOP from outside while a command was running
-        self.turn_on = math.radians(turn_on_deg)    # the real robot turns on by this much after the last picture of a turn
         self.regrabs = 0
         self._regrabs_before = 0            # those of earlier sequences do not count against max_regrabs
         self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
@@ -179,7 +178,7 @@ class CommandStack:
 
     def settle(self, pos, vis, pan: float) -> bool:
         """Tell the pose memory about the last step, now that the picture after it is there. True: the robot stood still.
-        observe() does this itself; with the pose memory in the policy server the caller has to ask first (live_fsm)."""
+        observe() does this itself; live_fsm asks first, to write the answer down."""
         if self._walk is None:
             return False
         (a, cycles), self._walk = self._walk, None
@@ -256,7 +255,7 @@ class CommandStack:
                 break
             if self.order.action == "ORIENT" and reason is None:
                 x, y, yaw = self.turn.pose
-                self.pf.reanchor((x, y, wrap(yaw + self.turn_on)), SIGMA, self.turn.cans())
+                self.pf.reanchor((x, y, wrap(yaw)), SIGMA, self.turn.cans())
                 self.alarm.reset()
                 if self._in_pusher > 5:                     # it may have slipped out: better grab again than carry nothing
                     self.held = None

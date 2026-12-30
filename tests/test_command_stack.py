@@ -632,13 +632,6 @@ def test_stop_ends_the_running_command_and_the_outside_goes_on():
     assert w.s.finished and w.s.held is None and w.s.follow_ups[0]["reason"] == "stopped"
 
 
-def test_orient_adds_what_the_robot_turns_on():
-    a, b = Lost([ORIENT], **FLIPPED), Lost([ORIENT], **FLIPPED)
-    b.s.turn_on = math.radians(7)
-    a.run(), b.run()
-    assert math.degrees(math.remainder(b.b.pose[2] - a.b.pose[2], math.tau)) == pytest.approx(7, abs=0.01)
-
-
 # -- the robot notices that its pose cannot be right -----------------------------------------------------------------------
 
 def frame(pose, seen=()):

@@ -2,7 +2,7 @@
 
 Pro Schritt:
     Kamerabild -> Retina (fovea 48x48, periph 16x16) -> SafetyTrackerV2 (safety_bits)
-    -> NetResearch policy_server (hexa_percept: Dosen und Tore, hexa_cip: Dose im Schieber) -> eigene Pose (Gyro oder h1)
+    -> NetResearch policy_server (hexa_percept: Dosen und Tore, hexa_cip: Dose im Schieber) -> eigene Pose (Drehung vom Gyro oder aus den Bildern)
     -> CommandStack: laufender Befehl, RL-Netz -> apply_safety_shield_v1 (E0) -> Roboter.
 Lauf-/Drehaktionen werden `--hold` s (ein voller Gangzyklus auf dem RaspClaws, Move.py: 60 Teilschritte >= 10 ms) gehalten,
 bevor neu entschieden wird; ein Wechsel nach 0,2 s bricht den Zyklus ab, dann hebt der Roboter nur die Beine.
@@ -113,7 +113,6 @@ def _call(conn: Any, head: dict[str, Any], arrays: dict[str, np.ndarray] | None 
     return h, a
 
 
-TURN_ON_DEG = 7.0   # after the last picture of ORIENT the gait finishes its step (3 runs 2026-12-23: 6.7, 8.1, 6.9 deg)
 def connect_policy_server(port: int, start: bool, wait_sec: float = 90.0) -> tuple[Any, subprocess.Popen | None]:
     proc = None
     if start:
@@ -223,13 +222,12 @@ def main() -> None:
     ap.add_argument("--stack-look-head", action="store_true",
                     help="Kopfschwenk-Blicke (Compass look_head=True + kurze "
                          "Mittel-Schiebe-Blicke im Experten; fuer Kamerarahmen-Encoder ab v18c + E3aH)")
-    ap.add_argument("--home-e3a", choices=["h1", "gyro", "vo"], default="gyro",
+    ap.add_argument("--home-e3a", choices=["gyro", "vo"], default="gyro",
                     help="Posequelle; "
                          "gyro = Drehung vom Gyro des Roboters + gesehene Tore (planner/gyro_pose.py, braucht "
-                         "Adeept_RaspClaws ab FT55, Heimstart wie h1, schreibt gyro_log mit); "
-                         "vo = dasselbe ohne Gyro: Drehung aus den Kamerabildern (robot/turn_vo.py), noch nie live gefahren; "
-                         "h1 = NetResearch E3aH1/H2 im policy_server (faellt weg, sobald vo live bestaetigt ist; Heimstart: Roboter steht in der "
-                         "Mitte mit Blick +x bei geraden, -x bei ungeraden Aufgaben; h1 fuer --encoder v17t)")
+                         "Adeept_RaspClaws ab FT55, schreibt gyro_log mit); "
+                         "vo = dasselbe ohne Gyro: Drehung aus den Kamerabildern (robot/turn_vo.py). "
+                         "Heimstart: Roboter steht in der Mitte mit Blick +x bei geraden, -x bei ungeraden Aufgaben")
     ap.add_argument("--side-steps", type=int, default=0,
                     help="--commands: steht die Dose laut eigener Pose noch neben der Torplatte, so viele Schritte weiterschieben, "
                          "bevor TRANSPORT fertig ist (Simulator: 12); 0 = aus, sinnvoll mit --home-e3a gyro")
@@ -250,10 +248,6 @@ def main() -> None:
     ap.add_argument("--bearing-head", default=None, metavar="b1@0",
                     help="--home-e3a gyro: Richtung der Tore aus dem eigenen Richtungskopf von NetResearch statt aus dem "
                          "Positionskopf (hexa_load bearing); None = aus")
-    ap.add_argument("--home-e3a-weights", default=None,
-                    help="--home-e3a h1: optionaler Pfad auf E3aH1/H2-Gewichte (.pt) fuer hexa_load e3a_weights")
-    ap.add_argument("--home-e3a-yaw-var-scale", type=float, default=None,
-                    help="--home-e3a h1: optionaler Gier-Varianzfaktor fuer hexa_load e3a_yaw_var_scale (None = Server-Standard)")
     ap.add_argument("--rl-weights", default=None,
                     help="--full-stack: Pfad zu trainiertem RL-Push-Skill (.pt, obs_v1); ersetzt E3b_push+E2+E1 ueber E0")
     ap.add_argument("--commands", action="store_true",
@@ -300,8 +294,6 @@ def main() -> None:
         ap.error("--rail-pose braucht --can-bearing")
     if args.can_bearing and not args.bearing_head:
         ap.error("--can-bearing braucht --bearing-head")
-    if args.bearing_head and args.home_e3a == "h1":
-        ap.error("--bearing-head braucht --home-e3a gyro oder vo")
     if args.home_e3a == "vo" and turn_vo.cv2 is None:
         ap.error("--home-e3a vo braucht OpenCV")
     phase = "capture"
@@ -309,21 +301,9 @@ def main() -> None:
     vote = CaptureVote(capture_params(vars(args)))
 
     conn, srv = connect_policy_server(args.port, args.start_server)
-    e3a_opts = {}
-    server_e3a = args.home_e3a == "h1"
-    if server_e3a:
-        e3a_opts["e3a"] = args.home_e3a
-        if args.home_e3a_weights:
-            e3a_opts["e3a_weights"] = args.home_e3a_weights
-        if args.home_e3a_yaw_var_scale is not None:
-            e3a_opts["e3a_yaw_var_scale"] = float(args.home_e3a_yaw_var_scale)
-    if args.bearing_head:
-        e3a_opts["bearing"] = args.bearing_head
     _call(conn, {"op": "hexa_load", "encoder": args.encoder, "mem": None,
-                 "cip_encoder": args.cip_encoder, **e3a_opts})
+                 "cip_encoder": args.cip_encoder, **({"bearing": args.bearing_head} if args.bearing_head else {})})
     yaw_start = 0.0 if args.task % 2 == 0 else math.pi      # home start: facing +x (goal B) for target goal A tasks, -x else
-    if server_e3a:                                          # (NetResearch yaw0)
-        _call(conn, {"op": "hexa_e3a_reset", "yaw0": yaw_start})
     range_key = {"cls": "dist_cls", "geo": "dist_geo"}[args.range_head]
     learned_thr: np.ndarray | None = None                  # [4] per can colour
     learned_ps: list[np.ndarray] = []
@@ -338,12 +318,8 @@ def main() -> None:
     memory = ObjectMemory() if args.target_memory else None
     link = None
     fix_pan = float(args.stack_fix_pan) if args.stack_fix_pan is not None else (65.0 if args.stack_look_head else 7.5)
-    if args.home_e3a != "h1":
-        from robot.planner.gyro_pose import GyroPose
-        pose_src = GyroPose(pan_max=fix_pan, yaw0=yaw_start, rail_pose=bool(args.rail_pose))
-    else:
-        from robot.planner.e3a_remote import RemotePose
-        pose_src = RemotePose(pan_max=fix_pan)
+    from robot.planner.gyro_pose import GyroPose
+    pose_src = GyroPose(pan_max=fix_pan, yaw0=yaw_start, rail_pose=bool(args.rail_pose))
     from robot.planner.command_stack import CommandStack, goal_commands
     from robot.planner.rl_push import OBS_V2_DIM, load_rl_checkpoint
     rl_net, rl_meta = load_rl_checkpoint(args.rl_weights)
@@ -351,7 +327,6 @@ def main() -> None:
         rl_net, args.command or goal_commands(args.task), pose_src,
         origin="llm" if args.command else "planner", fix_pan_max_deg=fix_pan,
         look_head=bool(args.stack_look_head), release_steps=int(args.release_steps),
-        turn_on_deg=TURN_ON_DEG if args.home_e3a == "h1" else 0.0,          # gyro and pictures see that turn themselves
         lost_alarm=None if args.lost_alarm is None else "ask" if args.command_port else "orient",
         side_steps=int(args.side_steps), capture_map=bool(args.capture_map),
         cable_twist=args.cable_twist, wall_map=bool(args.wall_map),
@@ -468,17 +443,7 @@ def main() -> None:
                 pc_bears.append(np.stack([a_pc["bear_deg"][0], a_pc["bear_sd_deg"][0]]).astype(np.float32))
                 stack.pf.bearing(pc_bears[-1][0, 4:6], pc_bears[-1][0, :4] if args.can_bearing else None)
             pc_dists.append(pc_dist)
-            prev_e3a, cyc_e3a = (prev_exec if step > 0 else 13), prev_cyc
             cmd_still.append(stack.settle(pc_pos, pc_vis, pan_deg))
-            if cmd_still[-1]:       # pushes against the board: the pose memory must not count this step
-                prev_e3a, cyc_e3a = ACTION_STOP, 1.0
-            if getattr(stack.pf, "pending", None) is not None:      # new pose from ORIENT or from outside
-                p_new, s_new = stack.pf.pending
-                h_new = _call(conn, {"op": "hexa_e3a_reset", "yaw0": float(p_new[2]), "pose": p_new.tolist(),
-                                     "cov": s_new.tolist()})[0]
-                if "pose" not in h_new:
-                    raise RuntimeError("policy_server zu alt: hexa_e3a_reset kennt keine Pose")
-                stack.pf.pending = None
             if args.home_e3a == "gyro":
                 gyro_angle.append(gyro.angle(step_t0 - t0 - 0.1))        # 0.1 s: fits the overhead camera best (vg3)
                 stack.pf.gyro(gyro_angle[-1])
@@ -487,12 +452,6 @@ def main() -> None:
             if watch.leads:
                 vo_angle.append(watch.angle)
                 stack.pf.gyro(watch.angle, watch.turn_sd)
-            if server_e3a:
-                h_e3a, a_e3a = _call(conn, {"op": "hexa_e3a_step"},
-                                     {"fov": arrs["fov"], "per": arrs["per"], "head": arrs["head"],
-                                      "prev": np.array([prev_e3a], np.int64),
-                                      "cycles": np.array([cyc_e3a], np.float32)})
-                stack.pf.update(h_e3a, a_e3a)
             seen = stack.observe(pc_pos, pc_vis, pan_deg, tilt_deg)
             if args.wall_map:
                 wall_picture.append(bool((sb >> BIT_WALL_NEAR) & 1))

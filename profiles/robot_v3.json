@@ -2,7 +2,6 @@
   "name": "robot_v3",
   "about": "robot_v2 + a can that still lies beside the board after the side steps is FAILED unreachable, not DONE (ProveNet wiki/20 section 11, series vd16).",
   "provisional": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
-  "needs_gyro": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
   "goal_bearing_carrying": {"head": "b1@0", "factor": 1.27},
   "beside_fails_m": 0.105,
   "live": {

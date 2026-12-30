@@ -10,7 +10,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(r"C:\Users\thomas\OneDrive\Dokumente\#Projekte\NetResearch\data\hexapush")      # networks (not in git)
-H1 = {"home_e3a_weights": "e3a_h8all_v18c@1_s1.pt", "home_e3a_yaw_var_scale": 1.5}           # comparison without gyro
 
 
 def load(name: str) -> dict:
@@ -21,16 +20,12 @@ def load(name: str) -> dict:
 
 
 def live_defaults(name: str, home_e3a: str | None = None) -> dict:
-    """Defaults for live_fsm's parser. "vo" is the same robot with the turn from the pictures; with h1 everything that needs GyroPose is off."""
+    """Defaults for live_fsm's parser. "vo" is the same robot with the turn from the pictures."""
     p = load(name)
     d = dict(p["live"])
     d["rl_weights"] = str(DATA / d["rl_weights"])
-    if home_e3a not in (None, d["home_e3a"]):
+    if home_e3a is not None:
         d["home_e3a"] = home_e3a
-        if home_e3a == "h1":
-            for k in p["needs_gyro"]:
-                d[k] = None if isinstance(d[k], str) else False
-            d.update(H1, home_e3a_weights=str(DATA / H1["home_e3a_weights"]))
     return d
 
 

@@ -2,7 +2,6 @@
   "name": "robot_v1",
   "about": "The settings of series vd14 (ProveNet wiki/20 section 11), read by robot/live_fsm.py, bench/sim_obstacle.py and the start script.",
   "provisional": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
-  "needs_gyro": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
   "live": {
     "full_stack": true,
     "commands": true,
