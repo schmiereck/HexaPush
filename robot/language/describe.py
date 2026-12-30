@@ -90,7 +90,8 @@ def receive(text: str, w: WorldState, origin: str, next_text: str | None = None,
             allow_small: bool = False) -> tuple[Order | None, list[str]]:
     """One command in, (order, reports) out. Malformed sentences still raise GrammarError / MeaningError.
 
-    RUNNING names the chosen can; an ambiguous command yields one report per candidate."""
+    RUNNING names the chosen can; an ambiguous command yields one report per candidate. A can to be avoided that is not on the
+    map is reported in a second line, as a question: <RUNNING not_found <IS <can yellow ..> ?>>."""
     try:
         o = resolve(text, w, origin, next_text, allow_small)
     except Refusal as e:
@@ -98,7 +99,12 @@ def receive(text: str, w: WorldState, origin: str, next_text: str | None = None,
     if o.action in ("STOP", "ORIENT"):
         return o, [report("RUNNING")]
     t = can_thing(o.can, w.cans[o.can]) if o.can is not None and o.can in w.cans else body_thing("robot", w.pose)
-    return o, [report("RUNNING", "_", statement(t, w))]
+    out = [report("RUNNING", "_", statement(t, w))]
+    if o.avoid_unseen:
+        target = {k: "?" for k in fill("predicate") if k.startswith("target.")}
+        out.append(report("RUNNING", "not_found", fill("predicate", predicate="IS", object__class="can",
+                                                       object__color=CAN_COLORS[o.avoid[0]]) | target))
+    return o, out
 
 
 def answer(question: str, w: WorldState) -> list[str]:

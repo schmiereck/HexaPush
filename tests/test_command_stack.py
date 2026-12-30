@@ -831,3 +831,31 @@ def test_the_search_for_a_can_to_be_avoided_goes_all_the_way_round_too():
     c = ["<GRAB <can red _ _ _ _> _ <can blue _ _ _>>", "<TRANSPORT _ <in_front_of near _ <goal _ A _ _ _> _> <can blue _ _ _>>"]
     w, _ = looking(c, n=30, cable_twist=0.0)
     assert w.actions == [TURN_LEFT] * 30 and w.s.wound > 360 and w.s.ref_search_steps == 0
+
+
+MARKED = ["<GRAB <can red _ _ _ _> _ <can blue _ _ _>>", "<TRANSPORT _ <in_front_of near _ <goal _ A _ _ _> _> <can blue _ _ _>>"]
+WHERE_IS_BLUE = "<RUNNING not_found <IS <can blue _ _ _ _> ?>>"
+
+
+def test_a_can_to_be_avoided_that_is_nowhere_to_be_seen_stops_nothing():
+    """Live 1798624255: twice FAILED not_found with the target can in the gripper, only because the marked one was off the map."""
+    w, phases = looking(MARKED, n=34)
+    assert phases[:30] == ["search"] * 30 and "search" not in phases[30:]
+    assert w.s.failed is None and w.s.order.action == "GRAB" and w.s.order.avoid == (2,)
+    assert [r for _, r in w.s.log].count(WHERE_IS_BLUE) == 1
+
+
+def test_the_search_ends_as_soon_as_the_can_to_be_avoided_turns_up():
+    w, phases = looking(MARKED, sees=(8, 2, (-0.3, 0.1)))
+    assert phases[:8] == ["search"] * 8 and "search" not in phases[8:]
+    assert w.s.order.avoid == (2,) and not w.s.order.avoid_unseen and WHERE_IS_BLUE not in [r for _, r in w.s.log]
+
+
+def test_with_a_can_in_the_gripper_it_drives_on_at_once_without_the_marked_one():
+    w = World(MARKED[:1], cans={0: (0.35, 0.05)}).run()
+    assert w.s.held == 0 and w.s.failed is None
+    w.s.follow_up(MARKED[1:], "planner")
+    before = w.s.search_steps
+    w.run(3)
+    assert w.s.failed is None and w.s.order.action == "TRANSPORT" and w.s.order.avoid == (2,) and w.s.search_steps == before
+    assert WHERE_IS_BLUE in [r for _, r in w.s.log]

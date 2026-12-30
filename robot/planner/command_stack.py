@@ -18,7 +18,9 @@ Steps are told to the pose memory one frame later: only then the picture shows w
 A silent pusher head proves nothing (live recall 0.06..0.55 while the can was in the pusher, 2026-12-23).
 
 The small sender in here only repeats whole commands: after `lost` it goes back to the GRAB of that can, at most
-max_regrabs times. It never inserts small-step commands (wiki/20 §5 rule 2). `avoid` is resolved but no skill uses it yet.
+max_regrabs times. It never inserts small-step commands (wiki/20 §5 rule 2).
+`avoid` is used by robot_v5 (avoid_net.py). A can to be avoided that is not on the map stops nothing: before GRAB the robot looks
+around for it for at most SEARCH_STEPS, then it drives and says so in the log.
 
 Small-step commands must not rebuild what GRAB and TRANSPORT are supposed to learn (user 2026-12-23). They are therefore
 free once no GRAB or TRANSPORT follows, e.g. FACE after the way home. Before that only a human may give them, and the run
@@ -458,8 +460,9 @@ class CommandStack:
             if not self.follow_ups:
                 raise
             o, reports = None, [report("FAILED", "not_allowed")]    # sense changed since follow_up() checked it
-        if o is None and "FAILED not_found" in reports[0] and self.held is None and self.steps < SEARCH_STEPS:
-            self.steps += 1                                 # look around first, then give up
+        missing = "FAILED not_found" in reports[0] if o is None else o.avoid_unseen
+        if missing and self.held is None and self.steps < SEARCH_STEPS:
+            self.steps += 1                                 # look around first, then give up; or start without the can to be avoided
             return self._look_around(st, cs)
         if o is not None and o.action == "ORIENT" and not hasattr(self.pf, "reanchor"):
             o, reports = None, [report("FAILED", "precondition")]       # this pose memory cannot be set

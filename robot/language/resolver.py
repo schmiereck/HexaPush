@@ -53,6 +53,7 @@ class Order:
     target_yaw: float | None = None
     tol_m: float = 0.0                  # how far the subject may be off target_xy with the goal still true
     avoid: tuple[int, ...] = ()
+    avoid_unseen: bool = False          # the can to be avoided is not on the map: no reason to refuse, it may turn up on the way
     hint_xy: XY | None = None           # GRAB only: where the can goes next
     small: bool = False                 # small-step command (wiki/20 §5): a run with one counts as assisted
     goal: Goal | None = None
@@ -239,13 +240,19 @@ def resolve(command: str | dict, w: WorldState, origin: str, next_command: str |
         return Order(**base)
     if small and origin != "human" and not allow_small:
         raise Refusal("not_allowed", f"{act}: small-step commands are for humans only")
-    avoid = ()
+    avoid, unseen = (), False
     if given(v, "avoid"):
-        t = find(v, "avoid.", w)
-        if t.can is None:
-            raise MeaningError("only cans can be avoided")
-        avoid = (t.can,)
-    base["avoid"] = avoid
+        try:
+            t = find(v, "avoid.", w)
+        except Refusal as e:                                    # delivering comes before sparing a can (user 2026-12-30)
+            if e.reason != "not_found" or v["avoid.class"] != "can" or v["avoid.color"] == "_":
+                raise
+            avoid, unseen = (CAN_COLORS.index(v["avoid.color"]),), True
+        else:
+            if t.can is None:
+                raise MeaningError("only cans can be avoided")
+            avoid = (t.can,)
+    base.update(avoid=avoid, avoid_unseen=unseen)
 
     if act == "GRAB":
         if w.carried is not None:

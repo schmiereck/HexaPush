@@ -372,3 +372,15 @@ def test_world_from_e3a_with_the_real_contracts():
 def test_slot_order_is_the_interface():
     names = slots(BLOCKS["action"])
     assert names[0] == "action" and names[14] == "target.relation" and names[35] == "avoid.class" and len(names) == 40
+
+
+def test_a_can_to_be_avoided_that_is_not_on_the_map_is_reported_not_refused():
+    w = WorldState(pose=(0.0, 0.0, 0.0), cans={0: (0.4, 0.0)})
+    o, reports = receive("<GRAB <can red _ _ _ _> _ <can blue _ _ _>>", w, "llm")
+    assert o.can == 0 and o.avoid == (2,) and o.avoid_unseen and reports[1:] == ["<RUNNING not_found <IS <can blue _ _ _ _> ?>>"]
+    parse(reports[1])
+    w.cans[2] = (0.0, 0.3)
+    o, reports = receive("<GRAB <can red _ _ _ _> _ <can blue _ _ _>>", w, "llm")
+    assert o.avoid == (2,) and not o.avoid_unseen and len(reports) == 1
+    del w.cans[0]                                           # the can to be grabbed is still needed
+    assert receive("<GRAB <can red _ _ _ _> _ <can blue _ _ _>>", w, "llm") == (None, ["<FAILED not_found _>"])
