@@ -14,6 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from robot.language.world import world_from_e3a
+from robot.target_memory import HFOV
 
 TABLE_X = 0.75
 TABLE_Y = 0.40
@@ -54,9 +55,11 @@ class MapSnapshot:
     target_xy: tuple[float, float] | None = None
     target_tol_m: float | None = None
     avoid_cans: tuple[int, ...] = ()
+    order_action: str = ""
     order_label: str = ""
     phase_label: str = ""
     active_net: str = ""
+    net_active: bool = False
     avoid_active: bool = False
     avoid_steps: int = 0
     no_progress: int = 0
@@ -84,7 +87,8 @@ def snapshot_from_stack(
     cans_xy = np.full((4, 2), np.nan, dtype=float)
     can_known = np.zeros(4, dtype=bool)
     can_age = np.asarray(getattr(pf, "can_age", np.full(4, 10**6)), dtype=int).reshape(4).copy()
-    held_can: int | None = getattr(stack, "held", None)
+    has_stack_held = hasattr(stack, "held")
+    held_can: int | None = getattr(stack, "held", None) if has_stack_held else None
     if held_can is not None:
         held_can = int(held_can)
 
@@ -106,7 +110,7 @@ def snapshot_from_stack(
         for k, xy in ws.cans.items():
             cans_xy[k] = xy
             can_known[k] = True
-        if ws.carried is not None:
+        if not has_stack_held and ws.carried is not None:
             held_can = int(ws.carried)
         can_age = np.asarray(st.can_age_steps, dtype=int).reshape(4).copy()
         head_pan_deg = float(ws.head_pan_deg)
@@ -118,42 +122,42 @@ def snapshot_from_stack(
     target_xy: tuple[float, float] | None = None
     target_tol_m: float | None = None
     avoid_cans: tuple[int, ...] = ()
+    order_action = ""
     order_label = ""
     phase_label = ""
     active_net = ""
+    net_active = False
     avoid_active = False
     avoid_steps = 0
     no_progress = int(getattr(stack, "no_progress_steps", 0))
 
-    expert = getattr(stack, "expert", None)
-    if expert is not None and hasattr(expert, "tc"):
-        tc_val = getattr(expert, "tc", None)
-        if tc_val is not None and 0 <= int(tc_val) < 4:
-            target_can = int(tc_val)
+    has_order_attr = hasattr(stack, "order")
+    order = getattr(stack, "order", None)
+    if not has_order_attr:
+        expert = getattr(stack, "expert", None)
+        if expert is not None and hasattr(expert, "tc"):
+            tc_val = getattr(expert, "tc", None)
+            if tc_val is not None and 0 <= int(tc_val) < 4:
+                target_can = int(tc_val)
 
     last = getattr(stack, "last", None)
     if last is not None and len(last) >= 1 and last[0] is not None:
         phase_label = str(getattr(last[0], "phase_tag", "") or "")
-        wp = getattr(last[0], "waypoint", None)
-        if wp is not None and np.isfinite(wp).all() and not np.allclose(wp, 0.0):
-            target_xy = (float(wp[0]), float(wp[1]))
 
-    order = getattr(stack, "order", None)
     if order is not None:
-        act = str(getattr(order, "action", "") or "")
+        order_action = str(getattr(order, "action", "") or "")
         if getattr(order, "can", None) is not None:
             target_can = int(order.can)
         avoid_cans = tuple(int(k) for k in (getattr(order, "avoid", ()) or ()) if 0 <= int(k) < 4)
-        order_label = act
-        if target_can is not None and act in ("GRAB", "TRANSPORT"):
-            order_label = f"{act} {CAN_LETTERS[target_can]}"
+        order_label = order_action
+        if target_can is not None and order_action in ("GRAB", "TRANSPORT"):
+            order_label = f"{order_action} {CAN_LETTERS[target_can]}"
         if avoid_cans:
             order_label += " !" + "".join(CAN_LETTERS[k] for k in avoid_cans)
         txy = getattr(order, "target_xy", None)
         if txy is not None:
             target_xy = (float(txy[0]), float(txy[1]))
             # If CommandStack has dynamic target resolution (anchored to moved cans), prefer it without mutating state.
-            now = getattr(stack, "_now", None)
             if now is not None and hasattr(stack, "_target_now"):
                 try:
                     t_now = stack._target_now(now[0])
@@ -165,15 +169,21 @@ def snapshot_from_stack(
         if tol is not None and math.isfinite(float(tol)) and float(tol) > 0:
             target_tol_m = float(tol)
 
-    # Check TwoNets state on CommandStack.rl.net if present.
+    # Check active controller: only report a push net when CommandStack._last_net is True (otherwise "Skript").
     rl = getattr(stack, "rl", None)
     net = getattr(rl, "net", None) if rl is not None else getattr(stack, "net", None)
     if net is not None:
-        if hasattr(net, "avoid_steps") and hasattr(net, "_last"):
-            avoid_steps = int(getattr(net, "avoid_steps", 0))
+        avoid_steps = int(getattr(net, "avoid_steps", 0)) if hasattr(net, "avoid_steps") else 0
+        if hasattr(stack, "_last_net") and not bool(getattr(stack, "_last_net", False)):
+            active_net = "Skript"
+            net_active = False
+            avoid_active = False
+        elif hasattr(net, "avoid_steps") and hasattr(net, "_last"):
+            net_active = True
             avoid_active = bool(getattr(net, "_last", False))
             active_net = "t2_r2 (AVOID)" if avoid_active else "ppo_e6_s0"
         else:
+            net_active = True
             active_net = type(net).__name__
 
     return MapSnapshot(
@@ -189,9 +199,11 @@ def snapshot_from_stack(
         target_xy=target_xy,
         target_tol_m=target_tol_m,
         avoid_cans=avoid_cans,
+        order_action=order_action,
         order_label=order_label,
         phase_label=phase_label,
         active_net=active_net,
+        net_active=net_active,
         avoid_active=avoid_active,
         avoid_steps=avoid_steps,
         no_progress=no_progress,
@@ -299,11 +311,11 @@ def render_map(
         draw.text((px_cursor + 6, py_pill + 3), pill, fill=(255, 255, 255), font=f_small)
         px_cursor += pw + 8
     if snap.active_net:
-        pill_bg = (212, 114, 24) if snap.avoid_active else (44, 96, 152)
+        pill_bg = (212, 114, 24) if snap.avoid_active else ((44, 96, 152) if snap.net_active else (74, 82, 96))
         pill = snap.active_net
-        if snap.avoid_steps > 0:
+        if snap.net_active and snap.avoid_steps > 0:
             pill += f" [{snap.avoid_steps}]"
-        pw = max(84, len(pill) * 7 + 12)
+        pw = max(72, len(pill) * 7 + 12)
         draw.rounded_rectangle((px_cursor, py_pill, px_cursor + pw, py_pill + 18), radius=4, fill=pill_bg)
         draw.text((px_cursor + 6, py_pill + 3), pill, fill=(255, 255, 255), font=f_small)
         px_cursor += pw + 8
@@ -362,7 +374,12 @@ def render_map(
             tr = max(4.0, snap.target_tol_m * scale)
             draw.ellipse((tp[0] - tr, tp[1] - tr, tp[0] + tr, tp[1] + tr), fill=(52, 152, 219, 32), outline=(42, 118, 184, 190), width=1)
         start_pt = rp
-        if snap.target_can is not None and snap.can_known[snap.target_can] and np.isfinite(snap.cans_xy[snap.target_can]).all():
+        if (
+            snap.order_action == "TRANSPORT"
+            and snap.target_can is not None
+            and snap.can_known[snap.target_can]
+            and np.isfinite(snap.cans_xy[snap.target_can]).all()
+        ):
             start_pt = to_px(*snap.cans_xy[snap.target_can])
         _dashed_line(draw, start_pt, tp, fill=(46, 112, 178, 180), width=2)
         draw.line((tp[0] - 6, tp[1], tp[0] + 6, tp[1]), fill=(28, 92, 165), width=2)
@@ -404,10 +421,10 @@ def render_map(
         if pts1:
             draw.polygon(pts1, fill=(52, 152, 219, 44), outline=(36, 118, 184, 175))
 
-    # Camera FOV cone (+-28 deg around yaw + head_pan)
+    # Camera FOV cone (+-HFOV/2 = +-26.5 deg around yaw + head_pan)
     fov_len = 0.42
     cam_yaw = ryaw + math.radians(snap.head_pan_deg)
-    fov_half = math.radians(28.0)
+    fov_half = math.radians(0.5 * HFOV)
     fov_poly = [rp]
     for frac in np.linspace(-1.0, 1.0, 9):
         ang = cam_yaw + frac * fov_half

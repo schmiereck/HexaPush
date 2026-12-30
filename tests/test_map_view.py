@@ -68,3 +68,66 @@ def test_snapshot_from_command_stack_with_two_nets_and_avoid():
     dt_ms = (time.perf_counter() - t0) * 1000.0
     assert img.shape == (480, 520, 3)
     assert dt_ms < 250.0  # first call incl. font load; cached calls are a few ms
+
+
+def test_script_badge_when_last_net_false():
+    """Review point 1: show 'Skript' (not stale e6 / orange t2_r2) when CommandStack._last_net is False."""
+    pf = GyroPose(pan_max=65.0, yaw0=0.0)
+    pf.reanchor((0.0, 0.0, 0.0), (0.04, 0.04, math.radians(4.0)), {0: (0.25, 0.05)})
+    net = TwoNets(_DummyNet(36), _DummyNet(46))
+    stack = CommandStack(net, ["<GO _ <in _ _ <field _ _ middle _ _> _> _>"], pf, origin="planner")
+    # Simulate stale TwoNets state from an earlier avoid command
+    stack.rl.net._last = True
+    stack.rl.net.avoid_steps = 18
+    pos = np.zeros((6, 2), dtype=float)
+    pos[0] = (0.25, 0.05)
+    vis = np.array([0.95, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=float)
+    stack.observe(pos, vis, pan=0.0, tilt=0.0)
+    stack.decide(0.0, CaptureState(pixel_target_in_pusher=False, pixel_any_in_pusher=False), 0)
+    assert stack._last_net is False
+
+    snap = snapshot_from_stack(stack, head_pan_deg=0.0)
+    assert snap.active_net == "Skript"
+    assert snap.net_active is False
+    assert snap.avoid_active is False
+    assert render_map(snap, 520, 480).shape == (480, 520, 3)
+
+
+def test_go_order_has_no_target_can_and_starts_line_from_robot():
+    """Review point 2: GO has order.can=None so expert.tc must not leak into target_can or start the target line."""
+    pf = GyroPose(pan_max=65.0, yaw0=0.0)
+    pf.reanchor((-0.40, 0.0, 0.0), (0.04, 0.04, math.radians(4.0)), {2: (0.60, 0.05)})
+    net = TwoNets(_DummyNet(36), _DummyNet(46))
+    stack = CommandStack(net, ["<GO _ <in _ _ <field _ _ middle _ _> _> _>"], pf, origin="planner")
+    stack.expert.tc = 2  # stale tc from previous command
+    pos = np.zeros((6, 2), dtype=float)
+    vis = np.zeros(6, dtype=float)
+    stack.observe(pos, vis, pan=0.0, tilt=0.0)
+    stack.decide(0.0, CaptureState(pixel_target_in_pusher=False, pixel_any_in_pusher=False), 0)
+
+    snap = snapshot_from_stack(stack, head_pan_deg=0.0)
+    assert snap.order_action == "GO"
+    assert snap.target_can is None
+    assert snap.target_xy is not None
+    assert render_map(snap, 520, 480).shape == (480, 520, 3)
+
+
+def test_held_can_respects_stack_held_over_raw_pusher_sighting():
+    """Review point 3: CommandStack.held is authoritative over raw pixel_target_in_pusher during GRAB."""
+    pf = GyroPose(pan_max=65.0, yaw0=0.0)
+    pf.reanchor((0.0, 0.0, 0.0), (0.04, 0.04, math.radians(4.0)), {0: (0.20, 0.0)})
+    net = TwoNets(_DummyNet(36), _DummyNet(46))
+    stack = CommandStack(net, ["<GRAB <can red _ _ _ _> _ _>"], pf, origin="planner")
+    pos = np.zeros((6, 2), dtype=float)
+    pos[0] = (0.20, 0.0)
+    vis = np.array([0.95, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=float)
+    stack.observe(pos, vis, pan=0.0, tilt=0.0)
+    # Single pusher sighting while stack.held is still None
+    stack.decide(0.0, CaptureState(pixel_target_in_pusher=True, pixel_any_in_pusher=True), 0)
+    stack.held = None
+
+    snap = snapshot_from_stack(stack, head_pan_deg=0.0)
+    assert snap.held_can is None
+    stack.held = 0
+    snap2 = snapshot_from_stack(stack, head_pan_deg=0.0)
+    assert snap2.held_can == 0
