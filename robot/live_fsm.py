@@ -43,6 +43,7 @@ from robot.episode_io import EpisodeRecorder
 from robot.planner.contracts import CaptureState
 from robot.target_memory import MOTION_TRAIN, ObjectMemory, code_h0 as code_h0_local, code_v0 as code_v0_local, with_range
 from robot.capture import CaptureVote, head_thresholds
+from robot.map_view import render_map_bgr, snapshot_from_stack
 from robot import turn_vo
 from robot.picture_watch import PictureWatch
 from robot.profile import capture_params, label as profile_label, live_defaults, stack_params
@@ -566,7 +567,12 @@ def main() -> None:
             print(" | ".join(lines), flush=True)
             hud = None
             try:
-                hud = _hud_frame(rgb, lines)
+                cam_hud = _hud_frame(rgb, lines)
+                try:
+                    map_bgr = render_map_bgr(snapshot_from_stack(stack, head_pan_deg=pan_deg), width=520, height=cam_hud.shape[0])
+                except Exception:
+                    map_bgr = np.full((cam_hud.shape[0], 520, 3), 24, dtype=np.uint8)
+                hud = np.concatenate([cam_hud, map_bgr], axis=1)
                 frames_bgr.append(hud)
             except Exception:
                 pass
@@ -808,7 +814,8 @@ def main() -> None:
             import cv2
 
             mp4 = npz_path.with_suffix(".mp4")
-            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), 2.0, (640, 480))
+            h_f, w_f = frames_bgr[0].shape[:2]
+            vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), 2.0, (w_f, h_f))
             for f in frames_bgr:
                 vw.write(f)
             vw.release()

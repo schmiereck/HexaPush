@@ -156,6 +156,7 @@ class SimViewApp:
         self.env_preset = tk.StringVar(value=a.env_preset)
         self.animate = tk.BooleanVar(value=not a.no_animate)
         self.follow_robot = tk.BooleanVar(value=False)
+        self.show_gt_map = tk.BooleanVar(value=True)
         self.expert_kind = tk.StringVar(value="goal")
 
         bar = tk.Frame(self.root)
@@ -185,6 +186,9 @@ class SimViewApp:
         tk.Checkbutton(bar2, text="Roboter folgen", variable=self.follow_robot, command=self.draw_overview).pack(
             side="left", padx=4
         )
+        tk.Checkbutton(bar2, text="Wahrheit auf Karte", variable=self.show_gt_map, command=self.draw_map).pack(
+            side="left", padx=4
+        )
         tk.Label(bar2, text="  |  Planer (Leertaste):").pack(side="left")
         tk.OptionMenu(
             bar2, self.expert_kind, "goal", "center", "collect", "corners", command=lambda _v: self.reset_planner()
@@ -208,6 +212,9 @@ class SimViewApp:
         tk.Label(right, text="Außenansicht (Maus links: drehen | rechts: schieben | Rad: Zoom)", font=("Segoe UI", 9, "bold")).pack()
         self.ov_lbl = tk.Label(right)
         self.ov_lbl.pack()
+        tk.Label(right, text="Roboter-Karte (intern — gestrichelt: Wahrheit)", font=("Segoe UI", 9, "bold")).pack(pady=(4, 0))
+        self.map_lbl = tk.Label(right)
+        self.map_lbl.pack()
 
         self.status = tk.Label(self.root, anchor="w", justify="left", font=("Consolas", 10))
         self.status.pack(fill="x", padx=6, pady=(4, 0))
@@ -476,8 +483,22 @@ class SimViewApp:
         self.eye_lbl.configure(image=self.eye_tk)
         self.draw_overview()
 
+    def draw_map(self) -> None:
+        if self.sim is None:
+            return
+        from robot.map_view import render_map, snapshot_from_stack
+
+        gt_pose = tuple(float(v) for v in self.sim.robot_pose()) if self.show_gt_map.get() else None
+        gt_cans = self.sim.cans_xyz()[:, :2] if self.show_gt_map.get() else None
+        pan = float(self.obs["head_pan_deg"]) if hasattr(self, "obs") and self.obs is not None else 0.0
+        snap = snapshot_from_stack(self.planner, head_pan_deg=pan, gt_pose=gt_pose, gt_cans_xy=gt_cans)
+        self.map_img = render_map(snap, width=OV_W, height=300)
+        self.map_tk = self.ImageTk.PhotoImage(self.Image.fromarray(self.map_img))
+        self.map_lbl.configure(image=self.map_tk)
+
     def draw(self) -> None:
         self.draw_live_frame()
+        self.draw_map()
         per = np.transpose(self.obs["periph_rgb"], (1, 2, 0))
         fov = np.transpose(self.obs["fovea_rgb"], (1, 2, 0))
         per = np.kron(per, np.ones((10, 10, 1), np.uint8))  # 16 -> 160
@@ -511,6 +532,8 @@ class SimViewApp:
         self.Image.fromarray(self.eye_img).save(out / f"{stem}_kopf.png")
         self.Image.fromarray(self.ov_img).save(out / f"{stem}_aussen.png")
         self.Image.fromarray(self.ret_img).save(out / f"{stem}_retina.png")
+        if hasattr(self, "map_img"):
+            self.Image.fromarray(self.map_img).save(out / f"{stem}_karte.png")
         self.last = f"gespeichert: {out / stem}_*.png"
         self.draw()
 
