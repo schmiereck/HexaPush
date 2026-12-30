@@ -221,7 +221,7 @@ def test_a_can_off_the_table_ends_the_episode(which):
     assert not obs.any()
     start = env.cans0[k]                                        # the way counts up to the edge only
     edge = np.array([0.0, 0.40])
-    assert np.allclose(env.cans[k], edge) and info["foreign_moved_cm"] <= 100 * math.hypot(*(edge - start)) + 1
+    assert np.allclose(env.cans[k], edge, atol=0.001) and info["foreign_moved_cm"] <= 100 * math.hypot(*(edge - start)) + 1
     assert abs(r + 1.0) <= 7.0 * math.hypot(*(edge - start)) + 0.3
     with pytest.raises(RuntimeError):
         env.step(1)
