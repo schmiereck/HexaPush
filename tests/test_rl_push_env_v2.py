@@ -209,6 +209,27 @@ def test_last_obs_is_kept_when_only_the_time_is_over():
     env.close()
 
 
+@pytest.mark.parametrize("which", ["target", "foreign"])
+def test_a_can_off_the_table_ends_the_episode(which):
+    env = RLPushEnvV2(noise_file(), tasks={"goal": 1.0}, lying_p=0.0)
+    env.reset(seed=3)
+    k = env.tc if which == "target" else (env.tc + 1) % 4
+    a = env.sim.can_adr[k]
+    env.sim.data.qpos[a:a + 3] = [0.0, 3.0, -0.3]               # far beyond the edge and falling
+    obs, r, done, info = env.step(1)
+    assert done and info["reason"] == "off_table" and not info["truncated"] and not info["true"] and not info["alone"]
+    assert not obs.any()
+    start = env.cans0[k]                                        # the way counts up to the edge only
+    edge = np.array([0.0, 0.40])
+    assert np.allclose(env.cans[k], edge) and info["foreign_moved_cm"] <= 100 * math.hypot(*(edge - start)) + 1
+    assert abs(r + 1.0) <= 7.0 * math.hypot(*(edge - start)) + 0.3
+    with pytest.raises(RuntimeError):
+        env.step(1)
+    env.reset(seed=3)
+    assert not env.done
+    env.close()
+
+
 def test_vector_env_starts_anew():
     env = VecRLPushEnvV2(2, noise_file(), base_seed=3, max_steps=4)
     obs, infos = env.reset()

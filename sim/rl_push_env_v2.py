@@ -53,7 +53,7 @@ class RewardParamsV2:
     drop_penalty: float = -0.3
     grab_bonus: float = 4.0             # GRAB alone: ended with the can really in the pusher
     reached_bonus: float = 8.0          # ended with the target really reached
-    false_end_penalty: float = -1.0     # ended with DONE, but it is not true
+    false_end_penalty: float = -1.0     # ended with DONE, but it is not true; or a can left the table
     rail_pin_scale: float = -5.0        # per metre a can closer than 10 cm to a rail is pushed further towards it during GRAB
     foreign_move_scale: float = -6.0    # per metre
     wrong_capture_penalty: float = -0.8
@@ -252,7 +252,7 @@ class RLPushEnvV2:
         self._turn_ok: bool | None = None                       # did the pictures say something about the last turn
         self.t = self.net_steps = self.blocked = self.bits = 0
         self.captured = self.had = self.wrong = False
-        self.done, self.reason = False, ""
+        self.done, self.reason, self._off = False, "", False
         self._truth()
         self.cans0 = self.cans.copy()
         r = self._until_asked() if self.net is None else 0.0
@@ -303,10 +303,12 @@ class RLPushEnvV2:
         x, rp = int(apply_safety_shield_v1(a, self.bits)), self.rp
         cans, pose, had = self.cans, self.pose, self.had
         aim = self._aim()
-        self._raw, _, self.term = self.sim.step(x)
+        self._raw, _, _ = self.sim.step(x)
         self.stack.executed(x, 1.0 if 1 <= x <= 8 else 0.0)
         self.t += 1
         self._truth()
+        if self.sim.cans_off_table().any():                     # the episode ends here; what flies on beyond the edge does not count
+            self._off, self.cans = True, np.clip(self.cans, (-TABLE_X, -TABLE_Y), (TABLE_X, TABLE_Y))
         tc, r = self.tc, rp.step_penalty + (rp.stop_penalty if x == STOP else 0.0)
         if x != a:
             self.blocked += 1
@@ -359,6 +361,9 @@ class RLPushEnvV2:
         """Reward at the end of the episode; sets done and the reason."""
         s, rp = self.stack, self.rp
         self.done = True
+        if self._off:
+            self.reason, self.true = "off_table", False
+            return rp.false_end_penalty
         self.reason = f"FAILED {s.failed}" if s.failed else "time" if not self._over else "DONE"
         if self.kind == "deliver":
             self.true = _goal_gap(self.cans[self.tc], self.tg)[1]
@@ -382,6 +387,8 @@ class RLPushEnvV2:
         if self.t == 0:
             self._goal, self._over = None, False
         while True:
+            if self._off:
+                return r + self._end()
             a = self._frame()
             if self._check():
                 return r + self._end()

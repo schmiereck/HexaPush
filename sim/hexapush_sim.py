@@ -890,6 +890,10 @@ class HexaPushSim:
     def cans_xyz(self) -> np.ndarray:
         return np.array([self.data.qpos[a:a + 3] for a in self.can_adr])
 
+    def cans_off_table(self) -> np.ndarray:
+        c = self.cans_xyz()
+        return (c[:, 2] < -0.05) | (np.abs(c[:, 0]) > TABLE_X + 0.05) | (np.abs(c[:, 1]) > TABLE_Y + 0.05)
+
     def to_robot(self, xy: np.ndarray) -> np.ndarray:
         x, y, yaw = self.robot_pose()
         d = np.asarray(xy, float) - np.array([x, y])
@@ -1238,8 +1242,7 @@ class HexaPushSim:
             return True, "success"
         if ig.any():
             return True, "wrong_can_in_goal"
-        c = self.cans_xyz()
-        if (c[:, 2] < -0.05).any() or (np.abs(c[:, 0]) > TABLE_X + 0.05).any() or (np.abs(c[:, 1]) > TABLE_Y + 0.05).any():
+        if self.cans_off_table().any():
             return True, "can_off_table"
         if self.t >= self.cfg.max_steps:
             return True, "timeout"
