@@ -287,6 +287,70 @@ def test_stop_while_waiting_holds_until_somebody_takes_it_back(live, port):
     assert [f["commands"] for f in json.loads(str(ep["cmd_follow_ups"]))] == [face["commands"]]     # the STOP is none, nor what was refused
 
 
+def test_stop_while_running_can_be_taken_back(live, port):
+    def sender():
+        wait_for(port, "running")
+        while ask(port, "/status")[1].get("held") != "red":
+            time.sleep(0.005)
+        assert ask(port, "/command", {"commands": ["<STOP _ _ _>"]})[0] == 200
+        s = wait_for(port, "waiting")
+        assert s["stopped"] and ask(port, "/resume", {})[0] == 200
+        s = ask(port, "/status")[1]
+        assert s["state"] == "waiting" and s["stopped"] is False        # the stack itself still said True
+        assert ask(port, "/command", {"commands": ["<RELEASE _ _ _>"]})[0] == 200
+        while len(ask(port, "/status")[1].get("log", [])) <= len(s["log"]):
+            time.sleep(0.01)
+        ask(port, "/end", {})
+    done = outside(sender)
+    ep, _ = live("--command-port", str(port), "--command-wait", "20", "--steps", "400")
+    done()
+    (f,) = json.loads(str(ep["cmd_follow_ups"]))
+    assert f["commands"] == ["<RELEASE _ _ _>"] and f["reason"] == "stopped"
+
+
+def _link(port, accept):
+    """A CommandLink whose robot stands and waits. -> (link, thread, results of wait())"""
+    from robot.planner.command_link import CommandLink
+    link, got = CommandLink(port, 10.0), []
+    link.publish(state="running", stopped=False)
+    t = threading.Thread(target=lambda: got.append(link.wait(accept)), daemon=True)
+    t.start()
+    wait_for(port, "waiting")
+    return link, t, got
+
+
+def test_stop_while_a_command_is_being_taken_comes_after_it(port):
+    """Either the command is refused or it is running and then stopped: never both answers at once."""
+    inside, go_on = threading.Event(), threading.Event()
+    link, t, got = _link(port, lambda cmds: (inside.set(), go_on.wait(5)))
+    answers = {}
+    sent = [threading.Thread(target=lambda k=k, c=c: answers.update({k: ask(port, "/command", {"commands": [c]})}), daemon=True)
+            for k, c in (("go", "<RELEASE _ _ _>"), ("stop", "<STOP _ _ _>"))]
+    sent[0].start()
+    assert inside.wait(5)
+    sent[1].start()
+    time.sleep(0.1)
+    assert "stop" not in answers                            # waits for its turn
+    go_on.set()
+    for x in (*sent, t):
+        x.join(5)
+    assert got == [True] and answers["go"] == (200, {"ok": True, "state": "running"})
+    assert answers["stop"] == (200, {"ok": True, "state": "stopping"}) and link.halted and link.stop_asked()
+    link.close()
+
+
+def test_end_cannot_be_taken_back(port):
+    for _ in range(20):
+        link, t, got = _link(port, lambda cmds: None)
+        both = [threading.Thread(target=f, daemon=True) for f in (link.resume, link.end)]
+        for x in both:
+            x.start()
+        for x in (*both, t):
+            x.join(5)
+        assert got == [False] and link.ended and link.halted and link.resume()[0] == 409
+        link.close()
+
+
 def test_stop_while_running_holds_too_and_end_works_while_running(live, port):
     def stop_then_send():
         wait_for(port, "running")

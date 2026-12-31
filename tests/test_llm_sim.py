@@ -233,6 +233,8 @@ class Run:
     def _run(self, reports):
         for r in reports:
             self.link.publish(state="running", pose=[0.0, 0.0, 0.0], cans={}, held=None, log=[], **r)
+            if r.get("stopped"):
+                self.link._halt()                           # the STOP came while it was running
             if not self.link.wait(lambda cmds: self.got.append(cmds)):
                 break
         self.link.close()

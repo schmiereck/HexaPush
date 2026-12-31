@@ -63,6 +63,7 @@ class CommandLink:
         self._waiting = False
         self.ended = False                  # /end came in: nobody wants the run to go on
         self.halted = False                 # STOP came in and nobody took it back
+        self._lock = threading.Lock()       # STOP, /resume, /end and taking a command happen one after the other
         self._stop = threading.Event()
         self._deadline = 0.0
         self._box: queue.Queue = queue.Queue()
@@ -114,8 +115,8 @@ class CommandLink:
 
     def status(self) -> dict:
         s = dict(self._status, state="waiting" if self._waiting else self._status.get("state", "running"))
-        if self.halted:
-            s["stopped"] = True
+        if self.halted or self._waiting:                    # what the stack published before a /resume is out of date
+            s["stopped"] = self.halted
         if self._waiting:
             s["wait_left_s"] = max(0.0, self._deadline - time.monotonic())
         return s
@@ -136,29 +137,33 @@ class CommandLink:
         except ValueError as e:                             # GrammarError, MeaningError
             return 400, {"error": f"{type(e).__name__}: {e}"}
 
-    def _halt(self) -> None:
-        self.halted = True                                  # first: a command that is just being taken finds one of the two
-        self._stop.set()
+    def _halt(self) -> str:
+        """STOP. -> what the robot is doing at that moment."""
+        with self._lock:
+            self.halted = True
+            self._stop.set()
+            return "stopped" if self._waiting else "stopping"
 
     def resume(self) -> tuple[int, dict]:
         """HTTP thread. Only once the robot stands, so that no STOP gets lost on the way."""
-        if not self._waiting or self.ended:
-            return 409, {"error": "not waiting", "state": self.status()["state"]}
-        self.halted = False
-        self._stop.clear()
-        return 200, {"ok": True, "state": "waiting"}
+        with self._lock:
+            if not self._waiting or self.ended:
+                return 409, {"error": "not waiting", "state": self.status()["state"]}
+            self.halted = False
+            self._stop.clear()
+            return 200, {"ok": True, "state": "waiting"}
 
     def end(self) -> tuple[int, dict]:
         """HTTP thread. wait() sees `ended` at once or, if the robot is still running, as soon as it stands."""
-        self._halt()
-        self.ended = True
+        with self._lock:
+            self.halted = self.ended = True
+            self._stop.set()
         return 200, {"ok": True, "state": "ended"}
 
     def _ask(self, cmds: list[str]) -> tuple[int, dict]:
         """HTTP thread: hand the message over and wait for the answer of the thread in wait()."""
         if len(cmds) == 1 and _is_stop(cmds[0]):
-            self._halt()
-            return 200, {"ok": True, "state": "stopped" if self._waiting else "stopping"}
+            return 200, {"ok": True, "state": self._halt()}
         if self.halted:
             return 409, {"error": STOPPED}
         if not self._waiting:
@@ -181,10 +186,11 @@ class CommandLink:
         accept raises ValueError for a bad sentence: the sender gets the text and may try again.
         idle() runs about 20 times a second (window, stop key). sec: other time limit for this one time."""
         self._refuse_late()
-        if not self.halted:
-            self._stop.clear()
-        self._deadline = time.monotonic() + (self.wait_sec if sec is None else float(sec))
-        self._waiting = True
+        with self._lock:
+            if not self.halted:
+                self._stop.clear()
+            self._deadline = time.monotonic() + (self.wait_sec if sec is None else float(sec))
+            self._waiting = True
         try:
             while time.monotonic() < self._deadline and not self.ended:
                 if idle is not None:
@@ -193,14 +199,16 @@ class CommandLink:
                     cmds, reply = self._box.get(timeout=0.05)
                 except queue.Empty:
                     continue
-                if self.halted:
-                    reply.put((409, {"error": STOPPED}))
-                    continue
-                try:
-                    accept(cmds)
-                except ValueError as e:
-                    reply.put((400, {"error": f"{type(e).__name__}: {e}"}))
-                    continue
+                with self._lock:                            # accept() does not call back
+                    if self.halted:
+                        reply.put((409, {"error": STOPPED}))
+                        continue
+                    try:
+                        accept(cmds)
+                    except ValueError as e:
+                        reply.put((400, {"error": f"{type(e).__name__}: {e}"}))
+                        continue
+                    self._waiting = False                   # a STOP from here on finds a running robot
                 reply.put((200, {"ok": True, "state": "running"}))
                 return True
             return False
