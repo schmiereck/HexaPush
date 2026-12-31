@@ -521,3 +521,9 @@ def test_the_past_is_short_and_a_single_order_looks_as_before():
     converse(DryRobot({"red": (0.3, 0.1)}), "Hello.", ask, past=[f"- order {n} -> done" for n in range(9)])
     assert talks[0].startswith("Human: Hello.") and talks[1].endswith(talks[0])
     assert talks[1].count("-> done") == PAST_MAX and "order 8 " in talks[1] and "order 0 " not in talks[1]
+
+
+def test_nothing_to_avoid_is_no_wish_to_spare_a_can():
+    form = [sure("yellow", "none", "goal_B")]
+    assert openly("Now yellow to goal B, nothing to avoid this time.", form) == ""
+    assert "not understood any can" in openly("Yellow to goal B, and avoid the one at the rail.", form)

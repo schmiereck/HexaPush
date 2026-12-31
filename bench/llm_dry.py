@@ -247,7 +247,7 @@ def add_avoid(wanted: list[dict], cmds: list[str], held: str | None, brought: se
 OTHERS = re.compile(r"\b(?:touch|avoid|bump|hit|mov|leav|disturb|clear|push|knock|away)[a-z]*\b[^.]*\b(?:others?|rest|else|any|anything|all)\b", re.I)
 
 
-SPARE = re.compile(r"\b(?:touch|avoid|bump|disturb|knock)[a-z]*\b|\bleav[a-z]*\b(?!\s+(?:it|them)\b)|\b(?:hands|keep|stay)\s+(?:off|away|clear|put)\b|\bstays?\b|\bremains?\b|\balone\b"
+SPARE = re.compile(r"(?<!nothing to )\b(?:touch|avoid|bump|disturb|knock)[a-z]*\b|\bleav[a-z]*\b(?!\s+(?:it|them)\b)|\b(?:hands|keep|stay)\s+(?:off|away|clear|put)\b|\bstays?\b|\bremains?\b|\balone\b"
                    r"|\b(?:not|never|without|don't)\s+(?:\w+\s+)?(?:hit|mov|push)[a-z]*", re.I)
 
 
