@@ -6,7 +6,8 @@ import threading
 import pytest
 
 from bench.llm_dry import CASES, NEXT, converse, in_short, misunderstood
-from bench.llm_sim import LinkRobot, SimRobot, right_commands, run_sim_case
+from bench.llm_link import LinkRobot
+from bench.llm_sim import Remember, SimRobot, next_steps, right_commands, run_sim_case
 from robot.planner.command_link import CommandLink
 from sim.rl_push_env_v2 import RLPushEnvV2
 from tests.test_rl_push_env_v2 import noise_file
@@ -155,3 +156,126 @@ def test_cans_not_seen_yet_are_not_an_empty_list():
         def status(self):
             return dict(reports=[], failed=None, held=None, cans=[], done=0)
     assert '"cans": "not seen yet"' in converse(Blind(), "x", Script())["talk"][0]["content"]
+
+
+def test_cans_are_drawn_anew_for_every_case_and_seed(env):
+    places = []
+    for name, seed in (("y01", 0), ("y01", 0), ("y01", 1), ("y02", 0)):
+        sim = SimRobot(env, case(name), seed, scatter=63)
+        places.append(sim.cans0.tolist())
+        LinkRobot(sim.url).end()
+        sim.thread.join(10)
+    assert places[0] == places[1] != places[2] != places[3] != places[0]
+
+
+def test_at_the_goal_counts_up_to_the_given_distance_beside_its_middle(env):
+    sim = SimRobot(env, case("y01"), 0, scatter=63)                          # red to goal B
+    try:
+        env.held = env.held & False
+        for y, at in ((0.0, (True, True)), (0.12, (False, True)), (0.16, (False, False))):
+            env.cans[0] = (0.68, y)
+            assert (sim.delivered(0.105), sim.delivered(0.14)) == at
+        env.cans[0] = (0.3, 0.0)
+        assert not sim.delivered(0.14)
+    finally:
+        LinkRobot(sim.url).end()
+        sim.thread.join(10)
+
+
+def stands(failed, done, held=None):
+    return dict(failed=failed, done=done, held=held)
+
+
+@pytest.mark.parametrize("status, answer, right", [
+    (stands("lost", 1), [GRAB, T, RELEASE], True),
+    (stands("lost", 1), [ORIENT, GRAB, T, RELEASE], True),
+    (stands("lost", 1), [T, RELEASE], False),
+    (stands("lost", 1), [GRAB.replace("red", "blue"), T], False),
+    (stands("precondition", 1), [GRAB, T, RELEASE], True),
+    (stands("not_found", 0), [ORIENT, GRAB, T, RELEASE], True),
+    (stands("not_found", 0), [GRAB, T, RELEASE], False),
+    (stands("unreachable", 1, "red"), [T, RELEASE], True),
+    (stands("unreachable", 1, "red"), [RELEASE], False),
+    (stands("unreachable", 0), [GRAB, T, RELEASE], True),
+    (stands("unreachable", 0), [GRAB.replace("red", "blue"), T, RELEASE], False),
+])
+def test_the_step_after_a_failure_is_judged(status, answer, right):
+    first = ([GRAB, T, RELEASE], status)
+    assert next_steps([first, (answer, stands(None, len(answer)))], "finished") == [(status["failed"], right)]
+    assert next_steps([first], "finished") == [(status["failed"], False)]    # gave up
+    assert next_steps([first], "too many turns") == []                       # it had no answer left
+
+
+def test_nothing_is_asked_twice(tmp_path):
+    asked, f = [], str(tmp_path / "memory.jsonl")
+    for _ in range(2):                                                       # the second one only reads the file
+        r = Remember(lambda talk: asked.append(talk) or "ä", f)
+        assert r([{"a": 1}]) == r([{"a": 1}]) == "ä"
+    assert len(asked) == 1
+
+
+# -- the live client -----------------------------------------------------------------------------------------------------
+class Run:
+    """Stands in for live_fsm: starts with commands, reports what it is told to, and ends after /end."""
+
+    def __init__(self, port, commands, reports):
+        self.commands, self.got, self.link = commands, [], CommandLink(port, wait_sec=30.0)
+        self.t = threading.Thread(target=self._run, args=(reports,), daemon=True)
+        self.t.start()
+
+    def _run(self, reports):
+        for r in reports:
+            self.link.publish(state="running", pose=[0.0, 0.0, 0.0], cans={}, held=None, log=[], **r)
+            if not self.link.wait(lambda cmds, **hints: self.got.append((cmds, hints))):
+                break
+        self.link.close()
+
+    def poll(self):
+        return None if self.t.is_alive() else 0
+
+
+def free_port():
+    link = CommandLink(0)
+    link.close()
+    return link.port
+
+
+def live(reports, *answers):
+    from bench.llm_live import drive
+    port, runs, notes = free_port(), [], []
+
+    def launch(args):
+        assert args[-2:] == ["--command-port", str(port)] and set(args[:-2:2]) == {"--command"}
+        runs.append(Run(port, args[1:-2:2], reports))
+        return runs[-1]
+    return drive("Bring the red can to goal A.", Script(*answers), launch, port, lambda **k: notes.append(k)), runs, notes
+
+
+def test_the_run_starts_with_the_first_commands_and_goes_on_after_a_failure():
+    out, runs, notes = live([dict(index=1, failed="lost"), dict(index=4, failed=None)], [GRAB, T, RELEASE], [GRAB, T, RELEASE])
+    assert out["end"] == "finished" and out["started"] and out["turns"] == 3
+    assert runs[0].commands == [GRAB, T, RELEASE] and runs[0].got == [([GRAB, T, RELEASE], {})]        # and no hints
+    assert "GRAB it again" in notes[-3]["robot"] or any("GRAB it again" in n.get("robot", "") for n in notes)
+    runs[0].t.join(5)
+    assert runs[0].poll() == 0
+
+
+def test_the_robot_never_starts_for_an_impossible_order_or_a_bad_sentence():
+    out, runs, _ = live([], [])
+    assert out["end"] == "finished" and not out["started"] and runs == []
+    out, runs, notes = live([], ["<GRAB red>"])
+    assert not out["started"] and runs == [] and any("nothing was carried out" in n.get("robot", "") for n in notes)
+
+
+def test_somebody_who_stops_the_robot_has_the_last_word():
+    out, runs, _ = live([dict(index=0, failed=None, stopped=True)], [GRAB, T, RELEASE], [GRAB, T, RELEASE])
+    assert out["end"] == "somebody stopped the robot" and runs[0].got == []
+
+
+def test_a_run_that_ends_by_itself_ends_the_talk():
+    class Dead:
+        def poll(self):
+            return 1
+    from bench.llm_live import drive
+    out = drive("x", Script([GRAB]), lambda args: Dead(), free_port())
+    assert out["end"] == "the run has ended" and out["sent"] == [GRAB]

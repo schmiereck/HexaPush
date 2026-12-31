@@ -1,11 +1,12 @@
 """A small LLM steers the simulated robot (ProveNet wiki/20 section 13, step 5b): real physics, measured picture errors, real failures.
 
     python -m bench.llm_sim --model <name> [--cases t01,v03] [--seeds 0] [--noise <file>] [--out result.jsonl]
+    python -m bench.llm_sim --group y --scatter 63 ...      # only these cases, cans drawn anew for every case and seed
     python -m bench.llm_sim --right ...         # no LLM: sends the right commands and follows the advice after FAILED
 
 Both sides talk only over CommandLink (GET /status, POST /command), the same interface as on the robot. SimRobot is RLPushEnvV2 (the
-robot's own CommandStack, no pictures) behind that link; LinkRobot is the side of the LLM and knows nothing but the link, so it works
-with live_fsm --command-port as well. No overhead camera, no hints: the LLM gets what the robot itself believes. What counts is where
+robot's own CommandStack, no pictures) behind that link; LinkRobot (bench/llm_link.py) is the side of the LLM and knows nothing but
+the link; bench/llm_live.py steers live_fsm with it. No overhead camera, no hints: the LLM gets what the robot itself believes. What counts is where
 the cans really are. --right shows how much is lost by the driving alone; only what is missing beyond that is the LLM's.
 """
 
@@ -16,16 +17,16 @@ import json
 import math
 import threading
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
 import numpy as np
 
 from bench.llm_dry import CANS, CASES, NEXT, Case, converse, misunderstood, needless, ollama, unload
-from robot.language.describe import statement
-from robot.language.geometry import CAN_R, MeaningError, can_thing
-from robot.language.grammar import render
+from bench.llm_link import LinkRobot
+from bench.sim_obstacle import make_scene
+from robot.language.geometry import CAN_R, MeaningError
+from robot.language.grammar import parse
 from robot.language.resolver import Refusal, goal_margin, resolve
 from robot.language.world import CAN_COLORS, WorldState
 from robot.planner.command_link import ORIGIN, CommandLink
@@ -33,7 +34,7 @@ from robot.planner.rl_push import load_rl_checkpoint
 from robot.profile import live_defaults
 from sim.rl_push_env_v2 import RLPushEnvV2
 
-NOISE = Path(__file__).resolve().parents[2] / "NetResearch" / "results" / "obsv2_noise_v1b.json"
+NOISE = Path(__file__).resolve().parents[2] / "NetResearch" / "results" / "obsv2_noise_v2b.json"
 STEPS = 250                     # for one sequence of commands, then FAILED unreachable as in live_fsm
 UNLOAD_EVERY = 10
 MOVED_M = 0.05                  # a can that should have stayed: pushed further than this
@@ -45,10 +46,13 @@ class SimRobot:
     """The simulated robot behind a CommandLink. It stands at its known start and waits, with the can in the gripper if the case
     wants it. No ORIENT first: that would swap the exact start pose for one that is 9 cm and 11 deg off (median of 60)."""
 
-    def __init__(self, env: RLPushEnvV2, case: Case, seed: int):
+    def __init__(self, env: RLPushEnvV2, case: Case, seed: int, scatter: int | None = None):
         self.env, self.case = env, case
         r = np.random.default_rng([5, seed])
         cans = {CAN_COLORS.index(c): [round(v + float(r.uniform(-JITTER_M, JITTER_M)), 3) for v in xy] for c, xy in CANS.items()}
+        if scatter is not None:             # as in a live run: cans anywhere, robot in the middle looking at goal B (even numbers)
+            e = 2 * (100 * seed + [c.name for c in CASES].index(case.name))
+            cans, seed = make_scene("full_trip", scatter, e)["cans"], 10 ** 6 * scatter + e
         env.reset(seed, scene=dict(task=0, robot=[0.0, 0.0, 0.0], cans=cans), slip=True)
         s = env.stack
         s.commands[:] = [f"<GRAB <can {case.held} _ _ _ _> _ _>"] if case.held else []
@@ -117,59 +121,21 @@ class SimRobot:
                 bad.append("the robot looks elsewhere")
         return bad
 
+    def delivered(self, half: float) -> bool | None:
+        """All cans that were to go to a goal stand there, at most `half` beside its middle, and the gripper is empty."""
+        env, ok = self.env, not self.env.held.any()
+        if not self.case.expect or not all("<goal " in to for to in self.case.expect.values()):
+            return None
+        for c, to in self.case.expect.items():
+            k = CAN_COLORS.index(c)
+            o = resolve(f"<TRANSPORT _ {to} _>", WorldState(tuple(env.pose), {k: tuple(env.cans[k])}, {}, k), "planner")
+            x, y = env.cans[k]
+            dy = abs(y - o.goal.anchor.xy[1])
+            ok &= dy <= half and goal_margin(o.goal, (x, o.goal.anchor.xy[1]), CAN_R, WorldState(tuple(env.pose), {}, {}, k)) >= 0
+        return bool(ok)
+
     def moved(self) -> dict[str, float]:
         return {c: float(math.dist(self.env.cans[k], self.cans0[k])) for k, c in enumerate(CAN_COLORS)}
-
-
-class LinkRobot:
-    """The side of the LLM: the robot as it can be reached over CommandLink, in the simulator or live."""
-
-    def __init__(self, url: str, timeout: float = 600.0):
-        self.url, self.timeout, self.seen, self.start = url, timeout, 0, 0
-        self.last = self._wait()
-        self.seen, self.start, self.fresh = len(self.last["log"]), self.last["index"], True
-
-    def _http(self, path: str, body: dict | None = None) -> tuple[int, dict]:
-        q = urllib.request.Request(self.url + path, None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(q, timeout=30) as f:
-                return f.status, json.load(f)
-        except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read() or b"{}")
-
-    def _wait(self) -> dict:
-        end = time.monotonic() + self.timeout
-        while time.monotonic() < end:
-            _, s = self._http("/status")
-            if s.get("state") == "waiting":
-                return s
-            time.sleep(0.05)
-        raise TimeoutError("the robot does not come to a stand")
-
-    def status(self) -> dict:
-        """The part of /status an LLM needs, in the form of DryRobot. RUNNING and what the robot repaired by itself is left out."""
-        s = self.last
-        new = [t for _, t in s["log"][self.seen:]]
-        reports = [t for t in new if t.startswith("<DONE ")] + ([t for t in new if t.startswith("<FAILED ")][-1:] if s["failed"] else [])
-        cans = []
-        if s["pose"] is not None and s["failed"] != "pose_unknown":
-            w = WorldState(tuple(s["pose"]), {CAN_COLORS.index(c): tuple(xy) for c, xy in s["cans"].items()}, {},
-                           None if s["held"] is None else CAN_COLORS.index(s["held"]))
-            cans = [render(statement(can_thing(k, xy), w)) for k, xy in sorted(w.cans.items())]
-        return dict(reports=reports, failed=None if self.fresh else s["failed"], held=s["held"], cans=cans, done=s["index"] - self.start)
-
-    def command(self, texts: list[str]) -> None:
-        """Raises MeaningError with the text of the robot for a bad sentence. Comes back when the robot stands again."""
-        code, answer = self._http("/command", {"commands": texts})
-        if code == 400:
-            raise MeaningError(answer.get("error", "bad sentence"))
-        if code != 200:
-            raise RuntimeError(f"/command: {code} {answer}")
-        self.seen, self.start, self.fresh = len(self.last["log"]), self.last["index"], False
-        self.last = self._wait()
-
-    def end(self) -> None:
-        self._http("/end", {})
 
 
 def right_commands(case: Case):
@@ -197,17 +163,79 @@ def right_commands(case: Case):
     return ask
 
 
-def run_sim_case(env: RLPushEnvV2, case: Case, seed: int, ask) -> dict:
-    sim = SimRobot(env, case, seed)
+class Written(LinkRobot):
+    """Writes down what was sent and what came of it."""
+
+    def __init__(self, url: str):
+        super().__init__(url)
+        self.history: list[tuple[list[str], dict]] = []
+
+    def command(self, texts: list[str]) -> None:
+        super().command(texts)
+        self.history.append((list(texts), self.status()))
+
+
+def next_steps(history: list[tuple[list[str], dict]], end: str) -> list[tuple[str, bool]]:
+    """After every FAILED: the reason, and was the next command list a sensible one? Fixed before the first run (wiki/20 13.37).
+    not_found, pose_unknown: ORIENT first. can gone: GRAB the same can. unreachable: the same command again, or GRAB when the can is gone."""
+    out, color = [], None
+    for n, (cmds, status) in enumerate(history):
+        done, why = status["done"], status["failed"]
+        for t in cmds[:done + 1]:
+            if t.startswith("<GRAB "):
+                color = parse(t)["object.color"]
+        if not why or n + 1 == len(history) and end != "finished":     # nothing FAILED, or it had no answer left
+            continue
+        nxt = history[n + 1][0] if n + 1 < len(history) else []
+        go_on = [t for t in nxt if t != "<ORIENT _ _ _>"][:1]
+        again = bool(go_on) and go_on[0].startswith(f"<GRAB <can {color} ")
+        if why in ("not_found", "pose_unknown"):
+            ok = nxt[:1] == ["<ORIENT _ _ _>"]
+        elif why == "lost" or not status["held"] and cmds[done].startswith(("<TRANSPORT ", "<RELEASE ")):
+            ok = again
+        elif why == "unreachable":
+            ok = bool(go_on) and (parse(go_on[0])["action"] == parse(cmds[done])["action"] and (again or not go_on[0].startswith("<GRAB ")))
+        else:
+            continue
+        out.append((why, ok))
+    return out
+
+
+class Remember:
+    """The same question gets the same answer (temperature 0): asked once, kept in a file, so a run can also be taken up again."""
+
+    def __init__(self, ask, path: str = ""):
+        self.ask, self.known, self.path, self.seconds = ask, {}, path, []
+        if path and Path(path).exists():
+            self.known = {k: v for k, v in (json.loads(x) for x in Path(path).read_text(encoding="utf-8").splitlines())}
+
+    def __call__(self, talk) -> str:
+        key = json.dumps(talk, ensure_ascii=False)
+        if key not in self.known:
+            t = time.perf_counter()
+            self.known[key] = self.ask(talk)
+            self.seconds.append(round(time.perf_counter() - t, 1))
+            if self.path:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    print(json.dumps([key, self.known[key]], ensure_ascii=False), file=f)
+        return self.known[key]
+
+
+def run_sim_case(env: RLPushEnvV2, case: Case, seed: int, ask, scatter: int | None = None) -> dict:
+    sim = SimRobot(env, case, seed, scatter)
     try:
-        robot = LinkRobot(sim.url)
+        robot = Written(sim.url)
         if case.held and robot.last["held"] != case.held:
             return dict(case=case.name, seed=seed, ok=None, wrong=["the can was not in the gripper at the start"])
         c = converse(robot, case.text, ask)
         end, sent = c.pop("end"), c.pop("sent")
         wrong = sim.judge() + ([] if end == "finished" else [end])
+        wrong_order = misunderstood(case, sent) or ([] if case.good else [f"sent {t}" for t in sent])
         fails = [m["content"].split("FAILED (")[1].split(")")[0] for m in c["talk"] if m["role"] == "user" and "FAILED (" in m["content"]]
-        return dict(case=case.name, seed=seed, ok=not wrong, wrong=wrong, failed=fails, steps=env.t, needless_avoid=needless(case, sent), misunderstood=misunderstood(case, sent),
+        return dict(case=case.name, seed=seed, ok=not wrong, wrong=wrong, failed=fails, steps=env.t, needless_avoid=needless(case, sent), misunderstood=wrong_order,
+                    false_success=bool(end == "finished" and sent and wrong_order), next_steps=next_steps(robot.history, end), end=end, sent=sent,
+                    at_10=sim.delivered(0.105), at_14=sim.delivered(0.14), marked_cm=None if not case.avoid else round(100 * sim.moved()[case.avoid], 1),
+                   
                     moved_cm={k: round(100 * v, 1) for k, v in sim.moved().items()}, **c)
     finally:
         if sim.thread.is_alive():
@@ -227,6 +255,9 @@ def main() -> None:
     ap.add_argument("--url", default="http://127.0.0.1:11434")
     ap.add_argument("--cases", default="", help="names, comma separated; default all without a given fault")
     ap.add_argument("--seeds", default="0", help="comma separated: other places of the cans (3 cm) and other errors")
+    ap.add_argument("--group", default="", help="first letters of the case names, e.g. y")
+    ap.add_argument("--scatter", type=int, default=None, help="draw the cans anew for every case and seed, with this scene seed")
+    ap.add_argument("--memory", default="", help="file for the answers of the LLM: nothing is asked twice, a run can be taken up again")
     ap.add_argument("--noise", default=str(NOISE))
     ap.add_argument("--profile", default="robot_v5")
     ap.add_argument("--out", default="")
@@ -234,14 +265,16 @@ def main() -> None:
     if bool(a.model) == a.right:
         ap.error("either --model or --right")
     net, _ = load_rl_checkpoint(live_defaults(a.profile)["rl_weights"])
-    env = RLPushEnvV2(a.noise, net=net, tasks="deliver", profile=a.profile, carrying_scale=None, gyro_p=1.0, lying_p=0.0, lost_alarm="ask")
+    env = RLPushEnvV2(a.noise, net=net, tasks="deliver", profile=a.profile, carrying_scale=None, gyro_p=1.0, lying_p=0.0, lost_alarm=None)      # no alarm: as robot_v5 live
     names, rows, out = [n for n in a.cases.split(",") if n], [], open(a.out, "w", encoding="utf-8") if a.out else None
-    llm = None if a.right else ollama(a.model, a.url)
+    llm = None if a.right else Remember(ollama(a.model, a.url), a.memory)
     for seed in map(int, a.seeds.split(",")):
         for c in SIM_CASES:
-            if names and c.name not in names:
+            if names and c.name not in names or a.group and c.name[0] not in a.group:
                 continue
-            r = run_sim_case(env, c, seed, llm or right_commands(c))
+            asked = len(llm.seconds) if llm else 0
+            r = run_sim_case(env, c, seed, llm or right_commands(c), a.scatter)
+            r["llm_seconds"] = llm.seconds[asked:] if llm else []
             rows.append(r)
             if a.model and len(rows) % UNLOAD_EVERY == 0:
                 unload(a.model, a.url)
@@ -251,7 +284,8 @@ def main() -> None:
                 print(json.dumps(dict(model=a.model or "right commands", **r), ensure_ascii=False), file=out, flush=True)
     env.close()
     k = [r for r in rows if r["ok"] is not None]
-    print(f"understood {sum(not r['misunderstood'] for r in k)} of {len(k)}, solved {sum(r['ok'] for r in k)}, without any FAILED {sum(r['ok'] and not r['failed'] for r in k)}, not started {len(rows) - len(k)}")
+    print(f"understood {sum(not r['misunderstood'] for r in k)} of {len(k)}, solved {sum(r['ok'] for r in k)}, without any FAILED {sum(r['ok'] and not r['failed'] for r in k)}, "
+          f"at the goal {sum(bool(r['at_10']) for r in k)} (14 cm {sum(bool(r['at_14']) for r in k)}) of {sum(r['at_10'] is not None for r in k)}, not started {len(rows) - len(k)}")
 
 
 if __name__ == "__main__":

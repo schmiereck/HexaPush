@@ -526,6 +526,10 @@ def _brought(done: list[str], held: str | None, brought: set[str]) -> set[str]:
     return out
 
 
+class RobotGone(RuntimeError):
+    """The run is over or was stopped by somebody: there is nothing left to steer."""
+
+
 def converse(r, text: str, ask) -> dict:
     """One order of the human, until the LLM says it is finished. r: anything with status() and command(texts) that refuses a bad
     sentence with GrammarError or MeaningError (DryRobot here, LinkRobot for the simulator and the robot). ask(messages) -> text."""
@@ -571,6 +575,9 @@ def converse(r, text: str, ask) -> dict:
             rejected = cmds
             talk.append({"role": "user", "content": f"Error, nothing was carried out: {e}"})
             continue
+        except RobotGone as e:
+            sent, end = sent + cmds, str(e)
+            break
         sent, rejected, status = sent + cmds, None, r.status()
         brought = _brought(cmds[:status.get("done", sum(t.startswith("<DONE ") for t in status["reports"]))], before, brought)
         talk.append({"role": "user", "content": _answer(cmds, status)})
