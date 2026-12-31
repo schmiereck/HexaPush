@@ -36,7 +36,9 @@ def drive(order: str, ask, launch, port: int, note=lambda **k: None) -> dict:
         r = converse(robot, order, asked)
     finally:
         robot.end()
-    say = next((json.loads(m["content"]).get("say", "") for m in reversed(r["talk"]) if m["role"] == "assistant" and m["content"].startswith("{")), "")
+    # Only the last word of a talk that came to its end counts: "I have brought the can" is often written before the robot starts.
+    last = next((m["content"] for m in reversed(r["talk"]) if m["role"] == "assistant"), "")
+    say = json.loads(last).get("say", "") if r["end"] == "finished" else ""
     out = dict(end=r["end"], say=say, sent=r["sent"], turns=r["turns"], started=robot.run is not None, episode=(robot.last or {}).get("episode"))
     note(result=out)
     if robot.run is not None and hasattr(robot.run, "wait"):

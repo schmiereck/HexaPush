@@ -279,3 +279,5 @@ def test_a_run_that_ends_by_itself_ends_the_talk():
     from bench.llm_live import drive
     out = drive("x", Script([GRAB]), lambda args: Dead(), free_port())
     assert out["end"] == "the run has ended" and out["sent"] == [GRAB]
+    out = drive("x", lambda talk: json.dumps({"commands": [GRAB], "say": "I have brought the can."}), lambda args: Dead(), free_port())
+    assert out["say"] == ""                             # said before the robot had started, so it is no result
