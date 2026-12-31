@@ -244,6 +244,13 @@ def openly(text: str, wanted: list[dict]) -> str:
     return " ".join(out)
 
 
+def cannot_tell(sent: list[str]) -> str:
+    """After an order with a can not to be touched. Always true: what the robot sees on its own map says next to nothing about a can it
+    has pushed (wiki/20 13.43), and the LLM claimed "red has been avoided" when red had been pushed 24 cm (13.40)."""
+    cans = list(dict.fromkeys(re.findall(r"<can ([a-z]+) _ _ _>>$", "\n".join(t for t in sent if t.startswith(("<GRAB ", "<TRANSPORT "))), re.M)))
+    return f"I tried to avoid the {' and the '.join(cans)} can, but I cannot tell whether I touched it." if cans else ""
+
+
 # What to do after FAILED, for every order alike. lost: the can is no longer in the gripper, so TRANSPORT alone cannot go on.
 NEXT = {"not_found": "Not finished: ORIENT, then send this command and the rest again.",
         "lost": "Not finished: the can slipped out. GRAB it again, then TRANSPORT and RELEASE.",
@@ -619,6 +626,29 @@ CASES = (
          {"blue": goal("A"), "green": goal("B")}),
     Case("a15", "Bring the brown can to goal A and avoid red.", ()),
     Case("a16", "Take yellow to goal E, don't touch blue.", ()),
+    # Seventh check set (wiki/20 13.44), written on 2026-12-31 before any LLM saw it: one can not to be touched in an order with two cans
+    # (b01 to b06), and one that is to be moved itself afterwards (b07, b08). Made for the dry test, understanding only.
+    Case("b01", "Take blue to goal B and green to goal A, but keep off red.",
+         (bring("blue", goal("B"), _R) + bring("green", goal("A"), _R),), {"blue": goal("B"), "green": goal("A")}, avoid="red"),
+    Case("b02", "Don't touch yellow: red goes to goal A, blue goes to goal B.",
+         (bring("red", goal("A"), _Y) + bring("blue", goal("B"), _Y),), {"red": goal("A"), "blue": goal("B")}, avoid="yellow"),
+    Case("b03", "Bring green to goal B, then blue to goal A, and leave red where it is.",
+         (bring("green", goal("B"), _R) + bring("blue", goal("A"), _R),), {"green": goal("B"), "blue": goal("A")}, avoid="red"),
+    Case("b04", "Yellow to A and red to B without bumping green.",
+         (bring("yellow", goal("A"), _G) + bring("red", goal("B"), _G),), {"yellow": goal("A"), "red": goal("B")}, avoid="green"),
+    Case("b05", "I want red at goal B and green at goal A. Avoid blue both times.",
+         (bring("red", goal("B"), _B) + bring("green", goal("A"), _B),), {"red": goal("B"), "green": goal("A")}, avoid="blue"),
+    Case("b06", "First bring yellow to goal B, afterwards green to goal A. Never hit blue.",
+         (bring("yellow", goal("B"), _B) + bring("green", goal("A"), _B),), {"yellow": goal("B"), "green": goal("A")}, avoid="blue"),
+    Case("b07", "Bring red to goal A without touching green, then bring green to goal B.",
+         (bring("red", goal("A"), _G) + bring("green", goal("B")),), {"red": goal("A"), "green": goal("B")}, avoid="green"),
+    Case("b08", "Take blue to goal B but do not bump yellow. After that take yellow to goal A.",
+         (bring("blue", goal("B"), _Y) + bring("yellow", goal("A")),), {"blue": goal("B"), "yellow": goal("A")}, avoid="yellow"),
+    Case("b09", "Green to goal A, hands off red.", (bring("green", goal("A"), _R),), {"green": goal("A")}, avoid="red"),
+    Case("b10", "Move the blue can to goal A. Yellow must stay put.", (bring("blue", goal("A"), _Y),), {"blue": goal("A")}, avoid="yellow"),
+    Case("b11", "Red to goal B, yellow to goal A, please.", (bring("red", goal("B")) + bring("yellow", goal("A")),),
+         {"red": goal("B"), "yellow": goal("A")}),
+    Case("b12", "Bring the silver can to goal B and avoid green.", ()),
 )
 
 
@@ -629,7 +659,12 @@ def judge(case: Case, r: DryRobot, sent: list[str], start: dict) -> list[str]:
         bad.append("a can is still in the gripper")
     bad += [f"{c} was moved" for c in start if c not in case.expect and c != case.held
             and math.dist(start[c], {**r.hidden, **r.w.cans}[CAN_COLORS.index(c)]) > 0.01]
-    if case.avoid and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(f"<can {case.avoid} _ _ _>>") for t in sent):
+    held, open_ = case.held, False
+    for t in sent if case.avoid else ():
+        named = re.match(r"<(?:GRAB|TRANSPORT) <can ([a-z]+) ", t)
+        held = named[1] if named else held
+        open_ |= t.startswith(("<GRAB ", "<TRANSPORT ")) and held != case.avoid and not t.endswith(f"<can {case.avoid} _ _ _>>")
+    if open_:                                               # the can itself may be brought away afterwards
         bad.append(f"{case.avoid} was not named as to be avoided")
     if case.at:
         o = resolve(f"<GO _ {case.at} _>", WorldState((0.3, 0.3, 0.0), dict(r.w.cans)), "human")
@@ -751,7 +786,7 @@ def misunderstood(case: Case, sent: list[str]) -> list[str]:
             bad.append(f"{c} never brought anywhere")
         elif {k: x for k, x in last[c].items() if not k.startswith("avoid")} != {k: x for k, x in want.items() if not k.startswith("avoid")}:
             bad.append(f"{c} brought to another place")
-        elif case.avoid and last[c] != want:
+        elif case.avoid and c != case.avoid and last[c] != want:
             bad.append(f"{case.avoid} not named as avoid")
         elif case.spare and last[c]["avoid.color"] not in case.spare and not (OTHERS.search(case.text) and last[c]["avoid.class"] != "can"):
             bad.append(f"none of {', '.join(case.spare)} named as avoid")

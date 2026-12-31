@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from bench.llm_dry import (CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, disagree, goal, in_short, misunderstood,
+from bench.llm_dry import (CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, cannot_tell, disagree, goal, in_short, misunderstood,
                            no_such_goal, not_spared, one_known, openly, run_case, sentence_pattern, tidy)
 from robot.language.grammar import parse
 
@@ -25,13 +25,13 @@ def test_every_case_can_be_solved(name):
     assert r["refused"] == (name == "e01")
 
 
-@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16", "z14", "z15", "z16", "a15", "a16")])
+@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16", "z14", "z15", "z16", "a15", "a16", "b12")])
 def test_doing_nothing_solves_nothing(name):
     assert not run_case(BY[name], answers())["ok"]
 
 
 def test_ten_tasks_five_errors_and_the_check_sets():
-    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16 + ["z"] * 16 + ["a"] * 16
+    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16 + ["z"] * 16 + ["a"] * 16 + ["b"] * 12
 
 
 def test_wrong_results_are_seen():
@@ -389,3 +389,12 @@ def test_the_misunderstood_order_of_the_fifth_check_set_is_right_now():
     cmds = [*bring("red", goal("B")), *bring("yellow", goal("A"), "<can green _ _ _>")]
     r = run_case(c, answers(json.dumps(dict(asked=form, commands=cmds, say=""))))
     assert r["ok"] and r["filled"] == 1 and not r["objections"]
+
+
+def test_the_last_word_about_avoiding_is_always_true():
+    marked = bring("red", goal("A"), "<can blue _ _ _>")
+    assert cannot_tell(list(marked)) == "I tried to avoid the blue can, but I cannot tell whether I touched it."
+    assert cannot_tell([*RED, *GREEN]) == "" == cannot_tell([])
+    beside = "<TRANSPORT _ <between _ _ <can red _ _ _ _> <can blue _ _ _>> _>"
+    assert cannot_tell([beside]) == ""                                                      # a can of the target is not avoided
+    assert "the blue and the green can" in cannot_tell([*marked, *bring("yellow", goal("A"), "<can green _ _ _>")])

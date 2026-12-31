@@ -295,5 +295,5 @@ def test_the_last_word_says_what_was_not_watched():
     notes, port = [], free_port()
     out = drive(order, lambda talk: left.pop(0), lambda args: Run(port, args[1:-2:2], [dict(index=3, failed=None)]), port, lambda **k: notes.append(k))
     told, start = (next(n for n, k in enumerate(notes) if key in k) for key in ("tell", "start"))
-    assert told < start and "yellow" in notes[told]["tell"] and out["say"] == "I avoided all. " + notes[told]["tell"]
+    assert told < start and "yellow" in notes[told]["tell"] and out["say"] == f"I avoided all. {notes[told]['tell']} I tried to avoid the blue can, but I cannot tell whether I touched it."
     assert all("<can blue _ _ _>>" in c for c in notes[start]["start"][:2])
