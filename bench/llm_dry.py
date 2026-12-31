@@ -247,6 +247,10 @@ def add_avoid(wanted: list[dict], cmds: list[str], held: str | None, brought: se
 OTHERS = re.compile(r"\b(?:touch|avoid|bump|hit|mov|leav|disturb|clear|push|knock|away)[a-z]*\b[^.]*\b(?:others?|rest|else|any|anything|all)\b", re.I)
 
 
+SPARE = re.compile(r"\b(?:touch|avoid|bump|disturb|knock)[a-z]*\b|\bleav[a-z]*\b(?!\s+(?:it|them)\b)|\b(?:hands|keep|stay)\s+(?:off|away|clear|put)\b|\bstays?\b|\bremains?\b|\balone\b"
+                   r"|\b(?:not|never|without|don't)\s+(?:\w+\s+)?(?:hit|mov|push)[a-z]*", re.I)
+
+
 def not_spared(text: str, wanted: list[dict]) -> list[str]:
     """Cans the human names for which the form has no place. Mostly further cans not to be touched: the language of the robot
     can name one (13.40). Read from the words of the human, no LLM is asked; English colours only. An entry that is no order (go, place
@@ -266,6 +270,8 @@ def openly(text: str, wanted: list[dict]) -> str:
         out.append(f"I can only be told to avoid one can{f', here {kept[0]}' if kept else ''}. I do not watch out for {' and '.join(left)}.")
     elif left:
         out.append(f"You also named {' and '.join(left)}: I do nothing with it and do not avoid it.")
+    elif SPARE.search(text) and not kept and not out and any(w["do"] == "bring" for w in wanted):      # "leave red where it is" (13.44, 13.46)
+        out.append("I have not understood any can as one to avoid, so I do not watch out for any.")
     return " ".join(out)
 
 
@@ -825,7 +831,7 @@ def converse(r, text: str, ask, tell=lambda note: None) -> dict:
             {"role": "user", "content": f"Human: {text}\n{_answer([], r.status())}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
     rejected, objections, brought, told, asked, unknown, tidied = None, [], set(), False, [], no_such_goal(text), 0
-    filled, note, found, looked, now = 0, "", [], set(), False
+    filled, note, found, looked, now, last = 0, "", [], set(), False, None
     for turn in range(1, MAX_TURNS + 1):
         said = ask(talk)
         talk.append({"role": "assistant", "content": said})
@@ -849,7 +855,8 @@ def converse(r, text: str, ask, tell=lambda note: None) -> dict:
             bad_json += 1
             talk.append({"role": "user", "content": 'Error: answer must be {"asked": [...], "commands": ["<...>", ...], "say": "..."}'})
             continue
-        if not cmds and (told or not wrong):
+        again = bool(cmds) and cmds == last and not wrong and all(t.startswith(("<SEARCH ", "<SEEN ", "<IS ")) for t in cmds)
+        if again or not cmds and (told or not wrong):       # again: the same search once more, it has its answer and the robot need not turn twice
             end = "finished"
             break
         if wrong:
@@ -897,6 +904,7 @@ def converse(r, text: str, ask, tell=lambda note: None) -> dict:
                 found = [t for t in found if _about(parse(t), "statement.") != c]
         found += answers
         now |= any(t.startswith("<SEEN <can ? ") for t in questions)
+        last = cmds
         told_ = f'Robot: {json.dumps({"answers": answers}, ensure_ascii=False)}\n' if answers else ""
         talk.append({"role": "user", "content": told_ + (_answer(drive, status) if drive else "That is the answer to your question. If this was all the human wanted, answer with empty commands.")})
     return dict(end=end, sent=sent, found=found, now=now and "<SEARCH <can _ _ _ _ _> _ _>" not in sent, asked=asked, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, filled=filled, note=note,

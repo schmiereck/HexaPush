@@ -481,3 +481,19 @@ def test_what_do_you_see_names_no_can_and_an_old_place_is_not_told():
     assert r["ok"] and "I have seen" not in r["last_word"]
     r = run_case(BY["f05"], answers(said([blue, find("blue")], *bring("blue", goal("A")), look("blue")), said([])))
     assert r["ok"] and "I have seen the blue can at goal A" in r["last_word"]
+
+
+def test_the_same_search_is_not_driven_twice():
+    r = run_case(BY["f03"], answers(*[said([find("all")], look("_"))] * 3))
+    assert r["ok"] and r["turns"] == 2 and r["last_word"].count("I have seen") == 4 and str(r["talk"]).count("All 1 commands are done") == 1
+    r = run_case(BY["f05"], answers(said([find("blue")], look("blue")), said([sure("blue", "none")], look("blue"), *bring("blue", goal("A"))), said([])))
+    assert r["ok"]                                                                          # more than the search: carried out
+
+
+@pytest.mark.parametrize("text, note", [
+    ("Bring green to goal B and leave red where it is.", True), ("Green to goal B, red must stay put.", True), ("Green to goal B but do not move red.", True),
+    ("Get the green can and leave it at goal B.", False), ("Move green to goal B.", False), ("Put the green can at goal B, then find red.", False)])
+def test_a_wish_to_spare_a_can_that_was_not_understood_is_told(text, note):
+    form = [sure("green", "none", "goal_B"), find()]
+    assert ("not understood any can as one to avoid" in openly(text, form)) == note
+    assert "not understood" not in openly(text, [sure("green", "red", "goal_B")])
