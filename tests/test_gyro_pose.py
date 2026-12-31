@@ -109,18 +109,7 @@ def test_goals_with_turned_head_do_not_count():
     assert np.allclose(q.pose, 0.0)
 
 
-def test_turn_between_last_frame_and_outside_pose_is_not_added():
-    q = GyroPose(yaw0=0.0)
-    q.gyro(0.0)
-    q.observe(*NONE)
-    q.reanchor((0.0, 0.0, 1.0), (0.03, 0.03, 0.09), {})     # waiting: the last step turned on by 7 deg after the frame
-    q.standing(7.0)
-    q.gyro(7.0)
-    q.observe(*NONE)
-    assert q.pose[2] == pytest.approx(1.0)
-
-
-def test_new_pose_from_outside():
+def test_new_pose():
     q = GyroPose()
     q.reanchor((0.3, -0.1, 1.0), (0.03, 0.03, 0.09), {2: (0.1, 0.2)})
     assert q.pending is None and np.allclose(q.pose, (0.3, -0.1, 1.0)) and list(q.cans_known()) == [False, False, True, False]

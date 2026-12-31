@@ -86,10 +86,10 @@ def test_done_counts_only_the_last_command_list_and_hides_what_the_robot_repaire
     link.publish(state="running", index=1, failed=None, log=[[0, "<DONE _ _>"]], **base)
 
     def robot():
-        link.wait(lambda cmds, **k: None)
+        link.wait(lambda cmds: None)
         link.publish(state="running", index=3, failed="lost", held=None, pose=[0.0, 0.0, 0.0], cans={"red": [0.3, 0.1]},
                      log=[[0, "<DONE _ _>"], [1, "<RUNNING _ _>"], [2, "<DONE _ _>"], [3, "<FAILED lost _>"], [4, "<DONE _ _>"], [5, "<FAILED lost _>"]])
-        link.wait(lambda cmds, **k: None)
+        link.wait(lambda cmds: None)
     t = threading.Thread(target=robot, daemon=True)
     t.start()
     r = LinkRobot(f"http://127.0.0.1:{link.port}")
@@ -231,7 +231,7 @@ class Run:
     def _run(self, reports):
         for r in reports:
             self.link.publish(state="running", pose=[0.0, 0.0, 0.0], cans={}, held=None, log=[], **r)
-            if not self.link.wait(lambda cmds, **hints: self.got.append((cmds, hints))):
+            if not self.link.wait(lambda cmds: self.got.append(cmds)):
                 break
         self.link.close()
 
@@ -259,7 +259,7 @@ def live(reports, *answers):
 def test_the_run_starts_with_the_first_commands_and_goes_on_after_a_failure():
     out, runs, notes = live([dict(index=1, failed="lost"), dict(index=4, failed=None)], [GRAB, T, RELEASE], [GRAB, T, RELEASE])
     assert out["end"] == "finished" and out["started"] and out["turns"] == 3
-    assert runs[0].commands == [GRAB, T, RELEASE] and runs[0].got == [([GRAB, T, RELEASE], {})]        # and no hints
+    assert runs[0].commands == [GRAB, T, RELEASE] and runs[0].got == [[GRAB, T, RELEASE]]
     assert "GRAB it again" in notes[-3]["robot"] or any("GRAB it again" in n.get("robot", "") for n in notes)
     runs[0].t.join(5)
     assert runs[0].poll() == 0

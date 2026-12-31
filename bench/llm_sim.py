@@ -80,7 +80,7 @@ class SimRobot:
                         self.carried_from[order.can] = tuple(env.pose)
                 self.link.publish(state="running", step=env.t, **s.status())
                 if s.asks:
-                    if not self.link.wait(lambda cmds, **hints: s.follow_up(cmds, ORIGIN, **hints)):
+                    if not self.link.wait(lambda cmds: s.follow_up(cmds, ORIGIN)):
                         return
                     since = 0
                     continue

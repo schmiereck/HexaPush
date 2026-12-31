@@ -559,12 +559,7 @@ def main() -> None:
                     print(f"[live_fsm] {'FAILED ' + stack.failed if stack.failed else 'STOP' if stack.stopped else 'Alle Befehle fertig'}: warte bis zu {wait_s:.0f} s auf einen "
                           f"Folgebefehl", flush=True)
                     t_wait = time.monotonic()
-                    if link.wait(lambda cmds, **hints: stack.follow_up(cmds, ORIGIN, **hints), stop_key, wait_s):
-                        if args.home_e3a == "gyro" and stack.follow_ups[-1]["pose"] is not None:
-                            stack.pf.standing(gyro.angle(time.monotonic() - t0))
-                        elif watch.leads and stack.follow_ups[-1]["pose"] is not None:
-                            watch.standing()
-                            stack.pf.standing(watch.angle)
+                    if link.wait(lambda cmds: stack.follow_up(cmds, ORIGIN), stop_key, wait_s):
                         stack.follow_ups[-1]["wait_s"] = round(time.monotonic() - t_wait, 1)
                         print("[live_fsm] Folgebefehle:\n  " + "\n  ".join(stack.follow_ups[-1]["commands"]), flush=True)
                         quit_req, reason, home_done = False, "steps_done", 0

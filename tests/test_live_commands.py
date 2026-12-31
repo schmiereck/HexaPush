@@ -19,9 +19,9 @@ GOAL_R = 0.32       # measured distance to goal A: just out of reach and never g
 
 
 class StandingPose(GyroPose):
-    """Always in front of goal A with the red can in the pusher, until somebody tells it another pose."""
+    """Always in front of goal A with the red can in the pusher, until ORIENT finds another pose."""
     start = (-0.43, 0.0, np.pi)
-    told, steps = [], []            # poses from outside or from ORIENT; last action of each frame
+    told, steps = [], []            # poses from ORIENT; last action of each frame
 
     def __init__(self, **kw):
         super().__init__(**kw)
@@ -203,24 +203,17 @@ def test_command_while_running_is_refused(port):
     link.close()
 
 
-def test_pose_from_outside_reaches_the_pose_memory(live, port):
+def test_pose_and_cans_from_outside_are_refused(live, port):
     def sender():
         wait_for(port, "waiting")
-        body = {"commands": ["<RELEASE _ _ _>"], "pose": [0.1, 0.0, 90]}
-        assert "rad" in ask(port, "/command", body)[1]["error"]
-        assert ask(port, "/command", dict(body, pose=[0.1, 0.0, 1.0], cans={"red": [0.2, 0.1]}))[0] == 200
-        for _ in range(500):                                            # RELEASE done: asked again
-            s = ask(port, "/status")[1]
-            if s.get("state") == "waiting" and s["finished"]:
-                break
-            time.sleep(0.02)
-        assert s["finished"] and ask(port, "/end", {})[0] == 200
+        for hint in (dict(pose=[0.1, 0.0, 1.0]), dict(cans={"red": [0.2, 0.1]})):
+            code, a = ask(port, "/command", {"commands": ["<RELEASE _ _ _>"], **hint})
+            assert code == 400 and "from outside" in a["error"]
+        assert ask(port, "/status")[1]["state"] == "waiting" and ask(port, "/end", {})[0] == 200
     done = outside(sender)
     ep, _ = live("--command-port", str(port), "--command-wait", "20")
     done()
-    assert str(ep["termination_reason"]) == "expert_done"
-    assert StandingPose.told == [((0.1, 0.0, 1.0), {0: (0.2, 0.1)})]
-    assert json.loads(str(ep["cmd_follow_ups"]))[0]["cans"] == {"red": [0.2, 0.1]}
+    assert StandingPose.told == [] and json.loads(str(ep["cmd_follow_ups"])) == []
 
 
 def test_status_tells_the_action_and_the_gyro_angle(live, port, monkeypatch):
@@ -399,7 +392,7 @@ def test_bearing_head(live, monkeypatch, server):
 FAR = "<GO _ <in _ _ <field _ _ middle _ _> _> _>"
 
 
-@pytest.mark.parametrize("how", ["pose", "nobody", "end", "no link"])
+@pytest.mark.parametrize("how", ["orient", "nobody", "end", "no link"])
 def test_lost_alarm(live, port, monkeypatch, how):
     """Goal A is measured straight ahead; a pose that looks at goal B from the middle cannot be right."""
     monkeypatch.setattr(StandingPose, "start", (0.1, 0.25, -0.35))
@@ -409,10 +402,10 @@ def test_lost_alarm(live, port, monkeypatch, how):
         assert s["failed"] == "pose_unknown"
         if how == "end":
             assert ask(port, "/end", {})[0] == 200
-        elif how == "pose":
-            assert ask(port, "/command", {"commands": [FAR], "pose": [-0.43, 0.0, 3.14]})[0] == 200
+        elif how == "orient":
+            assert ask(port, "/command", {"commands": ["<ORIENT _ _ _>", FAR]})[0] == 200
             ask(port, "/end", {}) if wait_for(port, "waiting") else None
-    done = outside(sender) if how in ("pose", "end") else lambda: None
+    done = outside(sender) if how in ("orient", "end") else lambda: None
     link = [] if how == "no link" else ["--command-port", str(port), "--command-wait", "5"]
     ep, _ = live("--command", FAR, *link, "--lost-alarm", "0.3" if how == "nobody" else "20", "--steps", "60")
     done()
@@ -420,7 +413,7 @@ def test_lost_alarm(live, port, monkeypatch, how):
     assert len(alarms) >= 1 and alarms[0]["t"] == 3
     if how == "end":
         assert str(ep["termination_reason"]) == "command_failed_pose_unknown" and not orients
-    elif how == "pose":
+    elif how == "orient":
         assert json.loads(str(ep["cmd_follow_ups"]))[0]["reason"] == "pose_unknown" and int(ep["cmd_self_orients"]) == 0
     else:
         assert int(ep["cmd_self_orients"]) >= 1 and orients and TURN_LEFT in ep["action_id"]

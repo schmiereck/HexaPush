@@ -59,8 +59,3 @@ def test_without_a_gyro_the_block_leads():
     assert w.angle == pytest.approx(angles[-1] + 5.0) and w.turn_sd == 6.0
     w.step(np.zeros((0, 0, 3), np.uint8), np.zeros((3, 48, 48), np.uint8), 0.0, 0.0, None, 5.0)       # broken picture
     assert w.angle == pytest.approx(angles[-1] + 10.0) and w.turn_sd == 6.0
-    w.standing()                                                             # pose given from outside: that turn is in it
-    w.step(view(600), np.zeros((3, 48, 48), np.uint8), 0.0, 0.0, None, 5.0)
-    assert w.angle == pytest.approx(angles[-1] + 10.0)
-    w.step(view(612), np.zeros((3, 48, 48), np.uint8), 0.0, 0.0, None, 5.0)
-    assert w.angle == pytest.approx(angles[-1] + 10.0 + d.mean(), abs=0.5)

@@ -6,7 +6,7 @@ after FAILED or when all commands are done.
                     angle in deg (left positive) at the picture of that step, so BEFORE "act"; null without a gyro pose
     POST /command   {"commands": ["<...>", ...]}  only while waiting (else 409); 400 + text for a bad sentence
                     exception: {"commands": ["<STOP _ _ _>"]} works while the robot is running; it stands, then waits
-                    optional hints, table frame of the overhead camera: "pose": [x, y, yaw in rad], "cans": {"red": [x, y]}
+                    nothing else: a pose or can positions from outside are refused (400)
     POST /ask       {"question": "<... ?>"} -> {"answer": ["<...>", ...]}  at any time, from the last status: nothing moves, the
                     commands stay as they are. IS = on the own map, SEEN = in the picture now, <FAILED not_found ..> = knows of none
     POST /end       stop waiting, the run ends as it would without the link
@@ -85,12 +85,14 @@ class CommandLink:
                     return self._send(404, {"error": "POST /command, /ask or /end"})
                 try:
                     body = json.loads(raw.decode("utf-8"))
-                    cmds, hints = body["commands"], {k: body[k] for k in ("pose", "cans") if body.get(k) is not None}
+                    cmds = body["commands"]
+                    if set(body) != {"commands"}:
+                        return self._send(400, {"error": "only commands: the robot takes no pose and no cans from outside"})
                     if not isinstance(cmds, list) or not cmds or not all(isinstance(c, str) for c in cmds):
                         raise ValueError
                 except (ValueError, KeyError, TypeError):
                     return self._send(400, {"error": 'body must be {"commands": ["<...>", ...]}'})
-                self._send(*link._ask((cmds, hints)))
+                self._send(*link._ask(cmds))
 
             def log_message(self, *_):
                 pass
@@ -125,10 +127,10 @@ class CommandLink:
         except ValueError as e:                             # GrammarError, MeaningError
             return 400, {"error": f"{type(e).__name__}: {e}"}
 
-    def _ask(self, cmds: tuple[list[str], dict] | None) -> tuple[int, dict]:
+    def _ask(self, cmds: list[str] | None) -> tuple[int, dict]:
         """HTTP thread: hand the message over and wait for the answer of the thread in wait()."""
         if not self._waiting:
-            if cmds is not None and len(cmds[0]) == 1 and _is_stop(cmds[0][0]):
+            if cmds is not None and len(cmds) == 1 and _is_stop(cmds[0]):
                 self._stop.set()
                 return 200, {"ok": True, "state": "stopping"}
             return 409, {"error": "not waiting for a command", "state": self.status()["state"]}
@@ -145,7 +147,7 @@ class CommandLink:
         return was
 
     def wait(self, accept, idle=None, sec: float | None = None) -> bool:
-        """Block until accept(commands, **hints) took a sequence (True) or /end or the time limit came (False).
+        """Block until accept(commands) took a sequence (True) or /end or the time limit came (False).
 
         accept raises ValueError for a bad sentence: the sender gets the text and may try again.
         idle() runs about 20 times a second (window, stop key). sec: other time limit for this one time."""
@@ -166,7 +168,7 @@ class CommandLink:
                     reply.put((200, {"ok": True, "state": "ended"}))
                     return False
                 try:
-                    accept(cmds[0], **cmds[1])
+                    accept(cmds)
                 except ValueError as e:
                     reply.put((400, {"error": f"{type(e).__name__}: {e}"}))
                     continue

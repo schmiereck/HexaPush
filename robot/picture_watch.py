@@ -47,11 +47,6 @@ class PictureWatch:
         self._gyro = [np.nan, np.nan]       # angle at the last two steps
         self.rows: list[tuple] = []
 
-    def standing(self) -> None:
-        """The pose was just given from outside: what the legs turned since the last picture is in it already."""
-        self.vo.reset()
-        self._stood = True
-
     def step(self, rgb, fovea, pan_deg: float, tilt_deg: float, gyro_deg: float | None, commanded_deg: float = 0.0) -> None:
         """commanded_deg: turn of the action carried out since the last call, by the table; used only if this block leads."""
         t0 = time.perf_counter()

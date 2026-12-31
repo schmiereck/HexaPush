@@ -121,11 +121,6 @@ class GyroPose(RemotePose):
                 pos[k, :2] = math.hypot(pos[k, 0], pos[k, 1]) * np.array([math.cos(b), math.sin(b)])
         return pos
 
-    def standing(self, angle_deg: float | None) -> None:
-        """The pose just given was measured now, not at the last frame: forget what the legs turned since then."""
-        self._todo = (0, 0.0)
-        self._angle = None if angle_deg is None or not math.isfinite(angle_deg) else float(angle_deg)
-
     def move(self, action: int, cycles: float = 1.0) -> None:
         self._todo = (int(action), float(cycles))
 

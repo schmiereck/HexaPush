@@ -566,21 +566,13 @@ def test_orient_with_a_can_checks_whether_it_is_still_there(silent):
     assert w.s.finished and w.s.held == (None if silent else 0)
 
 
-def test_pose_from_outside():
+def test_nobody_outside_can_tell_a_pose_or_cans():
     w = Lost(goal_commands(0)[:1], **FLIPPED, cans={0: (-0.2, 0.0)})
     w.blind = True
     w.run()
-    assert w.s.failed == "not_found"
-    w.blind = False
-    for bad in (dict(pose=(0.3, 0.1)), dict(pose=(0.3, 0.1, 90.0)), dict(pose=(2, 0, 0)), dict(cans={"red": (0, 0)}),
-                dict(pose=(0, 0, 0), cans={"pink": (0, 0)})):
-        with pytest.raises(ValueError):
-            w.s.follow_up(goal_commands(0)[:3], "llm", **bad)
-    assert w.s.failed and w.error()[0] > 0.5
-    w.s.follow_up(goal_commands(0)[:3], "llm", pose=(*w.m.pose[:2], math.remainder(w.m.pose[2], math.tau)), cans={"red": (-0.2, 0.0)})
-    assert w.error()[0] < 1e-6
-    w.run()
-    assert w.s.finished and -0.75 < w.m.cans[0][0] < -0.55
+    for hint in (dict(pose=(0.0, 0.0, 0.0)), dict(cans={"red": (0.0, 0.0)})):
+        with pytest.raises(TypeError):
+            w.s.follow_up(goal_commands(0)[:3], "llm", **hint)
 
 
 def test_orient_needs_a_pose_memory_that_can_be_set():
@@ -609,15 +601,6 @@ def test_the_outside_may_go_on_after_done():
     w.s.follow_up(goal_commands(0)[:3], "llm")
     w.run()
     assert w.s.finished and w.s.follow_ups[0]["reason"] == ""
-
-
-@pytest.mark.parametrize("where, held", [((0.3, 0.3), None), ((0.13, 0.0), 0)])
-def test_hint_tells_whether_the_can_is_still_in_the_gripper(where, held):
-    w = Lost(goal_commands(0)[:2], **FLIPPED)
-    w.s.held, w.s.failed = 0, "unreachable"
-    w.s._now = (w.s.rl.state(0.0), CaptureState())
-    w.s.follow_up(["<RELEASE _ _ _>"], "llm", pose=(0, 0, 0), cans={"red": where})
-    assert w.s.held == held
 
 
 def test_stop_ends_the_running_command_and_the_outside_goes_on():
@@ -677,11 +660,11 @@ def test_alarm_is_off_by_default():
     assert not w.s.failed and not w.s.alarms
 
 
-def test_alarm_stands_and_asks_for_the_pose():
+def test_alarm_stands_and_asks():
     w = alarmed("ask").run(20)
     assert w.s.failed == "pose_unknown" and w.s.asks and len(w.s.alarms) == 1 and w.s.i == 0
     assert "FAILED pose_unknown" in w.s.log[-1][1] and parse(w.s.log[-1][1])["reason"] == "pose_unknown"
-    w.s.follow_up(goal_commands(1), "llm", pose=tuple(w.m.pose))
+    w.s.follow_up([ORIENT, *goal_commands(1)], "llm")
     w.run()
     assert w.s.finished and len(w.s.alarms) == 1 and w.m.cans[0][0] > 0.55 and not w.s.self_orients
 

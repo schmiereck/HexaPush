@@ -28,11 +28,10 @@ free once no GRAB or TRANSPORT follows, e.g. FACE after the way home. Before tha
 counts as assisted.
 
 After FAILED, or when everything is done, the robot stands still. follow_up() takes the next commands from outside (command_link.py) and the run goes on
-with everything the robot knows. They are resolved on its own map: if that is wrong, send its pose along (and the cans, if
-known) or start with ORIENT.
+with everything the robot knows. They are resolved on its own map: if that may be wrong, start with ORIENT.
 
 lost_alarm (off by default, lost_alarm.py): the robot notices that its pose cannot be right. "ask": it stands and reports
-FAILED pose_unknown, the outside sends the pose; if nobody answers the caller uses orient_self(). "orient": it does so at once.
+FAILED pose_unknown, the outside sends ORIENT and what is left; if nobody answers the caller uses orient_self(). "orient": it does so at once.
 """
 
 from __future__ import annotations
@@ -73,7 +72,6 @@ HALF_TURN_DEG = 135.0          # on the way home: a turn at least this large may
 WALL_BIT = 1                    # bit 0 of the safety bits: no forward and no arcs without a can in the pusher
 WALL_M = 0.20                   # wall_map: rail this close ahead of the robot centre (the nose ends at 0.175), as in the training
 MAP_HOLD_M = 0.10               # capture_map: the target can is on the own map this close to the pusher centre
-HINT_SIGMA = (0.03, 0.03, math.radians(5.0))        # a pose told from outside (overhead camera)
 
 
 def goal_commands(task: int) -> list[str]:
@@ -322,19 +320,13 @@ class CommandStack:
         return bool(self.failed) or self.finished or self.stopped
 
     # -- the outside, once the robot stands ---------------------------------------------------------------------------
-    def follow_up(self, commands: list[str], origin: str, pose=None, cans: dict[str, tuple] | None = None) -> None:
-        """Replace what is left of the sequence. pose (x, y, yaw in rad) and cans {color: (x, y)} are hints from outside,
-        table frame; with a pose the old can map is dropped. Raises GrammarError / MeaningError and changes nothing if a
+    def follow_up(self, commands: list[str], origin: str) -> None:
+        """Replace what is left of the sequence. Nobody outside can tell the robot a pose or where cans are: the overhead camera is a
+        measuring tool of the lab only (user 2026-12-31). Raises GrammarError / MeaningError and changes nothing if a
         sentence is wrong; what the robot cannot do is reported as FAILED when its turn comes."""
         if not self.asks:
             raise ValueError("only after FAILED, STOP or when all commands are done")
         w = self._world(*self._now, False)
-        if pose is not None or cans is not None:
-            pose, cans = self._hint(pose, cans)
-            w.pose, w.cans, w.can_sigma = pose, {CAN_COLORS.index(c): xy for c, xy in cans.items()}, {}
-            if self.held in w.cans:                         # someone sees the can lying elsewhere: it is not in the gripper
-                g, c = body_thing("gripper", pose).xy, w.cans[self.held]
-                w.carried = self.held if math.hypot(c[0] - g[0], c[1] - g[1]) <= LOST_DIST_M else None
         held = w.carried
         for text, nxt in zip(commands, [*commands[1:], None]):
             try:
@@ -343,35 +335,16 @@ class CommandStack:
             except Refusal:
                 pass
         self.follow_ups.append(dict(t=self.t, reason="stopped" if self.stopped else self.failed or "", index=self.i, replaced=self.commands[self.i:],
-                                    commands=list(commands), origin=origin, pose=pose, cans=cans))
+                                    commands=list(commands), origin=origin))
         self.commands = self.commands[:self.i] + list(commands)
         self.origin, self.failed, self.finished, self.stopped = origin, None, False, False
         self.order, self.steps, self.held = None, 0, held
         self._regrabs_before = self.regrabs
         self._ref_steps, self._ref_over = 0, False
-        if pose is not None:
-            self.pf.reanchor(pose, HINT_SIGMA, {CAN_COLORS.index(c): xy for c, xy in cans.items()})
-            if self.held is not None:
-                self.pf.set_carried(self.held)
         self.expert.phase = "capture" if self.held is None else "push_goal"
         self._own = 0
         self.alarm.reset()
         self._point_tc()
-
-    def _hint(self, pose, cans) -> tuple[tuple, dict]:
-        """Checked hint. Cans without a pose make no sense: they would be put on a map that may be wrong."""
-        if not hasattr(self.pf, "reanchor"):
-            raise ValueError("this pose memory cannot take a pose")
-        try:
-            pose = tuple(float(v) for v in pose)
-            cans = {str(c): (float(x), float(y)) for c, (x, y) in (cans or {}).items()}
-        except (TypeError, ValueError, AttributeError):
-            raise ValueError('hint: "pose": [x, y, yaw], optionally with "cans": {"red": [x, y]}') from None
-        if len(pose) != 3 or not abs(pose[0]) <= TABLE_X or not abs(pose[1]) <= TABLE_Y or not abs(pose[2]) <= math.tau:
-            raise ValueError("pose: x, y in m on the table, yaw in rad")
-        if not all(c in CAN_COLORS and abs(x) <= TABLE_X and abs(y) <= TABLE_Y for c, (x, y) in cans.items()):
-            raise ValueError(f"cans: {', '.join(CAN_COLORS)} with x, y in m on the table")
-        return pose, cans
 
     def stop(self) -> None:
         """STOP from outside: end the running command now and stand. What is left waits for follow_up()."""
