@@ -729,6 +729,8 @@ def test_vh8_remote_pose_blocks_fov_impossible_chassis_blend_and_color_swap_ghos
     pos, vis = np.zeros((6, 2)), np.zeros(6)
     pos[2], vis[2] = (0.14, 0.05), 0.95           # new sighting at (+0.14, +0.05) -> jump=0.32 m > 0.22 m
     rp.observe(pos, vis, pan=0.0, tilt=-3.0)
+    assert np.allclose(rp.cans_world()[2], [0.25, 0.02])    # a single far sighting does not count yet (wiki/20 13.36)
+    rp.observe(pos, vis, pan=0.0, tilt=-3.0)
     assert np.allclose(rp.cans_world()[2], [0.57, 0.05])    # jumped cleanly, NOT blended into chassis (+0.45, +0.04)!
 
     # 3) Color-swap flicker onto a freshly seen can (vh8 L1 t=53..54) is blocked; genuine 3-frame swap still succeeds

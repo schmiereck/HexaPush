@@ -108,3 +108,41 @@ def test_mapped_can_corrects_pose_when_enabled():
         errs[can_fix] = math.hypot(*pf.pose[:2])
     assert errs[False] > 0.07                    # without: the slip stays
     assert errs[True] < 0.7 * errs[False]        # with: one can (2 of 3 dof) pulls it a good part back
+
+
+def _mapped(xy=(0.5, 0.0)):
+    from robot.planner.e3a_remote import RemotePose
+    rp = RemotePose()
+    rp.reanchor((0.0, 0.0, 0.0), (0.04, 0.04, 0.07), {0: xy})
+    return rp
+
+
+def _see(rp, xy, k=0):
+    rp.observe(*_percept(rp.pose, goals=(), cans={k: xy} if xy else None))
+    return rp.cans_world()[0]
+
+
+def test_far_can_sighting_counts_from_the_second_that_agrees():
+    rp = _mapped()
+    assert np.allclose(_see(rp, (0.5, 0.35)), (0.5, 0.0))       # one false sighting leaves the right place alone
+    assert np.allclose(_see(rp, (0.8, -0.3)), (0.5, 0.0))       # another one elsewhere does not confirm it
+    assert np.allclose(_see(rp, (0.5, 0.0)), (0.5, 0.0))        # seen where it is known: the waiting one is forgotten
+    assert np.allclose(_see(rp, (0.8, -0.3)), (0.5, 0.0))
+    assert np.allclose(_see(rp, (0.82, -0.28)), (0.82, -0.28))  # really moved: the second sighting takes it over
+
+
+def test_near_or_new_can_sighting_counts_at_once():
+    rp = _mapped()
+    assert _see(rp, (0.5, 0.1))[1] > 0.03
+    rp.clear_can(0)
+    assert np.allclose(_see(rp, (0.5, 0.35)), (0.5, 0.35))
+
+
+def test_waiting_far_sighting_is_forgotten_with_the_old_place():
+    for forget in (lambda rp: rp.reanchor((0.0, 0.0, 0.0), (0.04, 0.04, 0.07), {0: (0.5, 0.0)}), lambda rp: rp.set_carried(0),
+                   lambda rp: rp.clear_can(0)):
+        rp = _mapped()
+        _see(rp, (0.5, 0.35))
+        assert rp._far_n[0] == 1
+        forget(rp)
+        assert rp._far_n[0] == 0

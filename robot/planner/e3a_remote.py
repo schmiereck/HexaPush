@@ -77,6 +77,8 @@ class RemotePose:
         self._view_miss = np.zeros(4, int)
         self._cleared = np.zeros(4, bool)
         self._local_can = np.zeros(4, bool)  # True once tracked locally (responsive to moved/pushed cans)
+        # A sighting far from the known place of a can: where, and how many in a row agreed (0 = none waiting)
+        self._far, self._far_n = np.full((4, 2), np.nan), np.zeros(4, int)
         self._carried_k = -1                 # can carried on the previous decide(); cleared on each observe()
         self.pending: tuple | None = None    # new pose + sigma the server still has to be told (hexa_e3a_reset)
 
@@ -85,7 +87,7 @@ class RemotePose:
         self.pose, self.cov, self.pose_valid = np.asarray(pose, float).copy(), np.diag(np.asarray(sigma, float) ** 2), True
         self.pending = (self.pose.copy(), np.asarray(sigma, float))
         self._cans[:], self.can_age[:], self._view_miss[:], self._carried_k = np.nan, 10 ** 6, 0, -1
-        self._local_can[:], self._cleared[:] = False, False
+        self._local_can[:], self._cleared[:], self._far_n[:] = False, False, 0
         for k, xy in cans.items():
             self._cans[k], self.can_age[k], self._local_can[k] = xy, 0, True
 
@@ -129,6 +131,7 @@ class RemotePose:
         self._view_miss[k] = 0
         self._cleared[k] = False
         self._local_can[k] = True
+        self._far_n[k] = 0
         self._carried_k = int(k)
         for j in range(4):
             if j == k or self._cleared[j] or np.isnan(self._cans[j, 0]):
@@ -146,6 +149,7 @@ class RemotePose:
             self._cleared[k] = True
             self._local_can[k] = False
             self._view_miss[k] = 0
+            self._far_n[k] = 0
             if self._carried_k == k:
                 self._carried_k = -1
 
@@ -213,6 +217,15 @@ class RemotePose:
                         blocked_by_fresh = True
             if blocked_by_fresh:
                 continue
+            # Far from its known place a can counts only from the second sighting in a row that agrees: single ones are mostly
+            # another can taken for this one and wiped out a right place (ProveNet wiki/20 13.36).
+            if self._local_can[k] and not self._cleared[k] and not np.isnan(self._cans[k, 0]) and \
+                    math.hypot(wx - float(self._cans[k, 0]), wy - float(self._cans[k, 1])) > 0.22:
+                same = self._far_n[k] > 0 and math.hypot(wx - self._far[k, 0], wy - self._far[k, 1]) < 0.10
+                self._far_n[k], self._far[k] = (self._far_n[k] + 1 if same else 1), (wx, wy)
+                if self._far_n[k] < 2:
+                    continue
+            self._far_n[k] = 0
             self._view_miss[k] = 0
             self._cleared[k] = False
             if not self._local_can[k] or np.isnan(self._cans[k, 0]):
