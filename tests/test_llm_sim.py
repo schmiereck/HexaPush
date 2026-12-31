@@ -285,7 +285,7 @@ def test_a_run_that_ends_by_itself_ends_the_talk():
     out = drive("x", Script([GRAB]), lambda args: Dead(), free_port())[0]
     assert out["end"] == "the run has ended" and out["sent"] == [GRAB]
     out = drive("x", lambda talk: json.dumps({"commands": [GRAB], "say": "I have brought the can."}), lambda args: Dead(), free_port())[0]
-    assert out["say"] == ""                             # said before the robot had started, so it is no result
+    assert out["say"] == "I stopped before the order was finished (the run has ended)."        # not what was said before the start
 
 
 def test_the_last_word_says_what_was_not_watched():
@@ -342,3 +342,38 @@ def test_a_session_ends_with_the_run():
         def poll(self):
             return 1
     assert len(drive(["x", "y"], Script([GRAB], [GRAB]), lambda args: Dead(), free_port())) == 1
+
+
+# -- sessions whose first order fails (wiki/20 13.48) ---------------------------------------------------------------------
+def script(*lists):
+    left = [json.dumps({"commands": list(c), "say": "ok"}) for c in lists]
+    return lambda talk: left.pop(0) if left else json.dumps({"commands": [], "say": "ok"})
+
+
+@pytest.mark.parametrize("name, told, held", [("p1", "I did not find it", None), ("p2", "still in my gripper", "red"), ("p4", "it slipped out", None)])
+def test_the_next_order_knows_what_failed(env, name, told, held):
+    from bench.llm_sim import run_sim_dialog
+    talks = []
+    a, b = run_sim_dialog(env, name, 0, lambda talk: (talks.append(talk[1]["content"]), json.dumps({"commands": [], "say": "ok"}))[1])
+    assert told in a["last_word"] and "Everything is done" not in talks[0] and f"-> {a['last_word']}" in talks[0]
+    assert b["held_before"] == held and not b["understood"] and not b["solved"]
+
+
+def test_the_order_after_a_failure_can_be_solved(env):
+    from bench.llm_dry import bring, goal
+    from bench.llm_sim import run_sim_dialog
+    _, b = run_sim_dialog(env, "p1", 0, script(bring("green", goal("A"))))
+    assert b["understood"], b["wrong"]
+    _, b = run_sim_dialog(env, "p2", 0, script(bring("red", goal("A"))[1:]))
+    assert b["understood"] and b["held_before"] == "red", b["wrong"]
+
+
+def test_a_question_after_the_end_of_the_run_is_no_crash():
+    from bench.llm_dry import RobotGone
+    from bench.llm_link import LiveRobot
+    r = LiveRobot(f"http://127.0.0.1:{free_port()}", None)
+    assert "FAILED" in r.ask("<IS <can red _ _ _ _> ?>")[0]         # the very first order is a question: nothing runs yet
+    r.run, r.last = object(), {}
+    for call in (lambda: r.ask("<IS <can red _ _ _ _> ?>"), lambda: r.command([GRAB])):
+        with pytest.raises(RobotGone):
+            call()

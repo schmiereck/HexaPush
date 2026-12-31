@@ -105,14 +105,18 @@ class LiveRobot(LinkRobot):
 
     def ask(self, question: str) -> list[str]:
         if self.run is not None:
-            return super().ask(question)
+            try:
+                return super().ask(question)
+            except OSError:                             # over since the last order
+                raise RobotGone(GONE[0]) from None
         return answer(question, WorldState((0.0, 0.0, 0.0), {}))        # not started: it knows of no can, SEARCH has to look
 
     def command(self, texts: list[str]) -> None:
         if self.run is not None:
-            if self.run.poll() is not None:             # nobody gave an order for too long
-                raise RobotGone(GONE[0])
-            return super().command(texts)
+            try:
+                return super().command(texts)
+            except OSError:                             # nobody gave an order for too long, the run is over
+                raise RobotGone(GONE[0]) from None
         check(texts)
         self.run, self.fresh = self.launch(texts), False
         self.last = self._wait()

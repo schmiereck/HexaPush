@@ -205,6 +205,8 @@ def tidy(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str
         named = re.match(r"<(?:GRAB|TRANSPORT) <can ([a-z]+) ", t)
         now = named[1] if named else None if t.startswith("<RELEASE ") else now
         if held and t.startswith("<TRANSPORT ") and now == held:
+            if out[:2] == ["<RELEASE _ _ _>", "<ORIENT _ _ _>"]:        # as advised when it does not know where it is
+                return out
             return [x for x in out[:1] if x == "<ORIENT _ _ _>"] + out[n:] if before <= {held} | brought else out
         before |= {named[1]} if named else set()
     return out
@@ -247,7 +249,7 @@ def add_avoid(wanted: list[dict], cmds: list[str], held: str | None, brought: se
 OTHERS = re.compile(r"\b(?:touch|avoid|bump|hit|mov|leav|disturb|clear|push|knock|away)[a-z]*\b[^.]*\b(?:others?|rest|else|any|anything|all)\b", re.I)
 
 
-SPARE = re.compile(r"(?<!nothing to )\b(?:touch|avoid|bump|disturb|knock)[a-z]*\b|\bleav[a-z]*\b(?!\s+(?:it|them)\b)|\b(?:hands|keep|stay)\s+(?:off|away|clear|put)\b|\bstays?\b|\bremains?\b|\balone\b"
+SPARE = re.compile(r"(?<!nothing to )\b(?:touch|avoid|bump|disturb|knock)[a-z]*\b|\bleav[a-z]*\b(?!\s+(?:it|them|that|this)\b)|\b(?:hands|keep|stay)\s+(?:off|away|clear|put)\b|\bstays?\b|\bremains?\b|\balone\b"
                    r"|\b(?:not|never|without|don't)\s+(?:\w+\s+)?(?:hit|mov|push)[a-z]*", re.I)
 
 
@@ -305,10 +307,34 @@ def in_words(report_: str) -> str:
     return f"I have seen {name} {where}." if get("predicate") == "SEEN" else f"On my map {name} is {where}."
 
 
-def last_word(r: dict, say: str) -> str:
-    """What the human hears in the end. r: result of converse(). Where the robot was asked for cans, its own answer counts."""
+WHY = {"not_found": "I did not find it", "lost": "it slipped out of my gripper", "unreachable": "I did not get there", "pose_unknown": "I do not know where I am"}
+
+
+def not_done(r: dict) -> str:
+    """What the human (and the LLM with the next order) has to know when an order did not work out; "" = nothing to say. Made from what
+    the robot reported: an LLM that gives up often writes "done" all the same."""
+    if not r["sent"]:
+        return "" if r["end"] == "finished" else "I have done nothing: I could not make commands of this order that the robot can carry out."
+    want = list(dict.fromkeys(w["can"] for w in r["asked"] if w["do"] == "bring" and w["can"] in CAN_COLORS))
+    left, out = [c for c in want if c not in r["brought"]], []
+    if left:
+        out += [f"I have brought the {c} can." for c in want if c not in left]
+        out += [f"I have not brought the {c} can{': ' + WHY[r['trouble'][c]] if r['trouble'].get(c) in WHY else ''}." for c in left]
+    elif r["last_failed"] and not r["sent"][-1].startswith("<SEARCH "):
+        out.append(f"I have not finished: {WHY.get(r['last_failed'], 'the last command did not work')}.")
+    if r["held"]:
+        out.append(f"The {r['held']} can is still in my gripper.")
     if r["end"] != "finished":
-        return ""
+        out.append(f"I stopped before the order was finished ({r['end']}).")
+    return " ".join(out)
+
+
+def last_word(r: dict, say: str) -> str:
+    """What the human hears in the end. r: result of converse(). Where the robot was asked for cans, its own answer counts, and what
+    did not work out is told by this program."""
+    if bad := not_done(r):
+        told = [x for x in dict.fromkeys(in_words(t) for t in r["found"]) if x]
+        return " ".join(x for x in (bad, *told, r["note"] if r["sent"] else "", cannot_tell(r["sent"])) if x)
     told = [x for x in dict.fromkeys(in_words(t) for t in r["found"]) if x]
     told += ["That is only what is in the picture right now."] if told and r["now"] else []
     if told and all(w["do"] == "find" for w in r["asked"]):
@@ -321,10 +347,12 @@ NEXT = {"not_found": "Not finished: ORIENT, then send this command and the rest 
         "lost": "Not finished: the can slipped out. GRAB it again, then TRANSPORT and RELEASE.",
         "pose_unknown": "Not finished: ORIENT, then send this command and the rest again.",
         "unreachable": "Not finished: send this command and the rest again.",
+        # a turn on the spot loses the can (43 of 43 in the pixel simulator), CommandStack.orient_self sets it down first as well
+        "lost_with_can": "Not finished: RELEASE the can, ORIENT, GRAB it again, then send this command and the rest again.",
         "ambiguous": "Not finished: say more exactly which thing you mean."}
 
 
-def in_short(sent: list[str], status: dict) -> str:
+def in_short(sent: list[str], status: dict, past: bool = False) -> str:
     """The status in plain words, made from the answer of the robot alone. Belongs to the side of the LLM, not into the robot."""
     out, done = [], status.get("done", sum(t.startswith("<DONE ") for t in status["reports"]))     # "done": a real robot grabs again by itself
     if status["failed"] and sent:
@@ -335,12 +363,17 @@ def in_short(sent: list[str], status: dict) -> str:
             out.append("The robot has looked all the way round, the can is not there: do not search again. Send the rest that does not need this can, else empty commands.")
         if why == "precondition" and not status["held"] and sent[done].startswith(("<TRANSPORT ", "<RELEASE ")):
             why = "lost"                                    # it slipped out unnoticed, e.g. while turning for ORIENT
+        if why in ("not_found", "pose_unknown") and status["held"]:
+            why = "lost_with_can"
         out += [NEXT[why]] if why in NEXT else []
     elif sent:
         out.append(f"All {len(sent)} commands are done." + (" But the can is not set down yet, so you are not finished." if status["held"]
                    else " If this was all the human wanted, answer with empty commands."))
     out.append(f"The {status['held']} can is in the gripper: go on with TRANSPORT or RELEASE, not with GRAB or GO." if status["held"]
                else "The gripper is empty.")
+    if status["held"] and past:                             # left over from an order that failed
+        out[-1] = (f"The {status['held']} can is still in the gripper from an earlier order. Does the new order want this can: go on with TRANSPORT, not with GRAB. "
+                   f"Does it want another can: asked names only that other can, and the first command is RELEASE.")
     return " ".join(out)
 
 
@@ -834,10 +867,10 @@ def judge(case: Case, r: DryRobot, sent: list[str], start: dict) -> list[str]:
 
 
 # -- the talk ------------------------------------------------------------------------------------------------------------
-def _answer(sent: list[str], status: dict) -> str:
+def _answer(sent: list[str], status: dict, past: bool = False) -> str:
     if not status["cans"]:                  # an empty list reads like "no cans there": the LLM then drives to the target first
         status = {**status, "cans": "not seen yet"}
-    return f"Robot: {json.dumps(status, ensure_ascii=False)}\n{in_short(sent, status)}"
+    return f"Robot: {json.dumps(status, ensure_ascii=False)}\n{in_short(sent, status, past)}"
 
 
 def _brought(done: list[str], held: str | None, brought: set[str]) -> set[str]:
@@ -863,12 +896,25 @@ PAST_MAX = 6
 
 def past_line(text: str, r: dict, word: str) -> str:
     """An order that is over, for the orders after it: one line, not the whole talk. r: result of converse(), word: last_word()."""
-    return f"- {text} -> {' '.join(word.split()) if r['end'] == 'finished' else 'not finished: ' + r['end']}"
+    return f"- {text} -> {' '.join(word.split()) or r['end']}"
 
 
 def _before(past) -> str:
-    return "" if not past else ("Earlier orders and how they ended. They are over, never do them again; they only tell you what words like it, "
+    return "" if not past else ("Earlier orders and how they ended. They are over, do not do them again by yourself; they tell you what words like it, "
                                 "the other or the same mean now:\n" + "\n".join(list(past)[-PAST_MAX:]) + "\nThe new order:\n")
+
+
+def no_search(cmds: list[str], held: str | None) -> list[str]:
+    """With a can in the gripper the robot refuses to look round. It is asked for what it knows instead, up to the RELEASE."""
+    n = next((n for n, t in enumerate(cmds) if t.startswith("<RELEASE ")), len(cmds)) if held else 0
+    return [f"<IS <can {'?' if _about(parse(t)) == 'all' else _about(parse(t))} _ _ _ _> ?>" if k < n and _is_search(t) else t for k, t in enumerate(cmds)]
+
+
+def _is_search(text: str) -> bool:
+    try:
+        return parse(text).get("action") == "SEARCH"
+    except GrammarError:                                    # the robot says what is wrong with it
+        return False
 
 
 def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
@@ -876,10 +922,11 @@ def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
     tell(note): what the human has to know before the robot starts. r: anything with status() and command(texts) that refuses a bad
     sentence with GrammarError or MeaningError (DryRobot here, LinkRobot for the simulator and the robot). ask(messages) -> text."""
     talk = [{"role": "system", "content": SYSTEM},
-            {"role": "user", "content": f"{_before(past)}Human: {text}\n{_answer([], r.status())}"}]
+            {"role": "user", "content": f"{_before(past)}Human: {text}\n{_answer([], r.status(), bool(past))}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
     rejected, objections, brought, told, asked, unknown, tidied = None, [], set(), False, [], no_such_goal(text), 0
     filled, note, found, looked, now, last = 0, "", [], set(), False, None
+    trouble, why = {}, None                                 # can -> why it could not be brought so far; what the last commands ended with
     for turn in range(1, MAX_TURNS + 1):
         said = ask(talk)
         talk.append({"role": "assistant", "content": said})
@@ -890,7 +937,7 @@ def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
                 raise ValueError
             before = r.status()["held"]
             asked = a.get("asked") or asked                 # not there: commands from a script; empty in the end: the order still holds
-            short = tidy(asked, cmds, before, brought)
+            short = tidy(asked, no_search(cmds, before), before, brought)
             if short != cmds:                               # the talk has to say what really was carried out
                 a["commands"] = cmds = short
                 talk[-1]["content"], tidied = json.dumps(a, ensure_ascii=False), tidied + 1
@@ -939,12 +986,20 @@ def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
             break
         sent, rejected, status = sent + drive, None, r.status()
         done = status.get("done", sum(t.startswith("<DONE ") for t in status["reports"])) if drive else 0
+        if drive:
+            can, why = before, failed
+            for t in drive[:done + bool(failed)]:
+                can = _about(parse(t)) if t.startswith("<GRAB ") else can
+                if can and t.startswith(("<GRAB ", "<TRANSPORT ")):
+                    trouble.pop(can, None)
+            if failed and can and drive[done].startswith(("<GRAB ", "<TRANSPORT ")):
+                trouble[can] = failed
         brought = _brought(drive[:done], before, brought)
         for t in drive[:done + 1]:                          # also the one that FAILED: looked for, not there
             looked |= {_about(parse(t))} if t.startswith("<SEARCH ") else set()
         looked |= {_about(parse(q)) for q in questions if not failed}
         found += [t for t in status["reports"] if "<SEEN <can " in t] if drive else []
-        if failed and drive[done].startswith("<SEARCH "):
+        if failed in ("not_found", "pose_unknown") and drive[done].startswith("<SEARCH "):
             found.append(report("FAILED", failed, fill("predicate", predicate="IS", object__class="can", object__color=parse(drive[done])["object.color"])))
         for c in brought:                                   # what was seen before it was brought is no longer true
             at = max((n for n, t in enumerate(drive[:done]) if t.startswith(f"<GRAB <can {c} ")), default=-1)
@@ -955,7 +1010,7 @@ def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
         last = cmds
         told_ = f'Robot: {json.dumps({"answers": answers}, ensure_ascii=False)}\n' if answers else ""
         talk.append({"role": "user", "content": told_ + (_answer(drive, status) if drive else "That is the answer to your question. If this was all the human wanted, answer with empty commands.")})
-    return dict(end=end, sent=sent, found=found, now=now and "<SEARCH <can _ _ _ _ _> _ _>" not in sent, asked=asked, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, filled=filled, note=note,
+    return dict(end=end, sent=sent, brought=sorted(brought), trouble=trouble, last_failed=why, held=r.status()["held"], found=found, now=now and "<SEARCH <can _ _ _ _ _> _ _>" not in sent, asked=asked, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, filled=filled, note=note,
                 not_spared=not_spared(text, asked) if sent and asked else [], seconds=round(time.perf_counter() - t0, 1),
                 talk=talk[1:])
 

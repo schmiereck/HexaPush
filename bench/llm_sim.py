@@ -18,11 +18,12 @@ import math
 import threading
 import time
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
-from bench.llm_dry import CANS, CASES, NEXT, Case, converse, misunderstood, needless, ollama, unload
+from bench.llm_dry import CANS, CASES, NEXT, Case, bring, converse, goal, last_word, misunderstood, needless, ollama, past_line, unanswered, unload
 from bench.llm_link import LinkRobot
 from bench.sim_obstacle import make_scene
 from robot.language.geometry import CAN_R, MeaningError
@@ -61,31 +62,60 @@ class SimRobot:
         env._vote_for = s.expert.tc
         self.cans0 = env.cans.copy()
         self.carried_from: dict[int, tuple] = {}            # can -> true pose at the start of its last TRANSPORT: what "left" means
+        self.carry = self.slip = 0                          # TRANSPORT gives up / the can jumps out of the gripper after so many steps; 0 = never
         self.link = CommandLink(0, wait_sec=3600.0)
         self.url = f"http://127.0.0.1:{self.link.port}"
         self.error: BaseException | None = None
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
+    def next_order(self, case: Case) -> None:
+        """Another order to the same robot; only while it stands and waits. What is judged starts here."""
+        self.case, self.cans0, self.carried_from = case, self.env.cans.copy(), {}
+        self.carry = self.slip = 0
+        self.hide(None)
+
+    def hide(self, color: str | None) -> None:
+        """A can the robot does not see: it stands there, but every picture misses it."""
+        p, k = self.env.percept, None if color is None else CAN_COLORS.index(color)
+        p.__dict__.pop("sight", None)
+        if k is not None:
+            sight = p.sight
+            p.sight = lambda rel, *a: sight(np.where(np.arange(len(rel))[:, None] == k, -50.0, rel), *a)
+
+    def _jump(self, k: int) -> None:
+        """The can is taken out of the gripper and stands at the free place of these that is farthest from everything."""
+        env, sim = self.env, self.env.sim
+        spots = [(x, y) for x in (-0.35, 0.0, 0.35) for y in (-0.25, 0.0, 0.25)]
+        things = [tuple(env.pose[:2]), *(tuple(c) for j, c in enumerate(env.cans) if j != k)]
+        a, xy = sim.can_adr[k], max(spots, key=lambda p: min(math.dist(p, t) for t in things))
+        sim.data.qpos[a:a + 7] = (*xy, sim.data.qpos[a + 2], 1, 0, 0, 0)
+        env._truth()
+
     def _run(self) -> None:
-        env, s, since, order = self.env, self.env.stack, 0, None
+        env, s, since, order, carried = self.env, self.env.stack, 0, None, 0
         try:
             while True:
-                if since + 1 >= STEPS and not s.asks:
+                if (since + 1 >= STEPS or self.carry and carried >= self.carry) and not s.asks:
                     s.give_up()
                 a = env._frame()
                 if s.order is not order:
-                    order = s.order
+                    order, carried = s.order, 0
                     if order is not None and order.action == "TRANSPORT":
                         self.carried_from[order.can] = tuple(env.pose)
                 self.link.publish(state="running", step=env.t, **s.status())
                 if s.asks:
                     if not self.link.wait(lambda cmds: s.follow_up(cmds, ORIGIN)):
                         return
-                    since = 0
+                    since = carried = 0
                     continue
                 env._move(a)
                 since += 1
+                if s.order is not None and s.order.action == "TRANSPORT":
+                    carried += bool(env.held[s.order.can]) or not self.slip
+                    if self.slip and carried == self.slip:      # every time it has the can again
+                        self._jump(s.order.can)
+                        carried = 0
         except BaseException as e:                          # the other side must not wait for ever
             self.error = e
         finally:
@@ -155,11 +185,14 @@ def right_commands(case: Case):
                 at = max((j for j in range(at + 1) if plan[j].startswith("<GRAB ")), default=at)
             if any(text in last for why, text in NEXT.items() if why != "ambiguous"):
                 rest = plan[at:]
+            ask.at = at if rest else len(plan)
             if NEXT["not_found"] in last:                                # pose_unknown has the same advice
                 rest = ["<ORIENT _ _ _>"] + rest
-        ask.at = len(plan) - len([c for c in rest if c != "<ORIENT _ _ _>"])
+            elif NEXT["lost_with_can"] in last:
+                ask.at = max((j for j in range(at + 1) if plan[j].startswith("<GRAB ")), default=at)
+                rest = ["<RELEASE _ _ _>", "<ORIENT _ _ _>"] + plan[ask.at:]
         return json.dumps({"commands": rest, "say": ""})
-    ask.at = 0
+    ask.at = 1 if case.held else 0
     return ask
 
 
@@ -173,6 +206,72 @@ class Written(LinkRobot):
     def command(self, texts: list[str]) -> None:
         super().command(texts)
         self.history.append((list(texts), self.status()))
+
+
+def _want(can: str, place: str) -> dict:
+    return dict(do="bring", can=can, place=place, place_cans=[], not_touch="none")
+
+
+def giving_up(case: Case, asked: list[dict]):
+    """Instead of an LLM, for an order that is to fail: the right commands, once more after FAILED as the plain words advise, then no more."""
+    right, left = right_commands(case), [True, True]
+
+    def ask(talk) -> str:
+        a = json.loads(right(talk)) if left else {"commands": [], "say": ""}
+        left[:] = left[1:]
+        return json.dumps(dict(a, asked=asked, say="Everything is done."))         # not true: the program must not pass it on
+    return ask
+
+
+# Sessions whose first order fails (wiki/20 13.48): (first order, what the LLM would have understood, what goes wrong, second order).
+# The first is sent by a script, the second by the LLM. p: for writing the instructions; q: check set, written on 2026-12-31 before any
+# LLM saw it. holds: a can may still be in the gripper in the end.
+A, B = goal("A"), goal("B")
+SIM_DIALOGS = {n: (Case(n + "a", a, (tuple(t for c, g in to for t in bring(c, goal(g))),)), [_want(c, f"goal_{g}") for c, g in to], bad, Case(n + "b", b, (), **k))
+               for n, a, to, bad, b, k in (
+    ("p1", "Bring red to goal A.", [("red", "A")], dict(hide="red"), "Then take the green one instead.", dict(expect={"green": A})),
+    ("p2", "Bring red to goal A.", [("red", "A")], dict(carry=8), "Try again.", dict(expect={"red": A})),
+    ("p3", "Bring green to goal B.", [("green", "B")], dict(carry=8), "Set it down and bring blue to goal B.", dict(expect={"blue": B})),
+    ("p4", "Bring blue to goal A.", [("blue", "A")], dict(slip=8), "Bring it to goal B.", dict(expect={"blue": B})),
+    ("p5", "Bring red to goal A.", [("red", "A")], dict(carry=8), "Leave that. Yellow should go to goal A now.", dict(expect={"yellow": A})),
+    ("p6", "Bring blue to goal B.", [("blue", "B")], dict(carry=8), "Where are you holding it?", dict(find=("blue",))),
+    ("q1", "Bring blue to goal B.", [("blue", "B")], dict(hide="blue"), "Okay, bring yellow there instead.", dict(expect={"yellow": B})),
+    ("q2", "Bring red to goal A.", [("red", "A")], dict(carry=8), "Then bring it to goal B.", dict(expect={"red": B})),
+    ("q3", "Bring green to goal B.", [("green", "B")], dict(carry=8), "Forget it. Bring blue to goal A.", dict(expect={"blue": A})),
+    ("q4", "Bring yellow to goal A.", [("yellow", "A")], dict(slip=8), "Do that once more.", dict(expect={"yellow": A})),
+    ("q5", "Bring red to goal A and green to goal B.", [("red", "A"), ("green", "B")], dict(hide="green"), "Try the one that failed again.", dict(expect={"green": B})),
+    ("q6", "Bring blue to goal A.", [("blue", "A")], dict(hide="blue"), "What went wrong?", {}),
+    ("q7", "Bring yellow to goal B.", [("yellow", "B")], dict(carry=8), "Where is the yellow can?", dict(find=("yellow",))),
+    ("q8", "Bring green to goal A.", [("green", "A")], dict(hide="green"), "Look for it again.", dict(find=("green",))),
+)}
+
+
+def run_sim_dialog(env: RLPushEnvV2, name: str, seed: int, ask, scatter: int | None = None) -> list[dict]:
+    """Both orders to the same robot; the first one with its trouble. understood: were the commands the right ones; solved: did it work."""
+    first, asked, bad, second = SIM_DIALOGS[name]
+    sim, past, out = SimRobot(env, first, seed, scatter), [], []
+    try:
+        robot = Written(sim.url)
+        for n, case in enumerate((first, second)):
+            sim.next_order(case)
+            if n == 0:
+                sim.hide(bad.get("hide"))
+                sim.carry, sim.slip = bad.get("carry", 0), bad.get("slip", 0)
+            robot.next_order()
+            held = robot.status()["held"]
+            c = converse(robot, case.text, ask if n else giving_up(first, asked), past=past)
+            said = json.loads(c["talk"][-1]["content"]).get("say", "") if c["end"] == "finished" else ""
+            word = last_word(c, said)
+            wrong = world = None                            # the first order is meant to fail
+            if n:
+                wrong = misunderstood(replace(case, held=held), c["sent"]) + unanswered(case, c["found"]) + ([] if c["end"] == "finished" else [c["end"]])
+                world = [w for w in sim.judge() if not (case.find and "gripper" in w)]
+            out.append(dict(case=case.name, seed=seed, text=case.text, held_before=held, understood=wrong is None or not wrong, wrong=wrong or [], solved=world is None or not world, world=world or [], last_word=word,
+                            moved_cm={k: round(100 * v, 1) for k, v in sim.moved().items()}, **c))
+            past.append(past_line(case.text, c, word))
+        return out
+    finally:
+        _close(sim)
 
 
 def next_steps(history: list[tuple[list[str], dict]], end: str) -> list[tuple[str, bool]]:
@@ -192,7 +291,7 @@ def next_steps(history: list[tuple[list[str], dict]], end: str) -> list[tuple[st
         go_on = [t for t in nxt if t != "<ORIENT _ _ _>"][:1]
         again = bool(go_on) and go_on[0].startswith(f"<GRAB <can {color} ")
         if why in ("not_found", "pose_unknown"):
-            ok = nxt[:1] == ["<ORIENT _ _ _>"]
+            ok = nxt[:1] == ["<ORIENT _ _ _>"] or bool(status["held"]) and nxt[:2] == ["<RELEASE _ _ _>", "<ORIENT _ _ _>"]
         elif why == "lost" or not status["held"] and cmds[done].startswith(("<TRANSPORT ", "<RELEASE ")):
             ok = again
         elif why == "unreachable":
@@ -240,14 +339,18 @@ def run_sim_case(env: RLPushEnvV2, case: Case, seed: int, ask, scatter: int | No
                    
                     moved_cm={k: round(100 * v, 1) for k, v in sim.moved().items()}, **c)
     finally:
-        if sim.thread.is_alive():
-            try:
-                urllib.request.urlopen(urllib.request.Request(sim.url + "/end", b"{}"), timeout=5).close()
-            except OSError:
-                pass
-        sim.thread.join(30)
-        if sim.error is not None:
-            raise sim.error
+        _close(sim)
+
+
+def _close(sim: SimRobot) -> None:
+    if sim.thread.is_alive():
+        try:
+            urllib.request.urlopen(urllib.request.Request(sim.url + "/end", b"{}"), timeout=5).close()
+        except OSError:
+            pass
+    sim.thread.join(30)
+    if sim.error is not None:
+        raise sim.error
 
 
 def main() -> None:
@@ -257,6 +360,7 @@ def main() -> None:
     ap.add_argument("--url", default="http://127.0.0.1:11434")
     ap.add_argument("--cases", default="", help="names, comma separated; default all without a given fault")
     ap.add_argument("--seeds", default="0", help="comma separated: other places of the cans (3 cm) and other errors")
+    ap.add_argument("--dialogs", default="", help="p, q or one name: sessions whose first order fails")
     ap.add_argument("--group", default="", help="first letters of the case names, e.g. y")
     ap.add_argument("--scatter", type=int, default=None, help="draw the cans anew for every case and seed, with this scene seed")
     ap.add_argument("--memory", default="", help="file for the answers of the LLM: nothing is asked twice, a run can be taken up again")
@@ -270,6 +374,16 @@ def main() -> None:
     env = RLPushEnvV2(a.noise, net=net, tasks="deliver", profile=a.profile, carrying_scale=None, gyro_p=1.0, lying_p=0.0, lost_alarm=None)      # no alarm: as robot_v5 live
     names, rows, out = [n for n in a.cases.split(",") if n], [], open(a.out, "w", encoding="utf-8") if a.out else None
     llm = None if a.right else Remember(ollama(a.model, a.url), a.memory)
+    if a.dialogs:
+        if a.right:
+            ap.error("--dialogs needs --model")
+        for name in SIM_DIALOGS:
+            for r in run_sim_dialog(env, name, int(a.seeds.split(",")[0]), llm, a.scatter) if any(x in name for x in a.dialogs.split(",")) else ():
+                print(f"{r['case']} {'(script)' if r['case'][-1] == 'a' else f"understood {r['understood']} solved {r['solved']}"}  {r['text']} -> {r['last_word']}  {'; '.join(r['wrong'] + r['world'])}", flush=True)
+                if out:
+                    print(json.dumps(r, ensure_ascii=False), file=out, flush=True)
+        env.close()
+        return
     for seed in map(int, a.seeds.split(",")):
         for c in SIM_CASES:
             if names and c.name not in names or a.group and c.name[0] not in a.group:

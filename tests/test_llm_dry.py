@@ -113,7 +113,8 @@ def test_the_advice_after_a_failure_solves_the_case(name):
             return END if len(talk) > 2 else answers(todo)(talk)
         i = int(last.split("Command ")[1].split()[0]) - 1
         send = todo if "GRAB it again" in last else todo[i:]
-        return answers((["<ORIENT _ _ _>"] if "ORIENT, then" in last else []) + send)(talk)
+        first = ["<RELEASE _ _ _>", "<ORIENT _ _ _>"] if "RELEASE the can, ORIENT" in last else ["<ORIENT _ _ _>"] if "ORIENT, then" in last else []
+        return answers(first + send)(talk)
     assert run_case(BY[name], ask)["ok"]
 
 
@@ -527,3 +528,38 @@ def test_nothing_to_avoid_is_no_wish_to_spare_a_can():
     form = [sure("yellow", "none", "goal_B")]
     assert openly("Now yellow to goal B, nothing to avoid this time.", form) == ""
     assert "not understood any can" in openly("Yellow to goal B, and avoid the one at the rail.", form)
+
+
+@pytest.mark.parametrize("change, told", [
+    ({}, ""),
+    (dict(brought=[], trouble={"red": "lost"}), "I have not brought the red can: it slipped out of my gripper."),
+    (dict(asked=[sure("red", "none"), sure("blue", "none")], trouble={"blue": "not_found"}), "I have brought the red can. I have not brought the blue can: I did not find it."),
+    (dict(asked=[], last_failed="unreachable", held="red"), "I have not finished: I did not get there. The red can is still in my gripper."),
+    (dict(end="stuck"), "I stopped before the order was finished (stuck)."),
+    (dict(sent=[], brought=[]), ""),                        # impossible, the LLM says why
+    (dict(sent=[], brought=[], end="stuck"), "I have done nothing: I could not make commands of this order that the robot can carry out."),
+])
+def test_the_program_tells_what_did_not_work_out(change, told):
+    from bench.llm_dry import last_word, not_done
+    r = dict(end="finished", sent=list(bring("red", goal("A"))), asked=[sure("red", "none")], brought=["red"], trouble={}, last_failed=None, held=None,
+             found=[], note="", now=False)
+    r.update(change)
+    assert not_done(r) == told and last_word(r, "Everything is done.") == (told or "Everything is done.")
+
+
+def test_asking_for_a_can_that_is_in_the_gripper():
+    r = DryRobot({"blue": (0.3, 0.1), "red": (-0.3, 0.1)}, held="blue")
+    left = [said([find("blue")], look("blue")), END]
+    c = converse(r, "Where is the blue can?", lambda talk: left.pop(0))
+    from bench.llm_dry import last_word, no_search
+    assert c["end"] == "finished" and c["sent"] == [] and r.w.carried == 2
+    assert "in my gripper" in last_word(c, "x") and "did not find" not in last_word(c, "x")
+    after = ["<RELEASE _ _ _>", look("_")]
+    assert no_search(after, "blue") == after and no_search([look("_")], "blue") == ["<IS <can ? _ _ _ _> ?>"] and no_search([look("_")], None) == [look("_")]
+
+
+def test_with_a_can_in_the_gripper_nobody_is_told_to_turn_round():
+    from bench.llm_dry import NEXT
+    s = dict(reports=[], failed="not_found", held="blue", cans=[], done=0)
+    go = [bring("blue", goal("B"))[1]]
+    assert NEXT["lost_with_can"] in in_short(go, s) and NEXT["not_found"] in in_short(go, dict(s, held=None))

@@ -428,3 +428,18 @@ def test_search_is_for_an_llm_and_for_cans_only():
             resolve(bad, w, "llm")
     with pytest.raises(Refusal, match="precondition"):
         resolve("<SEARCH <can red _ _ _ _> _ _>", WorldState((0.0, 0.0, 0.0), {1: (0.1, 0.0)}, carried=1), "llm")
+
+
+def test_setting_down_needs_no_position():
+    w = WorldState(None, {0: (0.3, 0.0)}, {}, 0)
+    assert resolve("<RELEASE _ _ _>", w, "llm").can == 0
+    with pytest.raises(Refusal):
+        resolve("<TRANSPORT _ <in_front_of near _ <goal _ A _ _ _> _> _>", w, "llm")
+
+
+def test_the_can_in_the_gripper_can_be_named_without_being_on_the_map():
+    w = WorldState((0.2, 0.1, 0.0), {0: (0.5, 0.2)}, {}, 3)
+    for name in ("<can yellow _ _ _ _>", "_"):
+        assert resolve(f"<TRANSPORT {name} <in_front_of near _ <goal _ A _ _ _> _> _>", w, "llm").can == 3
+    with pytest.raises(Refusal, match="another can"):
+        resolve("<TRANSPORT <can red _ _ _ _> <in_front_of near _ <goal _ A _ _ _> _> _>", w, "llm")

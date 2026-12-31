@@ -286,10 +286,15 @@ def resolve(command: str | dict, w: WorldState, origin: str, next_command: str |
         if given(v, "object"):
             if v["object.class"] != "can":
                 raise MeaningError("only cans can be carried")
-            if find(v, "object.", w).can != w.carried:
+            # The one in the gripper need not be on the map: it may have been grabbed on sight, and "not found" with the can in the
+            # gripper sent the LLM off to look for it (wiki/20 13.48).
+            only_color = [k for k in v if k.startswith("object.") and v[k] != "_"] == ["object.class", "object.color"]
+            if not (only_color and v["object.color"] == CAN_COLORS[w.carried]) and find(v, "object.", w).can != w.carried:
                 raise Refusal("precondition", "another can is in the gripper")
         if w.carried in avoid:
             raise MeaningError("the can in the gripper cannot be avoided, write _ as avoid")
+        if w.pose is None and act == "RELEASE":             # setting down needs no position, and ORIENT with the can would lose it
+            return Order(**base, subject="can", can=w.carried)
         if w.pose is None:
             raise Refusal("not_found", "robot position unknown")
         if act == "RELEASE":
