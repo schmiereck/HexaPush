@@ -615,7 +615,7 @@ def test_after_a_failure_the_program_asks_for_a_whole_order_without_the_llm():
     assert "- Bring blue to goal A. -> " in str(talks[n + 2][1]) and "red" not in talks[n + 2][1]["content"].split("The new order")[0]
 
 
-@pytest.mark.parametrize("text, first", [("Bring red to goal A.", True), ("Bring blue to goal B.", False), ("Set blue down and bring red to goal A.", False)])
+@pytest.mark.parametrize("text, first", [("Bring red to goal A.", True), ("Bring blue to goal B.", False), ("Set blue down and bring red to goal A.", True)])
 def test_another_can_in_the_gripper_is_set_down_by_the_program(text, first):
     from bench.llm_dry import Session
     r, sent = DryRobot({"blue": (0.3, 0.1), "red": (-0.2, 0.2)}, held="blue"), []
@@ -625,3 +625,16 @@ def test_another_can_in_the_gripper_is_set_down_by_the_program(text, first):
     s.bad = "I have not brought the blue can: I did not get there. The blue can is still in my gripper."
     s.order(text)
     assert sent == ([["<RELEASE _ _ _>"]] if first else [])
+
+
+def test_not_seen_but_on_the_map():
+    from bench.llm_dry import last_word
+    r, left = DryRobot({"red": (0.3, 0.1)}), [said([find("red")], look("red")), END]
+
+    def blind(texts):                                       # the robot looks round and misses the can it has on its map
+        r.log, r.failed = ["<FAILED not_found _>"], "not_found"
+    r.command = blind
+    w = last_word(converse(r, "Where is the red can?", lambda talk: left.pop(0)), "x")
+    assert w.startswith("I did not find the red can. On my map the red can is ")
+    r.w.cans, left = {}, [said([find("red")], look("red")), END]
+    assert last_word(converse(r, "Where is the red can?", lambda talk: left.pop(0)), "x") == "I did not find the red can."

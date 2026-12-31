@@ -261,6 +261,11 @@ SIM_DIALOGS = {n: (Case(n + "a", a, (tuple(t for c, g in to for t in bring(c, go
     ("s6", "Bring yellow to goal B.", [("yellow", "B")], dict(carry=8), "Where is the red can?", dict(find=("red",))),
     ("s7", "Bring blue to goal B.", [("blue", "B")], dict(carry=8), "Bring green to goal A, but do not touch red.", dict(expect={"green": A}, avoid="red")),
     ("s8", "Bring green to goal B.", [("green", "B")], dict(hide="green"), "Look for the green can and bring it to goal B.", dict(expect={"green": B})),
+    # v: written after s, before any LLM saw it: the can in the gripper is named as well.
+    ("v1", "Bring red to goal A.", [("red", "A")], dict(carry=8), "Drop red right there and bring green to goal A.", dict(expect={"green": A})),
+    ("v2", "Bring yellow to goal A.", [("yellow", "A")], dict(carry=8), "Put the yellow one down. Blue goes to goal A.", dict(expect={"blue": A})),
+    ("v3", "Bring blue to goal B.", [("blue", "B")], dict(carry=8), "Bring blue to goal A and yellow to goal B.", dict(expect={"blue": A, "yellow": B})),
+    ("v4", "Bring green to goal A.", [("green", "A")], dict(carry=8), "Set green down and tell me where yellow is.", dict(find=("yellow",))),
     # r: second check set, written after q and before any LLM saw p7 to p9 or this.
     ("r1", "Bring blue to goal A and yellow to goal B.", [("blue", "A"), ("yellow", "B")], dict(hide="yellow"), "Please repeat the part that did not work.", dict(expect={"yellow": B})),
     ("r2", "Bring green to goal A and red to goal B.", [("green", "A"), ("red", "B")], dict(hide="red"), "And the missing one?", dict(expect={"red": B})),

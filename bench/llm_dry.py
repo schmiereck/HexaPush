@@ -1011,6 +1011,8 @@ def converse(r, text: str, ask, tell=lambda note: None, past=(), left_over: bool
         found += [t for t in status["reports"] if "<SEEN <can " in t] if drive else []
         if failed in ("not_found", "pose_unknown") and drive[done].startswith("<SEARCH "):
             found.append(report("FAILED", failed, fill("predicate", predicate="IS", object__class="can", object__color=parse(drive[done])["object.color"])))
+            if failed == "not_found" and (color := _about(parse(drive[done]))) in CAN_COLORS:       # not seen, but the map may know it
+                found += [t for t in r.ask(f"<IS <can {color} _ _ _ _> ?>") if not t.startswith("<FAILED ")]
         for c in brought:                                   # what was seen before it was brought is no longer true
             at = max((n for n, t in enumerate(drive[:done]) if t.startswith(f"<GRAB <can {c} ")), default=-1)
             if at >= 0 and not any(t.startswith("<SEARCH ") and _about(parse(t)) in (c, "all") for t in drive[at:done]):
@@ -1100,7 +1102,7 @@ class Session:
             return self._no_talk("asked back", f"{self.bad} {WHOLE}")
         if self.bad:
             held = r.status()["held"]
-            if held and colors_in(text) - {held} and held not in colors_in(text):       # another can is wanted now
+            if held and colors_in(text) - {held}:           # another can is named: "leave green here and take blue" was too much for the LLM
                 try:
                     r.command(["<RELEASE _ _ _>"])
                 except RobotGone as e:
