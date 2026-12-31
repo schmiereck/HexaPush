@@ -907,10 +907,15 @@ def _split(r: dict) -> str:
     return f"done: {', '.join(done)}; NOT done, failed: {', '.join(left)}. " if done and left else ""
 
 
+# Only then: with these sentences "Where is the green can?" "Take it to goal B." was no longer understood (wiki/20 13.48).
+AFTER_FAILURE = (". Does the human only ask what happened before: say it from these lines, asked and commands stay empty. "
+                 "Does the human want the rest or what failed: only the cans that are NOT done")
+FAILED_BEFORE = re.compile(r"-> .*(?:NOT done|I have not |I have done nothing|I stopped before)")
+
+
 def _before(past) -> str:
     return "" if not past else ("Earlier orders and how they ended. They are over, do not do them again by yourself; they tell you what words like it, "
-                                "the other or the same mean now. Does the human only ask what happened before: say it from these lines, asked and commands stay empty. "
-                                "Does the human want the rest or what failed: only the cans that are NOT done.\n" + "\n".join(list(past)[-PAST_MAX:]) + "\nThe new order:\n")
+                                "the other or the same mean now" + (AFTER_FAILURE if any(FAILED_BEFORE.search(p) for p in list(past)[-PAST_MAX:]) else "") + ":\n" + "\n".join(list(past)[-PAST_MAX:]) + "\nThe new order:\n")
 
 
 def no_search(cmds: list[str], held: str | None) -> list[str]:
@@ -924,6 +929,10 @@ def _is_search(text: str) -> bool:
         return parse(text).get("action") == "SEARCH"
     except GrammarError:                                    # the robot says what is wrong with it
         return False
+
+
+def _is_look(text: str) -> bool:
+    return _is_search(text) or text.startswith(("<IS ", "<SEEN "))
 
 
 def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
@@ -959,6 +968,8 @@ def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
             bad_json += 1
             talk.append({"role": "user", "content": 'Error: answer must be {"asked": [...], "commands": ["<...>", ...], "say": "..."}'})
             continue
+        if wrong and not unknown and cmds and cmds != last and all(_is_look(t) for t in cmds) and all("no TRANSPORT" in x for x in wrong):
+            wrong = []                                      # first look, then bring: sensible, and it moves no can
         again = bool(cmds) and cmds == last and not wrong and all(t.startswith(("<SEARCH ", "<SEEN ", "<IS ")) for t in cmds)
         if again or not cmds and (told or not wrong):       # again: the same search once more, it has its answer and the robot need not turn twice
             end = "finished"

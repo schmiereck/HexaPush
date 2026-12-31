@@ -563,3 +563,18 @@ def test_with_a_can_in_the_gripper_nobody_is_told_to_turn_round():
     s = dict(reports=[], failed="not_found", held="blue", cans=[], done=0)
     go = [bring("blue", goal("B"))[1]]
     assert NEXT["lost_with_can"] in in_short(go, s) and NEXT["not_found"] in in_short(go, dict(s, held=None))
+
+
+def test_looking_first_and_bringing_then_is_fine():
+    left = [said([sure("red", "none")], look("red")), said([sure("red", "none")], *bring("red", goal("A"))), END]
+    c = converse(DryRobot({"red": (0.3, 0.1)}, fresh=True), "Bring red to goal A.", lambda talk: left.pop(0))
+    assert c["end"] == "finished" and c["objections"] == [] and c["brought"] == ["red"]
+    left = [said([sure("red", "none")], look("red"))] * 3                       # only looking is not bringing
+    c = converse(DryRobot({"red": (0.3, 0.1)}, fresh=True), "Bring red to goal A.", lambda talk: left.pop(0))
+    assert c["end"] == "stuck" and c["objections"] and c["brought"] == []
+
+
+def test_the_words_about_a_failure_only_after_a_failure():
+    from bench.llm_dry import AFTER_FAILURE, _before
+    assert AFTER_FAILURE not in _before(["- Where is the green can? -> I have seen the green can at goal A."])
+    assert AFTER_FAILURE in _before(["- Red to A. -> I have not brought the red can: I did not find it."])
