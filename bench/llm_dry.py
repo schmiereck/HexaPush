@@ -25,6 +25,7 @@ from robot.language.resolver import RELEASE_BACK_M, Refusal, goal_margin, resolv
 from robot.language.world import CAN_COLORS, WorldState
 
 MAX_TURNS = 8
+SAME_FAILURE = 3                 # so often the same command may fail for the same reason, then it is over: one more try costs 25 s (13.49)
 CANS = {"red": (0.30, 0.15), "green": (-0.25, 0.20), "blue": (0.35, -0.20), "yellow": (-0.30, -0.15)}
 
 SYSTEM = """You steer a small robot on a table by sending commands. The human tells you what he wants, the robot reports back.
@@ -932,7 +933,7 @@ def converse(r, text: str, ask, tell=lambda note: None, past=(), left_over: bool
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
     rejected, objections, brought, told, asked, unknown, tidied = None, [], set(), False, [], no_such_goal(text), 0
     filled, note, found, looked, now, last = 0, "", [], set(), False, None
-    trouble, why = {}, None                                 # can -> why it could not be brought so far; what the last commands ended with
+    trouble, why, fails = {}, None, []                                 # can -> why it could not be brought so far; what the last commands ended with
     for turn in range(1, MAX_TURNS + 1):
         said = ask(talk)
         talk.append({"role": "assistant", "content": said})
@@ -1005,6 +1006,10 @@ def converse(r, text: str, ask, tell=lambda note: None, past=(), left_over: bool
             if failed and can and drive[done].startswith("<RELEASE "):
                 trouble[can] = "no_room"
         brought = _brought(drive[:done], before, brought)
+        fails = [*fails, (drive[done], failed)] if failed else [] if drive else fails
+        if len(fails) >= SAME_FAILURE and len(set(fails[-SAME_FAILURE:])) == 1:
+            end = "stuck"
+            break
         for t in drive[:done + 1]:                          # also the one that FAILED: looked for, not there
             looked |= {_about(parse(t))} if t.startswith("<SEARCH ") else set()
         looked |= {_about(parse(q)) for q in questions if not failed}

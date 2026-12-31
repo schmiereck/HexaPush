@@ -638,3 +638,17 @@ def test_not_seen_but_on_the_map():
     assert w.startswith("I did not find the red can. On my map the red can is ")
     r.w.cans, left = {}, [said([find("red")], look("red")), END]
     assert last_word(converse(r, "Where is the red can?", lambda talk: left.pop(0)), "x") == "I did not find the red can."
+
+
+@pytest.mark.parametrize("times, end", [(2, "finished"), (5, "stuck")])
+def test_the_same_failure_again_and_again_ends_the_order(times, end):
+    r, go = DryRobot({"red": (0.3, 0.1)}, faults=[("TRANSPORT", "unreachable")] * times), list(bring("red", goal("A")))
+    form, n = [sure("red", "none")], []
+
+    def ask(talk):
+        n.append(1)
+        last = talk[-1]["content"]
+        return said(form, *(go if len(n) == 1 else go[1:] if "FAILED" in last else ()))
+    c = converse(r, "Bring red to goal A.", ask)
+    assert c["end"] == end and len(n) == (4 if end == "finished" else 3)
+    assert c["trouble"] == ({} if end == "finished" else {"red": "unreachable"})
