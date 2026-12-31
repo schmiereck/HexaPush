@@ -260,7 +260,7 @@ def main() -> None:
                          "Startrichtung und die Auswertung")
     ap.add_argument("--command-port", type=int, default=0,
                     help="--commands: bei FAILED und nach dem letzten Befehl nicht enden, sondern stehen bleiben und auf Folgebefehle von aussen warten "
-                         "(HTTP auf 127.0.0.1: GET /status, POST /command, POST /end; robot/planner/command_link.py). "
+                         "(HTTP auf 127.0.0.1: GET /status, POST /command, /resume, /end; robot/planner/command_link.py). "
                          "Je Befehlsfolge gelten --steps + --home-steps Schritte; 0 = aus")
     ap.add_argument("--command-wait", type=float, default=300.0,
                     help="--command-port: so viele Sekunden auf einen Folgebefehl warten, dann endet der Lauf")
@@ -564,7 +564,7 @@ def main() -> None:
                         print("[live_fsm] Folgebefehle:\n  " + "\n  ".join(stack.follow_ups[-1]["commands"]), flush=True)
                         quit_req, reason, home_done = False, "steps_done", 0
                         total_steps = step + 1 + args.steps + args.home_steps
-                    elif no_pose and not link.ended:
+                    elif no_pose and not link.halted:
                         print("[live_fsm] Keine Pose von aussen: der Roboter orientiert sich selbst", flush=True)
                         stack.orient_self()
                         quit_req, reason, home_done = False, "steps_done", 0

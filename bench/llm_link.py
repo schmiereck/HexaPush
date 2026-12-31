@@ -14,7 +14,7 @@ from robot.language.geometry import MeaningError, can_thing
 from robot.language.grammar import render
 from robot.language.resolver import Refusal, resolve
 from robot.language.world import CAN_COLORS, WorldState
-from robot.planner.command_link import ORIGIN
+from robot.planner.command_link import ORIGIN, STOPPED
 
 GONE = ("the run has ended", "somebody stopped the robot", "the robot does not come to a stand", "the robot does not start")
 
@@ -60,6 +60,8 @@ class LinkRobot:
         code, answer = self._http("/command", {"commands": texts})
         if code == 400:
             raise MeaningError(answer.get("error", "bad sentence"))
+        if answer.get("error") == STOPPED:
+            raise RobotGone(GONE[1])
         if code != 200:
             raise RuntimeError(f"/command: {code} {answer}")
         self.seen, self.start, self.fresh = len(self.last["log"]), self.last["index"], False

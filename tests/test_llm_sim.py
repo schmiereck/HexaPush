@@ -3,6 +3,7 @@
 import json
 import re
 import threading
+import urllib.request
 
 import pytest
 
@@ -276,6 +277,28 @@ def test_the_robot_never_starts_for_an_impossible_order_or_a_bad_sentence():
 def test_somebody_who_stops_the_robot_has_the_last_word():
     out, runs, _ = live([dict(index=0, failed=None, stopped=True)], [GRAB, T, RELEASE], [GRAB, T, RELEASE])
     assert out["end"] == "somebody stopped the robot" and runs[0].got == []
+
+
+@pytest.mark.parametrize("orders", ["Bring the red can to goal A.", ["Bring the red can to goal A.", "Now bring it to goal B."]])
+def test_stop_while_the_llm_is_thinking_ends_the_session(orders):
+    """Live 2026-12-31: the robot stood after FAILED, somebody sent STOP, and 30 s later the commands of the LLM came all the same."""
+    from bench.llm_live import drive
+    port, runs, said = free_port(), [], []
+
+    def think(talk):
+        said.append(talk)
+        if len(said) == 2:                                  # the robot stands and waits, the LLM thinks, somebody says STOP
+            q = urllib.request.Request(f"http://127.0.0.1:{port}/command", json.dumps({"commands": ["<STOP _ _ _>"]}).encode())
+            urllib.request.urlopen(q, timeout=5).close()
+        return json.dumps({"commands": [GRAB, T, RELEASE], "say": "ok"})
+
+    def launch(args):
+        runs.append(Run(port, args[1:-2:2], [dict(index=0, failed="not_found")] * 3))
+        return runs[-1]
+    out = drive(orders, think, launch, port)
+    assert len(out) == 1 and out[0]["end"] == "somebody stopped the robot" and len(said) == 2 and runs[0].got == []
+    runs[0].t.join(5)
+    assert runs[0].poll() == 0
 
 
 def test_a_run_that_ends_by_itself_ends_the_talk():

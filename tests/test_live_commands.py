@@ -262,6 +262,55 @@ def test_stop_while_running(live, port):
     assert str(ep["termination_reason"]) == "command_stopped" and len(ep["action_id"]) < 400
 
 
+def test_stop_while_waiting_holds_until_somebody_takes_it_back(live, port):
+    """Live 2026-12-31: STOP was carried out like any other command, and the LLM, still thinking, set the robot off again."""
+    face = {"commands": ["<FACE _ <at _ _ <goal _ B _ _ _> _> _>"]}
+
+    def sender():
+        s = wait_for(port, "waiting")
+        assert ask(port, "/command", {"commands": ["<STOP _ _ _>"]}) == (200, {"ok": True, "state": "stopped"})
+        for _ in range(2):
+            code, a = ask(port, "/command", face)
+            assert code == 409 and "stopped" in a["error"]
+        time.sleep(0.2)
+        now = ask(port, "/status")[1]
+        assert now["state"] == "waiting" and now["stopped"] and now["step"] == s["step"] and now["log"] == s["log"]
+        assert ask(port, "/resume", {})[0] == 200 and not ask(port, "/status")[1]["stopped"]
+        assert ask(port, "/command", face)[0] == 200
+        while len(ask(port, "/status")[1].get("log", [])) <= len(s["log"]):
+            time.sleep(0.01)
+        wait_for(port, "waiting")
+        ask(port, "/end", {})
+    done = outside(sender)
+    ep, _ = live("--command-port", str(port), "--command-wait", "20")
+    done()
+    assert [f["commands"] for f in json.loads(str(ep["cmd_follow_ups"]))] == [face["commands"]]     # the STOP is none, nor what was refused
+
+
+def test_stop_while_running_holds_too_and_end_works_while_running(live, port):
+    def stop_then_send():
+        wait_for(port, "running")
+        while ask(port, "/status")[1].get("held") != "red":
+            time.sleep(0.005)
+        assert ask(port, "/command", {"commands": ["<STOP _ _ _>"]})[0] == 200
+        assert ask(port, "/resume", {})[0] == 409                       # not before it stands
+        wait_for(port, "waiting")
+        assert ask(port, "/command", {"commands": ["<RELEASE _ _ _>"]})[0] == 409
+        assert ask(port, "/end", {})[0] == 200
+
+    def end():
+        wait_for(port, "running")
+        while ask(port, "/status")[1].get("held") != "red":
+            time.sleep(0.005)
+        assert ask(port, "/end", {})[0] == 200
+    for sender in (stop_then_send, end):
+        done = outside(sender)
+        ep, _ = live("--command-port", str(port), "--command-wait", "20", "--steps", "400")
+        done()
+        assert str(ep["termination_reason"]) == "command_stopped" and len(ep["action_id"]) < 400
+        assert json.loads(str(ep["cmd_follow_ups"])) == []
+
+
 def test_raw_pictures_only_with_the_switch(live, tmp_path):
     pytest.importorskip("cv2")
     from robot.raw_frames import load

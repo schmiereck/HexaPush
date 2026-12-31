@@ -5,11 +5,14 @@ after FAILED or when all commands are done.
                     no answer at all = the run has ended. "act" = action sent to the robot in "step", "gyro" = turned
                     angle in deg (left positive) at the picture of that step, so BEFORE "act"; null without a gyro pose
     POST /command   {"commands": ["<...>", ...]}  only while waiting (else 409); 400 + text for a bad sentence
-                    exception: {"commands": ["<STOP _ _ _>"]} works while the robot is running; it stands, then waits
+                    exception: {"commands": ["<STOP _ _ _>"]} works at any time, running or waiting. The robot stands and stays
+                    where it is: "stopped" in the status, every other command is refused (409) until POST /resume. Whoever is
+                    still thinking about the next commands (the LLM) cannot set it off again (live 2026-12-31, wiki/20 13.55)
                     nothing else: a pose or can positions from outside are refused (400)
     POST /ask       {"question": "<... ?>"} -> {"answer": ["<...>", ...]}  at any time, from the last status: nothing moves, the
                     commands stay as they are. IS = on the own map, SEEN = in the picture now, <FAILED not_found ..> = knows of none
-    POST /end       stop waiting, the run ends as it would without the link
+    POST /resume    somebody takes the STOP back; the robot goes on standing until it gets commands
+    POST /end       at any time: the robot stands and the run ends as it would without the link
 
 Local machine only. The sender always counts as `llm` (wiki/20 §5 rule 1), it cannot choose its origin.
 The HTTP thread only passes messages on; everything that touches the CommandStack happens in the thread calling wait().
@@ -30,6 +33,7 @@ from robot.language.world import world_from_status
 
 ORIGIN = "llm"
 ANSWER_SEC = 10.0
+STOPPED = "stopped from outside, only POST /resume lets the robot go on"
 
 
 def plain(x):
@@ -58,6 +62,7 @@ class CommandLink:
         self._status: dict = {"state": "running"}
         self._waiting = False
         self.ended = False                  # /end came in: nobody wants the run to go on
+        self.halted = False                 # STOP came in and nobody took it back
         self._stop = threading.Event()
         self._deadline = 0.0
         self._box: queue.Queue = queue.Queue()
@@ -78,11 +83,13 @@ class CommandLink:
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 if self.path == "/end":
-                    return self._send(*link._ask(None))
+                    return self._send(*link.end())
+                if self.path == "/resume":
+                    return self._send(*link.resume())
                 if self.path == "/ask":
                     return self._send(*link.ask(raw))
                 if self.path != "/command":
-                    return self._send(404, {"error": "POST /command, /ask or /end"})
+                    return self._send(404, {"error": "POST /command, /ask, /resume or /end"})
                 try:
                     body = json.loads(raw.decode("utf-8"))
                     cmds = body["commands"]
@@ -107,6 +114,8 @@ class CommandLink:
 
     def status(self) -> dict:
         s = dict(self._status, state="waiting" if self._waiting else self._status.get("state", "running"))
+        if self.halted:
+            s["stopped"] = True
         if self._waiting:
             s["wait_left_s"] = max(0.0, self._deadline - time.monotonic())
         return s
@@ -127,12 +136,32 @@ class CommandLink:
         except ValueError as e:                             # GrammarError, MeaningError
             return 400, {"error": f"{type(e).__name__}: {e}"}
 
-    def _ask(self, cmds: list[str] | None) -> tuple[int, dict]:
+    def _halt(self) -> None:
+        self.halted = True                                  # first: a command that is just being taken finds one of the two
+        self._stop.set()
+
+    def resume(self) -> tuple[int, dict]:
+        """HTTP thread. Only once the robot stands, so that no STOP gets lost on the way."""
+        if not self._waiting or self.ended:
+            return 409, {"error": "not waiting", "state": self.status()["state"]}
+        self.halted = False
+        self._stop.clear()
+        return 200, {"ok": True, "state": "waiting"}
+
+    def end(self) -> tuple[int, dict]:
+        """HTTP thread. wait() sees `ended` at once or, if the robot is still running, as soon as it stands."""
+        self._halt()
+        self.ended = True
+        return 200, {"ok": True, "state": "ended"}
+
+    def _ask(self, cmds: list[str]) -> tuple[int, dict]:
         """HTTP thread: hand the message over and wait for the answer of the thread in wait()."""
+        if len(cmds) == 1 and _is_stop(cmds[0]):
+            self._halt()
+            return 200, {"ok": True, "state": "stopped" if self._waiting else "stopping"}
+        if self.halted:
+            return 409, {"error": STOPPED}
         if not self._waiting:
-            if cmds is not None and len(cmds) == 1 and _is_stop(cmds[0]):
-                self._stop.set()
-                return 200, {"ok": True, "state": "stopping"}
             return 409, {"error": "not waiting for a command", "state": self.status()["state"]}
         reply: queue.Queue = queue.Queue()
         self._box.put((cmds, reply))
@@ -142,7 +171,7 @@ class CommandLink:
             return 409, {"error": "the run went on or ended before the message was read"}
 
     def stop_asked(self) -> bool:
-        """True once after a STOP came in."""
+        """True once after a STOP (or /end) came in."""
         was, _ = self._stop.is_set(), self._stop.clear()
         return was
 
@@ -152,21 +181,21 @@ class CommandLink:
         accept raises ValueError for a bad sentence: the sender gets the text and may try again.
         idle() runs about 20 times a second (window, stop key). sec: other time limit for this one time."""
         self._refuse_late()
-        self._stop.clear()
+        if not self.halted:
+            self._stop.clear()
         self._deadline = time.monotonic() + (self.wait_sec if sec is None else float(sec))
         self._waiting = True
         try:
-            while time.monotonic() < self._deadline:
+            while time.monotonic() < self._deadline and not self.ended:
                 if idle is not None:
                     idle()
                 try:
                     cmds, reply = self._box.get(timeout=0.05)
                 except queue.Empty:
                     continue
-                if cmds is None:
-                    self.ended = True
-                    reply.put((200, {"ok": True, "state": "ended"}))
-                    return False
+                if self.halted:
+                    reply.put((409, {"error": STOPPED}))
+                    continue
                 try:
                     accept(cmds)
                 except ValueError as e:
@@ -189,4 +218,4 @@ class CommandLink:
         self._srv.server_close()
 
 
-__all__ = ["CommandLink", "ORIGIN"]
+__all__ = ["CommandLink", "ORIGIN", "STOPPED"]
