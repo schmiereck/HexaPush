@@ -1044,6 +1044,8 @@ def misunderstood(case: Case, sent: list[str]) -> list[str]:
         v = parse(t)
         if v.get("action") == "GRAB":
             held = v["object.color"] if v["object.class"] == "can" else None
+        elif v.get("action") == "RELEASE":
+            held = None
         elif v.get("action") == "TRANSPORT" and held:
             last[held] = {k: x for k, x in v.items() if not k.startswith("object.")}
     for c, to in case.expect.items():

@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from bench.llm_dry import (CASES, DIALOGS, PAST_MAX, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, cannot_tell, converse, disagree, goal, in_short, in_words, misunderstood,
+from bench.llm_dry import (CASES, Case, DIALOGS, PAST_MAX, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, cannot_tell, converse, disagree, goal, in_short, in_words, misunderstood,
                            no_such_goal, not_spared, one_known, openly, run_case, run_dialog, sentence_pattern, tidy)
 from robot.language.grammar import parse
 
@@ -578,3 +578,10 @@ def test_the_words_about_a_failure_only_after_a_failure():
     from bench.llm_dry import AFTER_FAILURE, _before
     assert AFTER_FAILURE not in _before(["- Where is the green can? -> I have seen the green can at goal A."])
     assert AFTER_FAILURE in _before(["- Red to A. -> I have not brought the red can: I did not find it."])
+
+
+def test_after_the_release_nothing_is_carried_any_more():
+    case = Case("x", "", (), {"green": goal("A")}, held="yellow")
+    green = bring("green", goal("A"))
+    assert misunderstood(case, ["<RELEASE _ _ _>", green[1], *green]) == []
+    assert misunderstood(case, [bring("yellow", goal("A"))[1], "<RELEASE _ _ _>", *green]) == ["yellow brought away unasked"]
