@@ -8,7 +8,7 @@ import pytest
 from robot.language.describe import answer, receive, statement, success_statement
 from robot.language.geometry import CAN_R, PLACES, MeaningError, body_thing, can_thing
 from robot.language.grammar import BLOCKS, MEASURE, GrammarError, fill, kind_of, parse, render, slots
-from robot.language.resolver import RELEASE_BACK_M, RELEASE_MIN_M, Refusal, check, find, resolve
+from robot.language.resolver import RELEASE_BACK_M, RELEASE_MORE_M, Refusal, check, find, resolve
 from robot.language.vectors import Codebook
 from robot.language.world import WorldState, world_from_e3a
 
@@ -220,14 +220,13 @@ def test_release_needs_room_behind():
     assert resolve("<RELEASE _ _ _>", carrying(R, (0.2, 0.0), blue=(-0.15, 0.0)), "llm").can == R
 
 
-def test_release_walks_back_as_far_as_there_is_room():
-    full = resolve("<RELEASE _ _ _>", carrying(R, (0.0, 0.0)), "llm").room_m
-    assert full == RELEASE_BACK_M
-    rooms = [resolve("<RELEASE _ _ _>", carrying(R, (x, 0.0)), "llm").room_m for x in (-0.36, -0.39, -0.42)]
-    assert rooms == sorted(rooms, reverse=True) and rooms[0] > rooms[-1] >= RELEASE_MIN_M       # the rail comes closer
-    w = carrying(R, (0.0, 0.0))
-    w.pose = (0.68, 0.0, 0.0)                               # pushed off the table on its map, at goal B: the way back leads onto it
-    assert resolve("<RELEASE _ _ _>", w, "llm").room_m == RELEASE_BACK_M
+def test_release_walks_further_back_only_where_it_is_free_for_sure():
+    room = lambda x, **cans: resolve("<RELEASE _ _ _>", carrying(R, (x, 0.0), **cans), "llm").room_m
+    assert room(0.0) == RELEASE_MORE_M
+    rooms = [room(x) for x in (-0.33, -0.36, -0.40)]            # the rail comes closer
+    assert rooms == sorted(rooms, reverse=True) and rooms[0] > rooms[-1] == 0.0
+    # Not in the way for sure, so it is no reason to refuse, but no reason to walk further either.
+    assert room(0.2, blue=(-0.15, 0.0)) == 0.0 and room(0.2, blue=(-0.40, 0.0)) == RELEASE_MORE_M
 
 
 SMALL = ["<GO _ <in_front_of 30cm _ <you _ _ _ _ _> _> _>", "<FACE _ <at _ _ <goal _ A _ _ _> _> _>",

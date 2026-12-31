@@ -891,15 +891,14 @@ def _release(x, stuck=False, steps=5):
     return w, w.actions.count(BACKWARD)
 
 
-def test_release_walks_back_as_far_as_there_is_room():
-    assert [_release(x)[1] for x in (0.0, -0.45)] == [5, 5] and _release(0.0, steps=3)[1] == 3
-    w, n = _release(-0.54)                                       # 10 cm: as before, not refused and not into the rail
-    assert w.s.finished and n == 3 and w.m.pose[0] >= -0.64
-    w, n = _release(-0.58)                                       # 6 cm: refused until 2026-12-31
-    assert w.s.finished and 1 <= n <= 2 and w.m.pose[0] >= -0.65
-    assert _release(-0.62)[0].s.failed == "unreachable"
+def test_release_walks_further_back_only_where_it_is_free_for_sure():
+    assert [_release(x)[1] for x in (0.0, -0.40)] == [5, 5] and _release(0.0, steps=3)[1] == 3
+    w, n = _release(-0.53)                                       # 11 cm: as with release_steps=3
+    assert w.s.finished and n == 3
+    assert _release(-0.58)[0].s.failed == "unreachable"
 
 
-def test_release_without_success_ends_where_the_room_ends():
-    w, n = _release(-0.56, stuck=True)
-    assert w.s.failed == "unreachable" and n <= 3 and w.m.pose[0] >= -0.66 and w.s.held == 0
+def test_release_goes_on_while_the_can_is_in_the_gripper():
+    for steps in (3, 5):
+        w, n = _release(-0.53, stuck=True, steps=steps)
+        assert w.s.failed == "unreachable" and n == 12 and w.s.held == 0
