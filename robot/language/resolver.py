@@ -222,6 +222,12 @@ def goal_margin(g: Goal, xy: XY, r: float, w: WorldState) -> float:
                   _current(g.anchor2, w) if g.anchor2 else None)
 
 
+def place_named(v: dict[str, str], can: int, w: WorldState) -> float:
+    """Does the can stand where the target block of a statement says? >= 0: yes. Raises Refusal for an unknown anchor."""
+    g, _ = _goal(v, w)
+    return -math.inf if g.anchor.can == can else goal_margin(g, w.cans[can], CAN_R, w)
+
+
 # -- command -> order --------------------------------------------------------------------------------------------------
 def resolve(command: str | dict, w: WorldState, origin: str, next_command: str | dict | None = None,
             allow_small: bool = False) -> Order:
@@ -253,6 +259,16 @@ def resolve(command: str | dict, w: WorldState, origin: str, next_command: str |
                 raise MeaningError("only cans can be avoided")
             avoid = (t.can,)
     base.update(avoid=avoid, avoid_unseen=unseen)
+
+    if act == "SEARCH":                                         # no pose needed to look; without a colour all cans are meant
+        if v["object.class"] != "can" or any(v[f"object.{k}"] != "_" for k in ("mark", "part", "selection", "place.relation")):
+            raise MeaningError("SEARCH looks for a can of one colour or for all cans, nothing more yet")
+        if avoid:
+            raise MeaningError("SEARCH stays on the spot, write _ as avoid")
+        if w.carried is not None:
+            raise Refusal("precondition", "turning on the spot loses the can in the gripper")
+        c = v["object.color"]
+        return Order(**base, can=None if c == "_" else CAN_COLORS.index(c))
 
     if act == "GRAB":
         if w.carried is not None:
@@ -347,6 +363,8 @@ def check(o: Order, w: WorldState) -> Verdict:
         return Verdict(True, True, math.inf)
     if o.action == "ORIENT":
         return Verdict(w.pose is not None, True, math.inf)
+    if o.action == "SEARCH":
+        return Verdict(bool(w.seen) if o.can is None else o.can in w.seen, True, math.inf)
     if o.action == "GRAB":
         return Verdict(w.carried == o.can, True, math.inf)
     if o.action == "RELEASE":

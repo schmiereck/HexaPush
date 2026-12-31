@@ -10,6 +10,7 @@ they are. Skills:
     GO                          _route + E2 + E1
     FACE, LOOK                  E2, head
     ORIENT                      one turn on the spot, then a new pose for the pose memory (orient.py)
+    SEARCH                      turn on the spot until the can is seen (no colour: one whole turn, all cans)
 
 The checker alone decides when a command is finished; at a goal it also asks for the measured distance (arrival.py), anywhere
 else the can has to be inside the tolerance by a reserve (FREE_RESERVE_M). Before the first GRAB the robot looks around for the
@@ -41,7 +42,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from robot.language.describe import answer, receive, report, success_statement
+from robot.language.describe import answer, receive, report, seen, success_statement
 from robot.language.geometry import CAN_R, GRIPPER_AHEAD, TABLE_X, TABLE_Y, MeaningError, body_thing
 from robot.language.grammar import GrammarError, parse
 from robot.language.resolver import Order, Refusal, check, resolve
@@ -56,10 +57,11 @@ from .orient import LAST, SIGMA, Turn
 from .avoid_net import TwoNets
 from .rl_push import OBS_V2_DIM, RL_ACT_DIM, RLPushStack, build_obs_v2, legal_action_mask, ray_wall_dists
 
-STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40}
+STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40, "SEARCH": 45}
 NEARER_M = 0.05                 # what counts as nearer for no_progress_steps
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
 LOST_STEPS = 3                  # ... in this many sightings
+SEE_TIMES = 2                   # SEARCH: a can counts as seen after this many pictures, one alone may be something yellow behind the table
 SEARCH_STEPS = 30               # turn on the spot this long before not_found is reported; also for the cans a target names
 FREE_RESERVE_M = 0.02           # DONE away from the goals: this far inside the tolerance (at most half of it), the own pose is 7-13 cm off
 MAX_SELF_ORIENTS = 2            # per run; after that the robot goes on with the pose it has
@@ -167,6 +169,8 @@ class CommandStack:
         self.alarms: list[dict] = []        # when, and what the robot believed
         self.self_orients = 0
         self._own = 0                       # commands put in by orient_self() that are still to do
+        self._found = [0] * 4               # SEARCH: pictures with this can so far
+        self._wound0 = 0.0                  # ... and `wound` when it began
         self._point_tc()
 
     # -- the interface of the other stacks ---------------------------------------------------------------------------
@@ -278,7 +282,7 @@ class CommandStack:
         if not busy or cs.pixel_target_in_pusher or (st.can_known[k] and int(st.can_age_steps[k]) == 0):
             self._blind = [self.wound, self.wound]
         self._blind = [min(self._blind[0], self.wound), max(self._blind[1], self.wound)]
-        if (st.can_known[k] and not self._looking) or (self.order is not None and not busy):
+        if (st.can_known[k] and not self._looking) or (self.order is not None and not busy and self.order.action != "SEARCH"):
             self._search_dir = None
 
     def _other_way(self, a: int) -> int:
@@ -400,6 +404,7 @@ class CommandStack:
                     held=None if self.held is None else CAN_COLORS[self.held], pose=self.pf.pose,
                     pose_valid=bool(self.pf.pose_valid), sigma=np.sqrt(np.diag(self.pf.cov)),
                     cans={c: xy[k] for k, c in enumerate(CAN_COLORS) if known[k]},
+                    seen=[c for k, c in enumerate(CAN_COLORS) if known[k] and int(self.pf.can_age[k]) == 0],
                     goal_range=seen[-1][0] if seen else None, twist=round(self.wound, 1),
                     no_progress_steps=self.no_progress_steps)
 
@@ -485,6 +490,8 @@ class CommandStack:
         self.range.reset(self.rl.tg if self._to_goal(o) else None)
         if o.action == "ORIENT":
             self.turn, self._turned = Turn(), 0.0
+        if o.action == "SEARCH":
+            self._found, self._wound0 = [0] * 4, self.wound
         return None
 
     def _set_goal(self, st: E3aState, xy) -> None:
@@ -507,6 +514,16 @@ class CommandStack:
                 self.orients.append(dict(t=self.t, frames=self.turn.frames, margin=round(self.turn.margin, 1),
                                          pose=self.turn.pose.tolist() if done else None))
             return None if done else "not_found" if last else ""
+        if o.action == "SEARCH":
+            for k in range(4):
+                self._found[k] += bool(st.can_known[k]) and int(st.can_age_steps[k]) == 0
+            there = {k for k in range(4) if self._found[k] >= SEE_TIMES and st.can_known[k]}
+            round_ = abs(self.wound - self._wound0) >= 360.0 or self.steps >= STEP_LIMIT["SEARCH"]
+            if not (len(there) == 4 or round_ if o.can is None else o.can in there or round_):
+                return ""
+            if not (there if o.can is None else o.can in there):
+                return "not_found"
+            return None if st.pose_valid else "pose_unknown"
         if o.action == "RELEASE":
             if self.steps >= self.release_steps and not cs.pixel_target_in_pusher:
                 return None
@@ -586,7 +603,8 @@ class CommandStack:
         if reason is None:
             self.held = {"GRAB": o.can, "RELEASE": None}.get(o.action, self.held)
             w = self._world(st, cs, False)
-            self.log.append((self.t, report("DONE", "_", success_statement(o, w))))
+            there = [k for k in range(4) if self._found[k] >= SEE_TIMES and k in w.cans] if o.can is None else [o.can]
+            self.log += [(self.t, r) for r in (seen(there, w) if o.action == "SEARCH" else [report("DONE", "_", success_statement(o, w))])]
             if o.action == "ORIENT":                        # also the heading and what is in the gripper
                 self.log += [(self.t, s) for q in ("<FACES <me _ _ _ _ _> ?>", "<IS ? <in _ _ <gripper _ _ _ _ _> _>>")
                              for s in answer(q, w)]
@@ -651,6 +669,10 @@ class CommandStack:
             a = TURN_LEFT if abs(float(pan)) <= 1.0 else LOOK_HOME
             self.rl.last = (Subgoal(np.zeros(2), phase_tag="orient"), a, a, None)
             return a
+        if o.action == "SEARCH":
+            self._looking = True
+            ex.phase = "search"
+            return self._act(Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search"), st, cs)
         if o.action == "RELEASE":
             ex.phase = "release"
             return self._act(Subgoal(np.array([-0.10, 0.0]), tol_pos_m=0.0, reverse_ok=True, phase_tag="release"), st, cs)

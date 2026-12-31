@@ -27,8 +27,8 @@ REPORT = ["status", "reason", ("statement", STATEMENT)]
 BLOCKS = {"action": COMMAND, "predicate": STATEMENT, "status": REPORT}
 
 CORE = {
-    "action": ["GO", "FACE", "LOOK", "GRAB", "TRANSPORT", "RELEASE", "STOP", "ORIENT"],
-    "predicate": ["IS", "LOOKS", "FACES"],                  # place, camera, body
+    "action": ["GO", "FACE", "LOOK", "GRAB", "TRANSPORT", "RELEASE", "STOP", "ORIENT", "SEARCH"],
+    "predicate": ["IS", "LOOKS", "FACES", "SEEN"],          # place on the own map, camera, body, in the picture now
     "status": ["DONE", "RUNNING", "FAILED"],
     "reason": ["not_found", "ambiguous", "unreachable", "precondition", "lost", "not_allowed",
                "pose_unknown"],                         # the robot no longer knows where it is (lost: the can is gone)
@@ -53,6 +53,7 @@ RULES = {
     "GO": ("body", "yes"), "FACE": ("no", "yes"), "LOOK": ("no", "yes"), "GRAB": ("yes", "no"),
     "TRANSPORT": ("opt", "yes"), "RELEASE": ("opt", "no"), "STOP": ("no", "no"),
     "ORIENT": ("no", "no"),                                 # find out where you are and tell me
+    "SEARCH": ("yes", "no"),                                # look around until the can is seen and say where it is
 }
 MEASURE = re.compile(r"(\d+(?:\.\d+)?)(mm|cm|m)")
 METERS = {"mm": 0.001, "cm": 0.01, "m": 1.0}

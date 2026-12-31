@@ -424,3 +424,29 @@ def test_lost_alarm(live, port, monkeypatch, how):
         assert json.loads(str(ep["cmd_follow_ups"]))[0]["reason"] == "pose_unknown" and int(ep["cmd_self_orients"]) == 0
     else:
         assert int(ep["cmd_self_orients"]) >= 1 and orients and TURN_LEFT in ep["action_id"]
+
+
+RED = {"question": "<IS <can red _ _ _ _> ?>"}
+
+
+def test_questions_are_answered_and_move_nothing(live, port):
+    def sender():
+        wait_for(port, "waiting")
+        code, a = ask(port, "/ask", RED)
+        assert code == 200 and "<can red " in a["answer"][0]
+        assert ask(port, "/ask", {"question": "<GRAB <can red _ _ _ _> _ _>"})[0] == 400 and ask(port, "/ask", {})[0] == 400
+        assert ask(port, "/status")[1]["state"] == "waiting" and ask(port, "/end", {})[0] == 200
+    done = outside(sender)
+    ep, _ = live("--command-port", str(port), "--command-wait", "20")
+    done()
+    assert json.loads(str(ep["cmd_follow_ups"])) == []
+
+
+def test_questions_while_the_robot_drives_and_before_the_first_picture(port):
+    from robot.planner.command_link import CommandLink
+    link = CommandLink(port, 1.0)
+    assert ask(port, "/ask", RED)[0] == 409
+    link.publish(state="running", pose=np.zeros(3), cans={"red": np.array([0.3, 0.1])}, held=None, failed=None, seen=[])
+    assert ask(port, "/ask", RED)[1]["answer"][0].startswith("<IS <can red ") and ask(port, "/status")[1]["state"] == "running"
+    assert ask(port, "/ask", {"question": "<SEEN <can red _ _ _ _> ?>"})[1]["answer"][0].startswith("<FAILED not_found ")
+    link.close()

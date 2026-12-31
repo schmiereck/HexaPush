@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 
-from .geometry import PLACES, MeaningError, Thing, body_thing, can_thing, margin, view
+from .geometry import PLACES, MeaningError, Thing, body_thing, can_thing, gap, margin, view
 from .grammar import fill, given, kind_of, parse, render
-from .resolver import Order, Refusal, find, resolve
+from .resolver import Order, Refusal, find, place_named, resolve
 from .world import CAN_COLORS, WorldState
 
 _GOALS = [t for t in PLACES if t.cls == "goal"]
@@ -57,6 +57,12 @@ def statement(t: Thing, w: WorldState) -> dict[str, str]:
     return fill("predicate", predicate="IS", **_object(t), **where(t, w))
 
 
+def seen(cans, w: WorldState, status: str = "DONE") -> list[str]:
+    """What SEARCH found: a report with the first can, a statement for every further one. SEEN: during this search."""
+    st = [statement(can_thing(k, w.cans[k]), w) | {"predicate": "SEEN"} for k in sorted(cans)]
+    return [report(status, "_", st[0])] + [render(s) for s in st[1:]]
+
+
 def report(status: str, reason: str = "_", stmt: dict[str, str] | None = None) -> str:
     v = fill("status", status=status, reason=reason)
     if stmt:
@@ -96,7 +102,7 @@ def receive(text: str, w: WorldState, origin: str, next_text: str | None = None,
         o = resolve(text, w, origin, next_text, allow_small)
     except Refusal as e:
         return None, [report("FAILED", e.reason, statement(t, w)) for t in e.candidates] or [report("FAILED", e.reason)]
-    if o.action in ("STOP", "ORIENT"):
+    if o.action in ("STOP", "ORIENT", "SEARCH"):
         return o, [report("RUNNING")]
     t = can_thing(o.can, w.cans[o.can]) if o.can is not None and o.can in w.cans else body_thing("robot", w.pose)
     out = [report("RUNNING", "_", statement(t, w))]
@@ -108,33 +114,58 @@ def receive(text: str, w: WorldState, origin: str, next_text: str | None = None,
 
 
 def answer(question: str, w: WorldState) -> list[str]:
-    """Statement with ? -> the same statement filled in; one line per match, [] if nothing is known."""
+    """Statement with ? -> the same statement filled in, one line per match. Never empty: <FAILED not_found <..>> means "I know of
+    none", <FAILED pose_unknown <..>> "I do not know where I am". IS is what the map says, SEEN only what is in the picture now."""
     v = parse(question)
     if kind_of(v) != "predicate" or "?" not in v.values():
         raise MeaningError("not a question")
+    asked = {k: x for k, x in v.items() if x != "?"}
+    no = lambda why: [report("FAILED", why, {k: "_" if x == "?" else x for k, x in v.items()})]  # noqa: E731
+    pred, cls, color = v["predicate"], v["object.class"], v["object.color"]
+    where_ = v["target.relation"] == "?"
     in_gripper = v["target.relation"] == "in" and v["target.anchor.class"] == "gripper"
-    if v["predicate"] == "IS" and in_gripper:
+    if pred == "IS" and in_gripper:
         if w.carried is None:
             return [render(fill("predicate", predicate="IS", object__class="nothing", target__relation="in",
                                 target__anchor__class="gripper"))]
         return [render(fill("predicate", predicate="IS", object__class="can", object__color=CAN_COLORS[w.carried],
                             target__relation="in", target__anchor__class="gripper"))]
-    if v["target.relation"] == "?" and given(v, "object"):
-        if v["predicate"] == "IS":
-            try:
-                return [render(statement(find(v, "object.", w), w))]
-            except Refusal as e:
-                return [render(statement(t, w)) for t in e.candidates]
+    if pred in ("IS", "SEEN") and cls == "can":
+        if any(v[f"object.{k}"] != "_" for k in ("mark", "part", "selection", "place.relation")):
+            raise MeaningError("ask for a can by its colour, or with ? for all cans")
+        cans = [k for k in sorted(w.cans) if color in ("_", "?", CAN_COLORS[k]) and (pred == "IS" or k in w.seen)]
         if w.pose is None:
-            return []
-        yaw = w.pose[2] + (math.radians(w.head_pan_deg) if v["predicate"] == "LOOKS" else 0.0)
+            return no("pose_unknown")
+        if where_:
+            return [render(statement(can_thing(k, w.cans[k]), w) | {"predicate": pred}) for k in cans] or no("not_found")
+        if color == "?" and "?" not in {x for k, x in v.items() if k.startswith("target.")}:       # which can is there?
+            try:
+                cans = [k for k in cans if k != w.carried and place_named(v, k, w) >= 0]
+            except Refusal as e:
+                return no(e.reason)
+            return [render({**v, "object.color": CAN_COLORS[k]}) for k in cans] or no("not_found")
+    if cls == "robot" and v["target.relation"] == "at" and v["target.distance"] == "?" and len(asked) == len(v) - 1 and pred == "IS":
+        if w.pose is None:
+            return no("pose_unknown")
+        try:
+            t = find(v, "target.anchor.", w)
+        except Refusal as e:
+            return no(e.reason)
+        me = body_thing("robot", w.pose)                        # free space in between, as in a command with a measure
+        return [render({**v, "target.distance": f"{max(0, round(100 * gap(me.xy, me.radius, t)))}cm"})]
+    if where_ and cls == "robot" and pred != "SEEN":
+        if w.pose is None:
+            return no("pose_unknown")
+        if pred == "IS":
+            return [render(statement(body_thing("robot", w.pose), w))]
+        yaw = w.pose[2] + (math.radians(w.head_pan_deg) if pred == "LOOKS" else 0.0)
         things = [can_thing(k, xy) for k, xy in w.cans.items() if k != w.carried] + _GOALS
         off = lambda t: abs(math.remainder(math.atan2(t.xy[1] - w.pose[1], t.xy[0] - w.pose[0]) - yaw, math.tau))  # noqa: E731,E501
         t = min(things, key=off)
         kw = {"target__anchor__color": CAN_COLORS[t.can]} if t.can is not None else {"target__anchor__mark": t.mark}
-        return [render(fill("predicate", predicate=v["predicate"], object__class="robot", target__relation="at",
+        return [render(fill("predicate", predicate=pred, object__class="robot", target__relation="at",
                             target__anchor__class=t.cls, **kw))]
     raise MeaningError("this question is not supported yet")
 
 
-__all__ = ["statement", "report", "success_statement", "receive", "answer", "where"]
+__all__ = ["statement", "report", "seen", "success_statement", "receive", "answer", "where"]

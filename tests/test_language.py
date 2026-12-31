@@ -354,7 +354,7 @@ def test_questions():
     assert answer("<FACES <me _ _ _ _ _> ?>", w) == ["<FACES <me _ _ _ _ _> <at _ _ <goal _ B _ _ _> _>>"]
     assert answer("<IS ? <in _ _ <gripper _ _ _ _ _> _>>", world()) == [
         "<IS <nothing _ _ _ _ _> <in _ _ <gripper _ _ _ _ _> _>>"]
-    assert answer("<IS <can green _ _ _ _> ?>", w) == []
+    assert answer("<IS <can green _ _ _ _> ?>", w) == ["<FAILED not_found <IS <can green _ _ _ _> _>>"]
 
 
 def test_world_from_e3a_with_the_real_contracts():
@@ -384,3 +384,47 @@ def test_a_can_to_be_avoided_that_is_not_on_the_map_is_reported_not_refused():
     assert o.avoid == (2,) and not o.avoid_unseen and len(reports) == 1
     del w.cans[0]                                           # the can to be grabbed is still needed
     assert receive("<GRAB <can red _ _ _ _> _ <can blue _ _ _>>", w, "llm") == (None, ["<FAILED not_found _>"])
+
+
+# -- asking the robot and searching (concept 9.5) -------------------------------------------------------------------------
+def test_seen_is_the_picture_and_is_the_map():
+    w = WorldState((0.0, 0.0, 0.0), {0: (0.3, 0.1), 2: (-0.66, 0.0)}, seen=frozenset({0}))
+    at_a = "<in_front_of near _ <goal _ A _ _ _> _>"
+    assert answer("<IS <can ? _ _ _ _> ?>", w)[1] == f"<IS <can blue _ _ _ _> {at_a}>" and len(answer("<IS <can ? _ _ _ _> ?>", w)) == 2
+    assert [t.split()[2] for t in answer("<SEEN <can ? _ _ _ _> ?>", w)] == ["red"]
+    assert answer("<SEEN <can red _ _ _ _> ?>", w)[0].startswith("<SEEN <can red _ _ _ _> <in _ _ <half ")
+    assert answer("<SEEN <can blue _ _ _ _> ?>", w) == ["<FAILED not_found <SEEN <can blue _ _ _ _> _>>"]       # only remembered
+    assert answer(f"<IS <can ? _ _ _ _> {at_a}>", w) == [f"<IS <can blue _ _ _ _> {at_a}>"]
+    assert answer(f"<IS <can ? _ _ _ _> {at_a.replace(' A ', ' B ')}>", w)[0].startswith("<FAILED not_found ")
+    assert all(parse(t) for q in ("<IS <can ? _ _ _ _> ?>", "<SEEN <can green _ _ _ _> ?>") for t in answer(q, w))
+
+
+def test_how_far_is_the_free_space_in_between():
+    w = WorldState((0.0, 0.0, 0.0), {0: (0.40, 0.0)})
+    d = parse(answer("<IS <me _ _ _ _ _> <at ? _ <can red _ _ _ _> _>>", w)[0])["target.distance"]
+    assert d.endswith("cm") and 10 < int(d[:-2]) < 35
+    assert answer("<IS <me _ _ _ _ _> <at ? _ <can blue _ _ _ _> _>>", w)[0].startswith("<FAILED not_found ")
+
+
+def test_a_robot_that_is_lost_says_so_instead_of_guessing():
+    w = WorldState(None, {0: (0.3, 0.1)}, seen=frozenset({0}))
+    for q in ("<IS <can red _ _ _ _> ?>", "<SEEN <can ? _ _ _ _> ?>", "<IS <me _ _ _ _ _> ?>", "<IS <me _ _ _ _ _> <at ? _ <can red _ _ _ _> _>>"):
+        assert answer(q, w)[0].startswith("<FAILED pose_unknown "), q
+
+
+@pytest.mark.parametrize("bad", ["<IS <can red _ _ _ _> <in_front_of near _ <goal _ A _ _ _> _>>", "<GRAB <can red _ _ _ _> _ _>", "<IS <can red _ middle _ _> ?>",
+                                 "<SEEN <me _ _ _ _ _> ?>"])
+def test_what_is_no_question(bad):
+    with pytest.raises(MeaningError):
+        answer(bad, WorldState((0.0, 0.0, 0.0), {0: (0.3, 0.1)}))
+
+
+def test_search_is_for_an_llm_and_for_cans_only():
+    w = WorldState(None, {})
+    assert resolve("<SEARCH <can red _ _ _ _> _ _>", w, "llm").can == 0 and not resolve("<SEARCH <can red _ _ _ _> _ _>", w, "llm").small
+    assert resolve("<SEARCH <can _ _ _ _ _> _ _>", w, "llm").can is None
+    for bad in ("<SEARCH <goal _ A _ _ _> _ _>", "<SEARCH <can _ _ _ nearest _> _ _>", "<SEARCH <can red _ _ _ <in_front_of _ _ <goal _ A _ _>>> _ _>"):
+        with pytest.raises(MeaningError):
+            resolve(bad, w, "llm")
+    with pytest.raises(Refusal, match="precondition"):
+        resolve("<SEARCH <can red _ _ _ _> _ _>", WorldState((0.0, 0.0, 0.0), {1: (0.1, 0.0)}, carried=1), "llm")

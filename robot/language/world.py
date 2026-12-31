@@ -18,6 +18,7 @@ class WorldState:
     head_pan_deg: float = 0.0
     pose_sigma: float = 0.05
     yaw_sigma_deg: float = 6.0
+    seen: frozenset[int] = frozenset()               # cans in the picture right now; the others are only remembered
 
     def sigma(self, can: int) -> float:
         return self.can_sigma.get(can, 0.05)
@@ -35,4 +36,13 @@ def world_from_e3a(st, cs=None, active_can: int | None = None, seen_sigma: float
             sig[k] = min(max_sigma, seen_sigma + age_sigma * float(st.can_age_steps[k]))
     carried = active_can if cs is not None and cs.pixel_target_in_pusher else None
     pose = tuple(float(p) for p in st.pose_xy_yaw) if st.pose_valid else None
-    return WorldState(pose, cans, sig, carried, float(st.head_pan_deg), float(st.sigma_pos), float(st.sigma_yaw_deg))
+    return WorldState(pose, cans, sig, carried, float(st.head_pan_deg), float(st.sigma_pos), float(st.sigma_yaw_deg),
+                      frozenset(k for k in cans if int(st.can_age_steps[k]) == 0))
+
+
+def world_from_status(s: dict) -> WorldState:
+    """GET /status (CommandStack.status) -> WorldState, for whoever only has the link."""
+    idx = CAN_COLORS.index
+    pose = None if s.get("pose") is None or s.get("failed") == "pose_unknown" else tuple(float(p) for p in s["pose"])
+    return WorldState(pose, {idx(c): (float(xy[0]), float(xy[1])) for c, xy in s["cans"].items()}, {}, None if s["held"] is None else idx(s["held"]),
+                      float((s.get("head_deg") or [0.0])[0]), seen=frozenset(idx(c) for c in s.get("seen", ())))

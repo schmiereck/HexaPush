@@ -7,6 +7,8 @@ after FAILED or when all commands are done.
     POST /command   {"commands": ["<...>", ...]}  only while waiting (else 409); 400 + text for a bad sentence
                     exception: {"commands": ["<STOP _ _ _>"]} works while the robot is running; it stands, then waits
                     optional hints, table frame of the overhead camera: "pose": [x, y, yaw in rad], "cans": {"red": [x, y]}
+    POST /ask       {"question": "<... ?>"} -> {"answer": ["<...>", ...]}  at any time, from the last status: nothing moves, the
+                    commands stay as they are. IS = on the own map, SEEN = in the picture now, <FAILED not_found ..> = knows of none
     POST /end       stop waiting, the run ends as it would without the link
 
 Local machine only. The sender always counts as `llm` (wiki/20 §5 rule 1), it cannot choose its origin.
@@ -22,7 +24,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from robot.language.describe import answer
 from robot.language.grammar import GrammarError, parse
+from robot.language.world import world_from_status
 
 ORIGIN = "llm"
 ANSWER_SEC = 10.0
@@ -75,8 +79,10 @@ class CommandLink:
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 if self.path == "/end":
                     return self._send(*link._ask(None))
+                if self.path == "/ask":
+                    return self._send(*link.ask(raw))
                 if self.path != "/command":
-                    return self._send(404, {"error": "POST /command or /end"})
+                    return self._send(404, {"error": "POST /command, /ask or /end"})
                 try:
                     body = json.loads(raw.decode("utf-8"))
                     cmds, hints = body["commands"], {k: body[k] for k in ("pose", "cans") if body.get(k) is not None}
@@ -102,6 +108,22 @@ class CommandLink:
         if self._waiting:
             s["wait_left_s"] = max(0.0, self._deadline - time.monotonic())
         return s
+
+    def ask(self, raw: bytes) -> tuple[int, dict]:
+        """HTTP thread. Reads only what was published, never the stack."""
+        s = self._status
+        try:
+            q = json.loads(raw.decode("utf-8"))["question"]
+            if not isinstance(q, str):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            return 400, {"error": 'body must be {"question": "<... ?>"}'}
+        if "cans" not in s:
+            return 409, {"error": "no picture yet"}
+        try:
+            return 200, {"answer": answer(q, world_from_status(s))}
+        except ValueError as e:                             # GrammarError, MeaningError
+            return 400, {"error": f"{type(e).__name__}: {e}"}
 
     def _ask(self, cmds: tuple[list[str], dict] | None) -> tuple[int, dict]:
         """HTTP thread: hand the message over and wait for the answer of the thread in wait()."""

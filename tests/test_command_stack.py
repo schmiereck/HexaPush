@@ -852,3 +852,43 @@ def test_with_a_can_in_the_gripper_it_drives_on_at_once_without_the_marked_one()
     w.run(3)
     assert w.s.failed is None and w.s.order.action == "TRANSPORT" and w.s.order.avoid == (2,) and w.s.search_steps == before
     assert WHERE_IS_BLUE in [r for _, r in w.s.log]
+
+
+# -- SEARCH (concept 9.5) -------------------------------------------------------------------------------------------------
+SEARCH_RED, SEARCH_ALL = "<SEARCH <can red _ _ _ _> _ _>", "<SEARCH <can _ _ _ _ _> _ _>"
+
+
+def seeing(commands, cans, hidden=(), **kw):
+    """Cans are on the map from the start; "seen" is only what is in front of the camera."""
+    def each(w, t):
+        for k, c in w.m.cans.items():
+            x, y = to_body(w.m.pose, c)
+            w.m.can_age[k] = 0 if x > 0 and abs(y) < 0.6 * x and k not in hidden else 50
+    w = World(commands, cans=cans, origin="llm", **kw)
+    return w.run(each=each)
+
+
+def test_search_turns_until_the_can_is_seen_and_says_where():
+    w = seeing([SEARCH_RED], {0: (-0.4, 0.05), 1: (0.4, 0.0)})
+    assert w.s.finished and set(w.actions[:-1]) <= {TURN_LEFT, TURN_RIGHT} and 8 < len(w.actions) < 16         # a known place alone is not "seen"
+    assert w.words == [("RUNNING", "_"), ("DONE", "_")] and "<SEEN <can red " in w.s.log[-1][1] and "goal _ A" in w.s.log[-1][1]
+
+
+def test_search_for_all_names_every_can_seen_on_the_way():
+    w = seeing([SEARCH_ALL], {0: (-0.4, 0.05), 1: (0.4, 0.0), 3: (0.0, 0.3)})
+    assert w.s.finished and 24 <= len(w.actions) <= 29                                      # one whole turn: a fourth can may be there
+    assert [parse(t).get("object.color", parse(t).get("statement.object.color")) for _, t in w.s.log[1:]] == ["red", "green", "yellow"]
+    assert w.s.status()["seen"] != ["red", "green", "yellow"]                               # not all of them in the last picture
+
+
+@pytest.mark.parametrize("command", [SEARCH_RED, SEARCH_ALL])
+def test_search_gives_up_after_one_turn(command):
+    w = seeing([command], {0: (-0.4, 0.05)}, hidden=(0,))
+    assert w.s.failed == "not_found" and len(w.actions) <= 29
+
+
+def test_search_goes_with_other_commands_and_keeps_off_a_held_can():
+    w = seeing([SEARCH_RED, *goal_commands(0)[:3]], {0: (-0.35, 0.05)})
+    assert w.s.finished and not w.s.assisted
+    w = seeing([goal_commands(0)[0], SEARCH_RED], {0: (-0.35, 0.05)})
+    assert w.s.failed == "precondition" and w.s.held == 0
