@@ -352,7 +352,7 @@ NEXT = {"not_found": "Not finished: ORIENT, then send this command and the rest 
         "ambiguous": "Not finished: say more exactly which thing you mean."}
 
 
-def in_short(sent: list[str], status: dict, past: bool = False) -> str:
+def in_short(sent: list[str], status: dict, left_over: bool = False) -> str:
     """The status in plain words, made from the answer of the robot alone. Belongs to the side of the LLM, not into the robot."""
     out, done = [], status.get("done", sum(t.startswith("<DONE ") for t in status["reports"]))     # "done": a real robot grabs again by itself
     if status["failed"] and sent:
@@ -361,7 +361,7 @@ def in_short(sent: list[str], status: dict, past: bool = False) -> str:
         if sent[done].startswith("<SEARCH ") and why == "not_found":
             why = ""
             out.append("The robot has looked all the way round, the can is not there: do not search again. Send the rest that does not need this can, else empty commands.")
-        if why == "precondition" and not status["held"] and sent[done].startswith(("<TRANSPORT ", "<RELEASE ")):
+        if why in ("precondition", "not_found") and not status["held"] and sent[done].startswith(("<TRANSPORT ", "<RELEASE ")):
             why = "lost"                                    # it slipped out unnoticed, e.g. while turning for ORIENT
         if why in ("not_found", "pose_unknown") and status["held"]:
             why = "lost_with_can"
@@ -371,7 +371,7 @@ def in_short(sent: list[str], status: dict, past: bool = False) -> str:
                    else " If this was all the human wanted, answer with empty commands."))
     out.append(f"The {status['held']} can is in the gripper: go on with TRANSPORT or RELEASE, not with GRAB or GO." if status["held"]
                else "The gripper is empty.")
-    if status["held"] and past:                             # left over from an order that failed
+    if status["held"] and left_over:                             # left over from an order that failed
         out[-1] = (f"The {status['held']} can is still in the gripper from an earlier order. Does the new order want this can: go on with TRANSPORT, not with GRAB. "
                    f"Does it want another can: asked names only that other can, and the first command is RELEASE.")
     return " ".join(out)
@@ -868,10 +868,10 @@ def judge(case: Case, r: DryRobot, sent: list[str], start: dict) -> list[str]:
 
 
 # -- the talk ------------------------------------------------------------------------------------------------------------
-def _answer(sent: list[str], status: dict, past: bool = False) -> str:
+def _answer(sent: list[str], status: dict, left_over: bool = False) -> str:
     if not status["cans"]:                  # an empty list reads like "no cans there": the LLM then drives to the target first
         status = {**status, "cans": "not seen yet"}
-    return f"Robot: {json.dumps(status, ensure_ascii=False)}\n{in_short(sent, status, past)}"
+    return f"Robot: {json.dumps(status, ensure_ascii=False)}\n{in_short(sent, status, left_over)}"
 
 
 def _brought(done: list[str], held: str | None, brought: set[str]) -> set[str]:
@@ -897,25 +897,12 @@ PAST_MAX = 6
 
 def past_line(text: str, r: dict, word: str) -> str:
     """An order that is over, for the orders after it: one line, not the whole talk. r: result of converse(), word: last_word()."""
-    return f"- {text} -> {_split(r)}{' '.join(word.split()) or r['end']}"
-
-
-def _split(r: dict) -> str:
-    """Of an order that worked out only in part: what is over and what is not. "Try the one that failed again" brought both (13.48)."""
-    want = list(dict.fromkeys(w["can"] for w in r["asked"] if w["do"] == "bring" and w["can"] in CAN_COLORS)) if r["sent"] else []
-    done, left = [c for c in want if c in r["brought"]], [c for c in want if c not in r["brought"]]
-    return f"done: {', '.join(done)}; NOT done, failed: {', '.join(left)}. " if done and left else ""
-
-
-# Only then: with these sentences "Where is the green can?" "Take it to goal B." was no longer understood (wiki/20 13.48).
-AFTER_FAILURE = (". Does the human only ask what happened before: say it from these lines, asked and commands stay empty. "
-                 "Does the human want the rest or what failed: only the cans that are NOT done")
-FAILED_BEFORE = re.compile(r"-> .*(?:NOT done|I have not |I have done nothing|I stopped before)")
+    return f"- {text} -> {' '.join(word.split()) or r['end']}"
 
 
 def _before(past) -> str:
     return "" if not past else ("Earlier orders and how they ended. They are over, do not do them again by yourself; they tell you what words like it, "
-                                "the other or the same mean now" + (AFTER_FAILURE if any(FAILED_BEFORE.search(p) for p in list(past)[-PAST_MAX:]) else "") + ":\n" + "\n".join(list(past)[-PAST_MAX:]) + "\nThe new order:\n")
+                                "the other or the same mean now:\n" + "\n".join(list(past)[-PAST_MAX:]) + "\nThe new order:\n")
 
 
 def no_search(cmds: list[str], held: str | None) -> list[str]:
@@ -935,12 +922,13 @@ def _is_look(text: str) -> bool:
     return _is_search(text) or text.startswith(("<IS ", "<SEEN "))
 
 
-def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
-    """One order of the human, until the LLM says it is finished. past: past_line() of the orders before it in the same session.
+def converse(r, text: str, ask, tell=lambda note: None, past=(), left_over: bool = False) -> dict:
+    """One order of the human, until the LLM says it is finished. past: past_line() of the orders before it in the same session,
+    left_over: a can is still in the gripper from an order that failed.
     tell(note): what the human has to know before the robot starts. r: anything with status() and command(texts) that refuses a bad
     sentence with GrammarError or MeaningError (DryRobot here, LinkRobot for the simulator and the robot). ask(messages) -> text."""
     talk = [{"role": "system", "content": SYSTEM},
-            {"role": "user", "content": f"{_before(past)}Human: {text}\n{_answer([], r.status(), bool(past))}"}]
+            {"role": "user", "content": f"{_before(past)}Human: {text}\n{_answer([], r.status(), left_over)}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
     rejected, objections, brought, told, asked, unknown, tidied = None, [], set(), False, [], no_such_goal(text), 0
     filled, note, found, looked, now, last = 0, "", [], set(), False, None
@@ -1076,6 +1064,64 @@ def unanswered(case: Case, found: list[str]) -> list[str]:
 
 def needless(case: Case, sent: list[str]) -> bool:
     return case.avoid is None and not case.spare and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(" _>") for t in sent)
+
+
+COLOR_WORDS = {"red": r"\bred\b|\brot", "green": r"\bgreen\b|\bgr(?:ü|ue)n", "blue": r"\bblue\b|\bblau", "yellow": r"\byellow\b|\bgelb"}
+_PLACE = re.compile(r"\b(?:goals?|tors?|corners?|ecken?|rails?|banden?|middle|\w*mitte\w*|(?:to|at|zu|nach|bei) [ab]|cent(?:er|re)|beside|next to|neben|left of|right of|links|rechts|in front|behind|hinter|between|zwischen|half)\b", re.I)
+_LOOK = re.compile(r"\b(?:where|find|search|look|see|locate|wo|such\w*|finde\w*|sieh\w*|schau\w*)\b", re.I)
+_BACK = re.compile(r"\b(?:it|its|that|this|them|there|one|ones|again|more|rest|same|other|missing|instead|go on|continue|repeat|retry|redo|part|why|did|does|problem|wrong|"
+                   r"es|sie|ihn|dort|dahin|nochmal|noch|weiter|andere\w*|gleiche\w*|warum|wieso|hat)\b", re.I)
+_OTHER_COLOR = re.compile(r"\b(?:orange|purple|violet|pink|white|black|brown|gr[ae]y|lila|violett|rosa|wei(?:ß|ss)|schwarz|braun|grau)", re.I)       # not on the table: the LLM says so
+WHOLE = "Please give me the next order in full, with the can and the place."
+
+
+def colors_in(text: str) -> set[str]:
+    return {c for c, words in COLOR_WORDS.items() if re.search(words, text, re.I)}
+
+
+def whole_order(text: str) -> bool:
+    """Can this be understood without the orders before it? Names a can and a place (or looks for it), or refers to nothing at all."""
+    return bool(_PLACE.search(text) or _LOOK.search(text)) if colors_in(text) or _OTHER_COLOR.search(text) else not _BACK.search(text)
+
+
+class Session:
+    """Several orders to the same robot. As long as they work out, the LLM is told each earlier one in a line. After one that failed a
+    4B model understands "try again" or "the missing one" only half of the time (wiki/20 13.48), whole orders nearly always: so
+    the earlier orders are forgotten, and until a whole order comes this program answers by itself, without the LLM."""
+
+    def __init__(self, robot, ask, tell=lambda note: None):
+        self.robot, self.ask, self.tell, self.past, self.bad = robot, ask, tell, [], ""
+
+    def order(self, text: str) -> dict:
+        """-> what converse() returns, and "say": what the human hears."""
+        r, held = self.robot, None
+        r.next_order()
+        if self.bad and not whole_order(text):
+            return self._no_talk("asked back", f"{self.bad} {WHOLE}")
+        if self.bad:
+            held = r.status()["held"]
+            if held and colors_in(text) - {held} and held not in colors_in(text):       # another can is wanted now
+                try:
+                    r.command(["<RELEASE _ _ _>"])
+                except RobotGone as e:
+                    return self._no_talk(str(e), f"I stopped before the order was finished ({e}).")
+                if r.status()["failed"]:
+                    self.bad = f"I cannot set down the {held} can here: {WHY['no_room']}. I have not started the new order."
+                    return self._no_talk("asked back", f"{self.bad} {WHOLE}")
+                r.next_order()
+                held = None
+        c = converse(r, text, self.ask, self.tell, self.past, bool(held))
+        # Only the last word of a talk that came to its end counts: "I have brought the can" is often written before the robot starts.
+        last = next((m["content"] for m in reversed(c["talk"]) if m["role"] == "assistant"), "")
+        word = last_word(c, json.loads(last).get("say", "") if c["end"] == "finished" else "")
+        self.bad = not_done(c)
+        self.past = [] if self.bad else [*self.past, past_line(text, c, word)]
+        go_on = c["end"] in ("finished", "stuck", "too many turns")             # else the run is over, there is no next order
+        return dict(c, say=f"{word} {WHOLE}" if self.bad and go_on else word)
+
+    def _no_talk(self, end: str, say: str) -> dict:
+        return dict(end=end, say=say, sent=[], asked=[], brought=[], trouble={}, last_failed=None, held=self.robot.status()["held"], found=[], now=False, turns=0, bad_json=0,
+                    bad_sentence=[], objections=[], tidied=0, filled=0, note="", not_spared=[], seconds=0.0, talk=[])
 
 
 def run_dialog(cases, ask) -> list[dict]:

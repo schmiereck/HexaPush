@@ -562,7 +562,7 @@ def test_with_a_can_in_the_gripper_nobody_is_told_to_turn_round():
     from bench.llm_dry import NEXT
     s = dict(reports=[], failed="not_found", held="blue", cans=[], done=0)
     go = [bring("blue", goal("B"))[1]]
-    assert NEXT["lost_with_can"] in in_short(go, s) and NEXT["not_found"] in in_short(go, dict(s, held=None))
+    assert NEXT["lost_with_can"] in in_short(go, s) and NEXT["lost"] in in_short(go, dict(s, held=None)) and NEXT["not_found"] in in_short([bring("blue", goal("B"))[0]], dict(s, held=None))
 
 
 def test_looking_first_and_bringing_then_is_fine():
@@ -574,14 +574,54 @@ def test_looking_first_and_bringing_then_is_fine():
     assert c["end"] == "stuck" and c["objections"] and c["brought"] == []
 
 
-def test_the_words_about_a_failure_only_after_a_failure():
-    from bench.llm_dry import AFTER_FAILURE, _before
-    assert AFTER_FAILURE not in _before(["- Where is the green can? -> I have seen the green can at goal A."])
-    assert AFTER_FAILURE in _before(["- Red to A. -> I have not brought the red can: I did not find it."])
-
-
 def test_after_the_release_nothing_is_carried_any_more():
     case = Case("x", "", (), {"green": goal("A")}, held="yellow")
     green = bring("green", goal("A"))
     assert misunderstood(case, ["<RELEASE _ _ _>", green[1], *green]) == []
     assert misunderstood(case, [bring("yellow", goal("A"))[1], "<RELEASE _ _ _>", *green]) == ["yellow brought away unasked"]
+
+
+@pytest.mark.parametrize("whole, text", [(w, t) for w, texts in (
+    (True, ("Bring red to goal A.", "Forget it. Bring blue to goal A.", "Put it down and bring green to goal A instead.", "Where is the yellow can?", "Look for blue again.",
+            "Bring die rote Dose zu Tor A.", "Wo ist Gelb?", "Turn around.", "Drive to goal B.", "Put green next to the red can.", "Search for all cans.",
+            "Yellow to A and red to B without bumping green.", "Locate green.", "What do you see right now?", "Stell Rot in die Tischmitte.", "Bring die lila Dose zu Tor B.")),
+    (False, ("Try again.", "Go on.", "Bring it to goal B.", "Then take the green one instead.", "Okay, bring yellow there instead.", "And the missing one?", "Now do the rest.",
+             "Do that once more.", "What went wrong?", "Did that work?", "Can you see it now?", "Please repeat the part that did not work.", "Nochmal.", "Bring sie zu Tor B.",
+             "Try the one that failed again.", "Once more the can you did not find.", "Why is it not there?", "One more time, please.", "What was the problem?")))
+    for t in texts])
+def test_whole_orders_and_orders_that_need_the_one_before(whole, text):
+    from bench.llm_dry import whole_order
+    assert whole_order(text) == whole
+
+
+def test_after_a_failure_the_program_asks_for_a_whole_order_without_the_llm():
+    from bench.llm_dry import WHOLE, Session
+    r, left, talks = DryRobot({"blue": (0.3, 0.1)}, fresh=True), [said([sure("red", "none")], *bring("red", goal("A"))), *[said([sure("red", "none")])] * 2], []
+
+    def ask(talk):
+        talks.append(talk)
+        return left.pop(0)
+    s = Session(r, ask)
+    a = s.order("Bring red to goal A.")
+    assert a["say"] == f"I have not brought the red can: I did not find it. {WHOLE}"
+    n = len(talks)
+    for vague in ("Try again.", "What went wrong?"):
+        b = s.order(vague)
+        assert b["end"] == "asked back" and b["say"] == a["say"] and b["sent"] == [] and len(talks) == n
+    left += [said([sure("blue", "none")], *bring("blue", goal("A"))), END, said([sure("blue", "none", "goal_B")], *bring("blue", goal("B"))), END]
+    c = s.order("Bring blue to goal A.")
+    assert c["end"] == "finished" and WHOLE not in c["say"] and "Earlier" not in str(talks[n][1])
+    s.order("Now to the other goal.")                       # it worked: the session goes on as before
+    assert "- Bring blue to goal A. -> " in str(talks[n + 2][1]) and "red" not in talks[n + 2][1]["content"].split("The new order")[0]
+
+
+@pytest.mark.parametrize("text, first", [("Bring red to goal A.", True), ("Bring blue to goal B.", False), ("Set blue down and bring red to goal A.", False)])
+def test_another_can_in_the_gripper_is_set_down_by_the_program(text, first):
+    from bench.llm_dry import Session
+    r, sent = DryRobot({"blue": (0.3, 0.1), "red": (-0.2, 0.2)}, held="blue"), []
+    old = r.command
+    r.command = lambda texts: (sent.append(texts), old(texts))
+    s = Session(r, lambda talk: json.dumps({"commands": [], "say": "x"}))
+    s.bad = "I have not brought the blue can: I did not get there. The blue can is still in my gripper."
+    s.order(text)
+    assert sent == ([["<RELEASE _ _ _>"]] if first else [])

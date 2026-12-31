@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bench.llm_dry import CANS, CASES, NEXT, Case, bring, converse, goal, last_word, misunderstood, needless, ollama, past_line, unanswered, unload
+from bench.llm_dry import CANS, CASES, NEXT, Case, Session, bring, converse, goal, misunderstood, needless, ollama, unanswered, unload
 from bench.llm_link import LinkRobot
 from bench.sim_obstacle import make_scene
 from robot.language.geometry import CAN_R, MeaningError
@@ -249,6 +249,18 @@ SIM_DIALOGS = {n: (Case(n + "a", a, (tuple(t for c, g in to for t in bring(c, go
     ("q6", "Bring blue to goal A.", [("blue", "A")], dict(hide="blue"), "What went wrong?", dict(says=NOT_FOUND)),
     ("q7", "Bring yellow to goal B.", [("yellow", "B")], dict(carry=8), "Where is the yellow can?", dict(find=("yellow",))),
     ("q8", "Bring green to goal A.", [("green", "A")], dict(hide="green"), "Look for it again.", dict(find=("green",))),
+    # Whole orders after a failure, as the program now asks for them. u: practice; s: check set, written before any LLM saw u or s.
+    ("u1", "Bring red to goal A.", [("red", "A")], dict(carry=8), "Set the red can down and bring yellow to goal B.", dict(expect={"yellow": B})),
+    ("u2", "Bring blue to goal A.", [("blue", "A")], dict(hide="blue"), "Bring blue to goal A.", dict(expect={"blue": A})),
+    ("u3", "Bring green to goal B.", [("green", "B")], dict(carry=8), "Bring yellow to goal A and stay clear of blue.", dict(expect={"yellow": A}, avoid="blue")),
+    ("s1", "Bring red to goal A.", [("red", "A")], dict(hide="red"), "Okay, then bring green to goal A.", dict(expect={"green": A})),
+    ("s2", "Bring red to goal A.", [("red", "A")], dict(carry=8), "Bring red to goal B.", dict(expect={"red": B})),
+    ("s3", "Bring green to goal B.", [("green", "B")], dict(carry=8), "Leave the green can here and take blue to goal B.", dict(expect={"blue": B})),
+    ("s4", "Bring yellow to goal A.", [("yellow", "A")], dict(slip=8), "Bring the yellow can to goal A.", dict(expect={"yellow": A})),
+    ("s5", "Bring red to goal A and blue to goal B.", [("red", "A"), ("blue", "B")], dict(hide="blue"), "Bring blue to goal B.", dict(expect={"blue": B})),
+    ("s6", "Bring yellow to goal B.", [("yellow", "B")], dict(carry=8), "Where is the red can?", dict(find=("red",))),
+    ("s7", "Bring blue to goal B.", [("blue", "B")], dict(carry=8), "Bring green to goal A, but do not touch red.", dict(expect={"green": A}, avoid="red")),
+    ("s8", "Bring green to goal B.", [("green", "B")], dict(hide="green"), "Look for the green can and bring it to goal B.", dict(expect={"green": B})),
     # r: second check set, written after q and before any LLM saw p7 to p9 or this.
     ("r1", "Bring blue to goal A and yellow to goal B.", [("blue", "A"), ("yellow", "B")], dict(hide="yellow"), "Please repeat the part that did not work.", dict(expect={"yellow": B})),
     ("r2", "Bring green to goal A and red to goal B.", [("green", "A"), ("red", "B")], dict(hide="red"), "And the missing one?", dict(expect={"red": B})),
@@ -264,27 +276,26 @@ SIM_DIALOGS = {n: (Case(n + "a", a, (tuple(t for c, g in to for t in bring(c, go
 def run_sim_dialog(env: RLPushEnvV2, name: str, seed: int, ask, scatter: int | None = None) -> list[dict]:
     """Both orders to the same robot; the first one with its trouble. understood: were the commands the right ones; solved: did it work."""
     first, asked, bad, second = SIM_DIALOGS[name]
-    sim, past, out = SimRobot(env, first, seed, scatter), [], []
+    sim, out = SimRobot(env, first, seed, scatter), []
     try:
         robot = Written(sim.url)
+        session = Session(robot, giving_up(first, asked))
         for n, case in enumerate((first, second)):
             sim.next_order(case)
             if n == 0:
                 sim.hide(bad.get("hide"))
                 sim.carry, sim.slip = bad.get("carry", 0), bad.get("slip", 0)
-            robot.next_order()
+            else:
+                session.ask = ask
             held = robot.status()["held"]
-            c = converse(robot, case.text, ask if n else giving_up(first, asked), past=past)
-            said = json.loads(c["talk"][-1]["content"]).get("say", "") if c["end"] == "finished" else ""
-            word = last_word(c, said)
+            c = session.order(case.text)
             wrong = world = None                            # the first order is meant to fail
-            if n:
-                wrong = ([f"sent {t}" for t in c["sent"]] + ([] if re.search(case.says, word) else ["the answer does not say what happened"])) if case.says else []
+            if n and c["end"] != "asked back":
+                wrong = ([f"sent {t}" for t in c["sent"]] + ([] if re.search(case.says, c["say"]) else ["the answer does not say what happened"])) if case.says else []
                 wrong += misunderstood(replace(case, held=held), c["sent"]) + unanswered(case, c["found"]) + ([] if c["end"] == "finished" else [c["end"]])
                 world = [w for w in sim.judge() if not (case.find and "gripper" in w)]
-            out.append(dict(case=case.name, seed=seed, text=case.text, held_before=held, understood=wrong is None or not wrong, wrong=wrong or [], solved=world is None or not world, world=world or [], last_word=word,
-                            moved_cm={k: round(100 * v, 1) for k, v in sim.moved().items()}, **c))
-            past.append(past_line(case.text, c, word))
+            out.append(dict(case=case.name, seed=seed, text=case.text, held_before=held, understood=wrong is None or not wrong, wrong=wrong or [], solved=world is None or not world,
+                            world=world or [], moved_cm={k: round(100 * v, 1) for k, v in sim.moved().items()}, **c))
         return out
     finally:
         _close(sim)
@@ -395,7 +406,7 @@ def main() -> None:
             ap.error("--dialogs needs --model")
         for name in SIM_DIALOGS:
             for r in run_sim_dialog(env, name, int(a.seeds.split(",")[0]), llm, a.scatter) if any(x in name for x in a.dialogs.split(",")) else ():
-                print(f"{r['case']} {'(script)' if r['case'][-1] == 'a' else f"understood {r['understood']} solved {r['solved']}"}  {r['text']} -> {r['last_word']}  {'; '.join(r['wrong'] + r['world'])}", flush=True)
+                print(f"{r['case']} {'(script)' if r['case'][-1] == 'a' else '(asked back)' if r['end'] == 'asked back' else f"understood {r['understood']} solved {r['solved']}"}  {r['text']} -> {r['say']}  {'; '.join(r['wrong'] + r['world'])}", flush=True)
                 if out:
                     print(json.dumps(r, ensure_ascii=False), file=out, flush=True)
         env.close()

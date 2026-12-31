@@ -52,7 +52,8 @@ class LinkRobot:
             w = WorldState(tuple(s["pose"]), {CAN_COLORS.index(c): tuple(xy) for c, xy in s["cans"].items()}, {},
                            None if s["held"] is None else CAN_COLORS.index(s["held"]))
             cans = [render(statement(can_thing(k, xy), w)) for k, xy in sorted(w.cans.items())]
-        return dict(reports=reports, failed=None if self.fresh else s["failed"], held=s["held"], cans=cans, done=s["index"] - self.start)
+        return dict(reports=reports, failed=None if self.fresh else s["failed"], held=s["held"], cans=cans,
+                    done=max(0, s["index"] - self.start))        # below 0: a can was lost and the robot went back to a GRAB of the commands before
 
     def command(self, texts: list[str]) -> None:
         """Raises MeaningError with the text of the robot for a bad sentence. Comes back when the robot stands again."""

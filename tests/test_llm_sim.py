@@ -351,22 +351,27 @@ def script(*lists):
     return lambda talk: left.pop(0) if left else json.dumps({"commands": [], "say": "ok"})
 
 
-@pytest.mark.parametrize("name, told, held", [("p1", "I did not find it", None), ("p2", "still in my gripper", "red"), ("p4", "it slipped out", None)])
-def test_the_next_order_knows_what_failed(env, name, told, held):
+def no_llm(talk):
+    raise AssertionError("the program answers by itself")
+
+
+@pytest.mark.parametrize("name, told, held", [("p1", "I did not find it", None), ("p2", "still in my gripper", "red"), ("q6", "I did not find it", None)])
+def test_after_a_failure_a_vague_order_is_asked_back(env, name, told, held):
+    from bench.llm_dry import WHOLE
     from bench.llm_sim import run_sim_dialog
-    talks = []
-    a, b = run_sim_dialog(env, name, 0, lambda talk: (talks.append(talk[1]["content"]), json.dumps({"commands": [], "say": "ok"}))[1])
-    assert told in a["last_word"] and "Everything is done." not in talks[0] and a["last_word"] in talks[0]
-    assert b["held_before"] == held and not b["understood"] and not b["solved"]
+    a, b = run_sim_dialog(env, name, 0, no_llm)
+    assert told in a["say"] and "Everything is done" not in a["say"] and b["end"] == "asked back" and b["say"] == a["say"] and WHOLE in b["say"]
+    assert b["held_before"] == held and b["sent"] == [] and max(b["moved_cm"].values()) < 2
 
 
-def test_the_order_after_a_failure_can_be_solved(env):
+def test_a_whole_order_after_a_failure_can_be_solved(env):
     from bench.llm_dry import bring, goal
     from bench.llm_sim import run_sim_dialog
-    _, b = run_sim_dialog(env, "p1", 0, script(bring("green", goal("A"))))
-    assert b["understood"], b["wrong"]
-    _, b = run_sim_dialog(env, "p2", 0, script(bring("red", goal("A"))[1:]))
+    _, b = run_sim_dialog(env, "s2", 0, script(bring("red", goal("B"))[1:]))
     assert b["understood"] and b["held_before"] == "red", b["wrong"]
+    talks = []
+    _, b = run_sim_dialog(env, "r5", 0, lambda talk: (talks.append(talk[1]["content"]), json.dumps({"commands": [], "say": "ok"}))[1])
+    assert b["held_before"] == "yellow" and "Earlier" not in talks[0] and "The gripper is empty." in talks[0]        # set down by the program
 
 
 def test_a_question_after_the_end_of_the_run_is_no_crash():
@@ -380,19 +385,16 @@ def test_a_question_after_the_end_of_the_run_is_no_crash():
             call()
 
 
-def test_a_question_about_the_order_before_needs_an_answer_and_no_commands(env):
-    from bench.llm_sim import IN_GRIPPER, NOT_FOUND, run_sim_dialog
-    say = lambda text: lambda talk: json.dumps({"asked": [], "commands": [], "say": text})  # noqa: E731
-    assert run_sim_dialog(env, "q6", 0, say("I did not find the blue can."))[1]["understood"]
-    assert not run_sim_dialog(env, "q6", 0, say("I have seen the blue can."))[1]["understood"]
+def test_the_words_that_answer_a_question_about_a_failure():
+    from bench.llm_sim import IN_GRIPPER, NOT_FOUND
     for yes in ("I could not find it", "it was not found", "I couldn't see it", "I was unable to find it", "I did not find the red can"):
         assert re.search(NOT_FOUND, yes), yes
     assert not re.search(NOT_FOUND, "I found it.") and re.search(IN_GRIPPER, "It is still in my gripper.")
 
 
-def test_the_line_about_an_order_that_worked_in_part():
-    from bench.llm_dry import past_line
-    form = lambda can: dict(do="bring", can=can, place="goal_A", place_cans=[], not_touch="none")  # noqa: E731
-    r = dict(end="finished", sent=["x"], asked=[form("red"), form("green")], brought=["red"])
-    assert past_line("Both.", r, "Word.") == "- Both. -> done: red; NOT done, failed: green. Word."
-    assert past_line("Both.", dict(r, brought=["red", "green"]), "Word.") == "- Both. -> Word."
+def test_a_can_lost_after_a_second_try_is_not_brought(env):
+    """The robot goes back to the GRAB of the commands before: once counted as -1 commands done, and the can as brought."""
+    from bench.llm_sim import run_sim_dialog
+    a, _ = run_sim_dialog(env, "s5", 0, lambda talk: json.dumps({"commands": [], "say": "ok"}))
+    assert a["brought"] == ["red"] and a["say"].startswith("I have brought the red can. I have not brought the blue can: ")
+    assert "Command 0" not in str(a["talk"]) and "The -1 " not in str(a["talk"])

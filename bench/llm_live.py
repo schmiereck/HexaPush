@@ -16,7 +16,7 @@ import sys
 import time
 from itertools import chain
 
-from bench.llm_dry import converse, last_word, ollama, past_line, unload
+from bench.llm_dry import Session, ollama, unload
 from bench.llm_link import GONE, LiveRobot
 
 
@@ -33,19 +33,15 @@ def drive(orders, ask, launch, port: int, note=lambda **k: None) -> list[dict]:
     def start(commands):
         note(start=commands)
         return launch([x for c in commands for x in ("--command", c)] + ["--command-port", str(port)])
-    robot, past, results = LiveRobot(f"http://127.0.0.1:{port}", start), [], []
+    robot, results = LiveRobot(f"http://127.0.0.1:{port}", start), []
+    session = Session(robot, asked, lambda text: note(tell=text))
     try:
         for order in [orders] if isinstance(orders, str) else orders:
             note(order=order)
-            robot.next_order()
-            r = converse(robot, order, asked, lambda text: note(tell=text), past)
-            # Only the last word of a talk that came to its end counts: "I have brought the can" is often written before the robot starts.
-            last = next((m["content"] for m in reversed(r["talk"]) if m["role"] == "assistant"), "")
-            say = last_word(r, json.loads(last).get("say", "") if r["end"] == "finished" else "")
-            results.append(dict(end=r["end"], say=say, sent=r["sent"], found=r["found"], turns=r["turns"], started=robot.run is not None,
+            r = session.order(order)
+            results.append(dict(end=r["end"], say=r["say"], sent=r["sent"], found=r["found"], turns=r["turns"], started=robot.run is not None,
                                 episode=(robot.last or {}).get("episode")))
             note(result=results[-1])
-            past.append(past_line(order, r, say))
             if robot.run is not None and robot.run.poll() is not None or r["end"] in GONE:
                 break
     finally:
