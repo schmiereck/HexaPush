@@ -59,24 +59,36 @@ def marked_close(stack, path_m: float = PATH_M, body_m: float = BODY_M) -> bool:
     return False
 
 
+def marked_distance(stack) -> float:
+    """From the robot's centre to the nearest marked can on its map; inf if there is none."""
+    st = stack._now[0]
+    at = [st.cans_world_xy[j] for j in stack.order.avoid if st.can_known[j]]
+    return min((math.hypot(x - st.pose_xy_yaw[0], y - st.pose_xy_yaw[1]) for x, y in at), default=math.inf)
+
+
 class TwoNets:
     """Looks like the first net from outside: it is asked with its own values, and what it cannot do stays with the scripts, as today.
     The second one sees obs_v2. bind() gives every CommandStack its own.
 
     Delivering comes first (Thomas, 2026-12-30): after STUCK_STEPS without progress or MAX_STEPS answers of the second net in one
-    command, the first net drives until this command ends, even if that pushes the marked can."""
+    command, the first net drives until this command ends, even if that pushes the marked can. One exception: turning round with a can
+    brings the robot no nearer to its target, so the second net was often given up long before the marked can mattered (live run of
+    2026-12-31, 70 cm away). If the can was farther than again_m then, the second net gets its steps once more when it is that close
+    (wiki/20 13.42). again_m belongs to the file of the nets; a file without it never does that."""
 
-    def __init__(self, base, avoid, stack=None):
+    def __init__(self, base, avoid, stack=None, again_m: float = 0.0):
         if avoid.obs_dim != AVOID_DIM:
             raise ValueError(f"the net that drives around has to see obs_v2: {avoid.obs_dim} instead of {AVOID_DIM} values")
-        self.base, self.avoid, self.stack = base, avoid, stack
+        self.base, self.avoid, self.stack, self.again_m = base, avoid, stack, float(again_m)
         self.obs_dim, self.act_dim, self.hidden = base.obs_dim, base.act_dim, base.hidden
         self.steps = self.avoid_steps = self.switches = self.handed_over = 0   # asked, answered by the second net, changes, commands given back
         self._last: bool | None = None
+        self.again = 0                                                          # commands taken up once more
         self._order, self._used, self._over = None, 0, False                    # of the running command
+        self._far, self._taken, self._from = False, False, 0                    # given back far away, taken up again, no_progress_steps then
 
     def bind(self, stack) -> TwoNets:
-        return TwoNets(self.base, self.avoid, stack)
+        return TwoNets(self.base, self.avoid, stack, self.again_m)
 
     def act_greedy(self, obs: np.ndarray, mask: np.ndarray | None = None) -> int:
         s = self.stack
@@ -84,9 +96,16 @@ class TwoNets:
             raise RuntimeError("two nets need the map of a CommandStack: bind() first")
         if self._order is not s.order:
             self._order, self._used, self._over = s.order, 0, False
-        near = not self._over and marked_close(s)
-        if near and (s.no_progress_steps >= STUCK_STEPS or self._used >= MAX_STEPS):
-            near, self._over = False, True
+            self._far, self._taken, self._from = False, False, 0
+        self._from = min(self._from, s.no_progress_steps)
+        near = (not self._over or self._far and not self._taken) and marked_close(s)
+        if near and self._over:
+            near = marked_distance(s) <= self.again_m
+            if near:
+                self._over, self._taken, self._used, self._from = False, True, 0, s.no_progress_steps
+                self.again += 1
+        if near and (s.no_progress_steps - self._from >= STUCK_STEPS or self._used >= MAX_STEPS):
+            near, self._over, self._far = False, True, marked_distance(s) > self.again_m > 0
             self.handed_over += 1
         self.steps += 1
         self._used += near
@@ -96,13 +115,14 @@ class TwoNets:
         return self.avoid.act_greedy(s.rl.obs_v2, mask) if near else self.base.act_greedy(obs, mask)
 
 
-def join_nets(base: str | Path, avoid: str | Path, out: str | Path) -> Path:
+def join_nets(base: str | Path, avoid: str | Path, out: str | Path, again_m: float = 0.0) -> Path:
     """Two .npz files of push nets -> one: the first as before, the second beside it with AVOID in front of every name."""
     a, b = (np.load(str(p), allow_pickle=False) for p in (base, avoid))
     if int(b["obs_dim"]) != AVOID_DIM:
         raise ValueError(f"{avoid}: the second net has to be an obs_v2 net")
-    np.savez(str(out), **{k: a[k] for k in a.files}, **{AVOID + k: b[k] for k in b.files})
+    np.savez(str(out), **{k: a[k] for k in a.files}, **{AVOID + k: b[k] for k in b.files},
+             **({AVOID + "again_m": np.float64(again_m)} if again_m else {}))
     return Path(out)
 
 
-__all__ = ["TwoNets", "marked_close", "join_nets", "Look", "PATH_M", "BODY_M", "HOLD", "STUCK_STEPS", "MAX_STEPS"]
+__all__ = ["TwoNets", "marked_close", "marked_distance", "join_nets", "Look", "PATH_M", "BODY_M", "HOLD", "STUCK_STEPS", "MAX_STEPS"]

@@ -323,7 +323,7 @@ def _load_rl_npz(path: Path):
     net, meta = _npz_net({k: d[k] for k in d.files if not k.startswith(AVOID)})
     second = {k[len(AVOID):]: d[k] for k in d.files if k.startswith(AVOID)}
     if second:                                                  # two nets in one file, avoid_net.join_nets
-        net = TwoNets(net, _npz_net(second)[0])
+        net = TwoNets(net, _npz_net(second)[0], again_m=float(second.get("again_m", 0.0)))
     return net, {**meta, "nets": 1 + bool(second)}
 
 

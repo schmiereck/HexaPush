@@ -1,4 +1,5 @@
-"""Acceptance of driving around a marked can: two nets with a handover (robot/planner/avoid_net.py) against the first of them alone.
+"""Acceptance of driving around a marked can: two nets with a handover (robot/planner/avoid_net.py) against the first of them alone,
+or a new rule for the handover against today's (wiki/20 13.42).
 
     python -m bench.accept_avoid run --net e6_t2r2.npz  --pose gyro --out new_gyro.jsonl [--procs 8] [--limit 4]
     python -m bench.accept_avoid run --net ppo_e6_s0.npz --pose gyro --out old_gyro.jsonl          # and both again with --pose vo
@@ -28,7 +29,7 @@ from bench import accept_obs_v2 as A
 from robot.language.world import CAN_COLORS
 
 SETS = {"mark": 400, "same": 48}
-SEED = 20270102                                     # used up, like 20270101: draw a new one for the next candidate
+SEED = 20270104                                     # for wiki/20 13.42. Used up: 20270101 to 20270103
 POSES = ("gyro", "vo")
 SPARED_CM, P_SOLVED = 5.0, 0.01
 ALIKE = ("reason", "steps", "blocked", "down", "foreign_cm", "wrong_capture", "grip", "regrabs", "log")

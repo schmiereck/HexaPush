@@ -203,7 +203,7 @@ def run_task(job: tuple, t: dict | None = None, world: list[int] | None = None) 
                     solved=bool(down and down["there"]), wrong_set_down=bool(down and not down["there"]), help=down is None and reason != "time",
                     down=down, wrong_capture=wrong, foreign_cm=max(moved[k] for k in others),
                     marked_cm=None if t["marked"] is None else moved[t["marked"]], marked_held=marked_held,
-                    grip=grip, avoid_net_steps=getattr(s.rl.net, "avoid_steps", 0), switches=getattr(s.rl.net, "switches", 0), handed_over=getattr(s.rl.net, "handed_over", 0),
+                    grip=grip, avoid_net_steps=getattr(s.rl.net, "avoid_steps", 0), switches=getattr(s.rl.net, "switches", 0), handed_over=getattr(s.rl.net, "handed_over", 0), again=getattr(s.rl.net, "again", 0),
                     regrabs=s.regrabs, ref_search_steps=s.ref_search_steps, log=[r for _, r in s.log][-6:])
     finally:
         sim.close()

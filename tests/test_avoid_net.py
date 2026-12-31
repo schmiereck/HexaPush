@@ -104,14 +104,15 @@ def test_the_first_net_is_asked_with_its_own_values_and_the_second_with_obs_v2()
     assert {len(o) for o in first.seen} == {OBS_V1_DIM} and {len(o) for o in second.seen} == {OBS_V2_DIM}
 
 
-def asked(monkeypatch, steps):
-    """steps: (command, marked can close, no_progress_steps) -> which net answered each of them"""
+def asked(monkeypatch, steps, again_m=0.0):
+    """steps: (command, marked can close, no_progress_steps[, its distance]) -> which net answered each of them"""
     now = {}
     monkeypatch.setattr(A, "marked_close", lambda s: now["close"])
+    monkeypatch.setattr(A, "marked_distance", lambda s: now["far"])
     stack = SimpleNamespace(order=None, no_progress_steps=0, rl=SimpleNamespace(obs_v2=np.zeros(OBS_V2_DIM)))
     a, b = (SimpleNamespace(obs_dim=OBS_V2_DIM, act_dim=RL_ACT_DIM, hidden=128, act_greedy=lambda o, m, k=k: k) for k in (0, 1))
-    net, out = A.TwoNets(a, b).bind(stack), ""
-    for stack.order, now["close"], stack.no_progress_steps in steps:
+    net, out = A.TwoNets(a, b, again_m=again_m).bind(stack), ""
+    for stack.order, now["close"], stack.no_progress_steps, now["far"] in ((*x, 0.7)[:4] for x in steps):
         out += "ab"[net.act_greedy(np.zeros(OBS_V2_DIM))]
     return out, net
 
@@ -126,3 +127,41 @@ def test_after_enough_steps_the_first_net_finishes_the_command(monkeypatch):
     grab, carry = object(), object()
     out, net = asked(monkeypatch, [(grab, True, 0)] * 20 + [(grab, False, 0)] * 5 + [(grab, True, 0)] * 25 + [(carry, True, 0)])
     assert out == "b" * 20 + "a" * 5 + "b" * 20 + "a" * 5 + "b" and net.avoid_steps == 41
+
+
+def test_given_back_far_away_it_is_asked_once_more_close_by(monkeypatch):
+    carry, grab = object(), object()
+    far, near = [(carry, True, 9, 0.7), (carry, True, 10, 0.7), (carry, True, 2, 0.5)], [(carry, True, 3, 0.35), (carry, True, 12, 0.3), (carry, True, 13, 0.3)]
+    assert asked(monkeypatch, far + near)[0] == "baaaaa"                                    # a file without again_m: as before
+    out, net = asked(monkeypatch, far + near, 0.35)
+    assert out == "baabba" and net.again == 1 and net.handed_over == 2                      # ten new steps, counted from there
+    out, net = asked(monkeypatch, far + near + [(carry, True, 0, 0.6), (carry, True, 0, 0.3), (grab, True, 0, 0.3)], 0.35)
+    assert out == "baabba" + "aab" and net.again == 1                                       # only once in a command
+
+
+def test_given_back_close_by_it_stays_given_back(monkeypatch):
+    carry = object()
+    out, net = asked(monkeypatch, [(carry, True, 9, 0.3), (carry, True, 10, 0.3), (carry, True, 0, 0.6), (carry, True, 0, 0.2)], 0.35)
+    assert out == "baaa" and net.again == 0
+
+
+def test_new_progress_does_not_shorten_the_second_time(monkeypatch):
+    carry = object()
+    steps = [(carry, True, 10, 0.7), (carry, True, 9, 0.3), (carry, True, 0, 0.3), (carry, True, 9, 0.3), (carry, True, 10, 0.3)]
+    assert asked(monkeypatch, steps, 0.35)[0] == "abbba"
+
+
+def test_the_distance_is_part_of_the_file(tmp_path):
+    a, b = save(tmp_path / "a.npz", 1, "obs_v1", OBS_V1_DIM), save(tmp_path / "b.npz", 2)
+    assert load_rl_checkpoint(A.join_nets(a, b, tmp_path / "ab.npz"))[0].again_m == 0.0
+    net = load_rl_checkpoint(A.join_nets(a, b, tmp_path / "c.npz", 0.35))[0]
+    stack = CommandStack(net, goal_commands(0), GyroPose(), origin="planner")
+    assert net.again_m == 0.35 == stack.rl.net.again_m
+
+
+def test_the_distance_to_the_marked_can():
+    st = SimpleNamespace(cans_world_xy=np.array([[0.3, 0.4], [0.1, 0.0], [np.nan, np.nan], [0.0, 0.0]]), can_known=[True, True, False, True], pose_xy_yaw=(0.0, 0.0, 1.0))
+    stack = SimpleNamespace(_now=(st, None), order=SimpleNamespace(avoid=(0, 2)))
+    assert A.marked_distance(stack) == pytest.approx(0.5)
+    stack.order.avoid = (2,)
+    assert A.marked_distance(stack) == float("inf")
