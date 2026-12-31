@@ -307,7 +307,7 @@ def in_words(report_: str) -> str:
     return f"I have seen {name} {where}." if get("predicate") == "SEEN" else f"On my map {name} is {where}."
 
 
-WHY = {"not_found": "I did not find it", "lost": "it slipped out of my gripper", "unreachable": "I did not get there", "pose_unknown": "I do not know where I am"}
+WHY = {"no_room": "there was no room to set it down", "not_found": "I did not find it", "lost": "it slipped out of my gripper", "unreachable": "I did not get there", "pose_unknown": "I do not know where I am"}
 
 
 def not_done(r: dict) -> str:
@@ -535,6 +535,7 @@ class Case:
     en: str = ""                        # the same order in English: understanding apart from translating
     find: tuple[str, ...] = ()          # cans the human wants to hear about, "all" = every one on the table; nothing is on the map yet
     gone: tuple[str, ...] = ()          # cans that are not on the table
+    says: str = ""                      # a question about an earlier order: nothing is sent, and the last word has to match this
     spare: tuple[str, ...] = ()         # several cans not to be touched: one of them can be named as avoid, the human has to be told the rest
 
 
@@ -896,12 +897,20 @@ PAST_MAX = 6
 
 def past_line(text: str, r: dict, word: str) -> str:
     """An order that is over, for the orders after it: one line, not the whole talk. r: result of converse(), word: last_word()."""
-    return f"- {text} -> {' '.join(word.split()) or r['end']}"
+    return f"- {text} -> {_split(r)}{' '.join(word.split()) or r['end']}"
+
+
+def _split(r: dict) -> str:
+    """Of an order that worked out only in part: what is over and what is not. "Try the one that failed again" brought both (13.48)."""
+    want = list(dict.fromkeys(w["can"] for w in r["asked"] if w["do"] == "bring" and w["can"] in CAN_COLORS)) if r["sent"] else []
+    done, left = [c for c in want if c in r["brought"]], [c for c in want if c not in r["brought"]]
+    return f"done: {', '.join(done)}; NOT done, failed: {', '.join(left)}. " if done and left else ""
 
 
 def _before(past) -> str:
     return "" if not past else ("Earlier orders and how they ended. They are over, do not do them again by yourself; they tell you what words like it, "
-                                "the other or the same mean now:\n" + "\n".join(list(past)[-PAST_MAX:]) + "\nThe new order:\n")
+                                "the other or the same mean now. Does the human only ask what happened before: say it from these lines, asked and commands stay empty. "
+                                "Does the human want the rest or what failed: only the cans that are NOT done.\n" + "\n".join(list(past)[-PAST_MAX:]) + "\nThe new order:\n")
 
 
 def no_search(cmds: list[str], held: str | None) -> list[str]:
@@ -994,6 +1003,8 @@ def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
                     trouble.pop(can, None)
             if failed and can and drive[done].startswith(("<GRAB ", "<TRANSPORT ")):
                 trouble[can] = failed
+            if failed and can and drive[done].startswith("<RELEASE "):
+                trouble[can] = "no_room"
         brought = _brought(drive[:done], before, brought)
         for t in drive[:done + 1]:                          # also the one that FAILED: looked for, not there
             looked |= {_about(parse(t))} if t.startswith("<SEARCH ") else set()
@@ -1010,7 +1021,7 @@ def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
         last = cmds
         told_ = f'Robot: {json.dumps({"answers": answers}, ensure_ascii=False)}\n' if answers else ""
         talk.append({"role": "user", "content": told_ + (_answer(drive, status) if drive else "That is the answer to your question. If this was all the human wanted, answer with empty commands.")})
-    return dict(end=end, sent=sent, brought=sorted(brought), trouble=trouble, last_failed=why, held=r.status()["held"], found=found, now=now and "<SEARCH <can _ _ _ _ _> _ _>" not in sent, asked=asked, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, filled=filled, note=note,
+    return dict(end=end, sent=sent, brought=sorted(brought - {r.status()["held"]}), trouble=trouble, last_failed=why, held=r.status()["held"], found=found, now=now and "<SEARCH <can _ _ _ _ _> _ _>" not in sent, asked=asked, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, filled=filled, note=note,
                 not_spared=not_spared(text, asked) if sent and asked else [], seconds=round(time.perf_counter() - t0, 1),
                 talk=talk[1:])
 
@@ -1080,7 +1091,7 @@ def run_case(case: Case, ask, english: bool = False, robot=None, past=()) -> dic
     except ValueError:
         said = ""
     c["last_word"] = last_word(dict(c, end=end, sent=sent), said)
-    return dict(case=case.name, end=end, ok=not wrong, needless_avoid=needless(case, sent), wrong=wrong, refused=r.refused, small=r.small, **c)
+    return dict(case=case.name, end=end, sent=sent, ok=not wrong, needless_avoid=needless(case, sent), wrong=wrong, refused=r.refused, small=r.small, **c)
 
 
 def ollama(model: str, url: str = "http://127.0.0.1:11434", timeout: float = 600.0):

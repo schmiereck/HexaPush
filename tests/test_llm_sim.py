@@ -1,6 +1,7 @@
 """bench/llm_sim: the bench itself, without an LLM. The robot is the simulated one behind a real CommandLink, or a stand-in for its link."""
 
 import json
+import re
 import threading
 
 import pytest
@@ -355,7 +356,7 @@ def test_the_next_order_knows_what_failed(env, name, told, held):
     from bench.llm_sim import run_sim_dialog
     talks = []
     a, b = run_sim_dialog(env, name, 0, lambda talk: (talks.append(talk[1]["content"]), json.dumps({"commands": [], "say": "ok"}))[1])
-    assert told in a["last_word"] and "Everything is done" not in talks[0] and f"-> {a['last_word']}" in talks[0]
+    assert told in a["last_word"] and "Everything is done." not in talks[0] and a["last_word"] in talks[0]
     assert b["held_before"] == held and not b["understood"] and not b["solved"]
 
 
@@ -377,3 +378,21 @@ def test_a_question_after_the_end_of_the_run_is_no_crash():
     for call in (lambda: r.ask("<IS <can red _ _ _ _> ?>"), lambda: r.command([GRAB])):
         with pytest.raises(RobotGone):
             call()
+
+
+def test_a_question_about_the_order_before_needs_an_answer_and_no_commands(env):
+    from bench.llm_sim import IN_GRIPPER, NOT_FOUND, run_sim_dialog
+    say = lambda text: lambda talk: json.dumps({"asked": [], "commands": [], "say": text})  # noqa: E731
+    assert run_sim_dialog(env, "q6", 0, say("I did not find the blue can."))[1]["understood"]
+    assert not run_sim_dialog(env, "q6", 0, say("I have seen the blue can."))[1]["understood"]
+    for yes in ("I could not find it", "it was not found", "I couldn't see it", "I was unable to find it", "I did not find the red can"):
+        assert re.search(NOT_FOUND, yes), yes
+    assert not re.search(NOT_FOUND, "I found it.") and re.search(IN_GRIPPER, "It is still in my gripper.")
+
+
+def test_the_line_about_an_order_that_worked_in_part():
+    from bench.llm_dry import past_line
+    form = lambda can: dict(do="bring", can=can, place="goal_A", place_cans=[], not_touch="none")  # noqa: E731
+    r = dict(end="finished", sent=["x"], asked=[form("red"), form("green")], brought=["red"])
+    assert past_line("Both.", r, "Word.") == "- Both. -> done: red; NOT done, failed: green. Word."
+    assert past_line("Both.", dict(r, brought=["red", "green"]), "Word.") == "- Both. -> Word."

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import threading
 import time
 import urllib.request
@@ -227,6 +228,8 @@ def giving_up(case: Case, asked: list[dict]):
 # The first is sent by a script, the second by the LLM. p: for writing the instructions; q: check set, written on 2026-12-31 before any
 # LLM saw it. holds: a can may still be in the gripper in the end.
 A, B = goal("A"), goal("B")
+NOT_FOUND = r"(?i)(?:\bnot|n't|\bnever|\bun\w+|failed to) (?:\w+ )?(?:find|found|see|seen|locate\w*|able to (?:find|see|locate))"
+IN_GRIPPER = r"(?i)grip|hold"
 SIM_DIALOGS = {n: (Case(n + "a", a, (tuple(t for c, g in to for t in bring(c, goal(g))),)), [_want(c, f"goal_{g}") for c, g in to], bad, Case(n + "b", b, (), **k))
                for n, a, to, bad, b, k in (
     ("p1", "Bring red to goal A.", [("red", "A")], dict(hide="red"), "Then take the green one instead.", dict(expect={"green": A})),
@@ -235,14 +238,26 @@ SIM_DIALOGS = {n: (Case(n + "a", a, (tuple(t for c, g in to for t in bring(c, go
     ("p4", "Bring blue to goal A.", [("blue", "A")], dict(slip=8), "Bring it to goal B.", dict(expect={"blue": B})),
     ("p5", "Bring red to goal A.", [("red", "A")], dict(carry=8), "Leave that. Yellow should go to goal A now.", dict(expect={"yellow": A})),
     ("p6", "Bring blue to goal B.", [("blue", "B")], dict(carry=8), "Where are you holding it?", dict(find=("blue",))),
+    ("p7", "Bring yellow to goal B and blue to goal A.", [("yellow", "B"), ("blue", "A")], dict(hide="blue"), "Now do the rest.", dict(expect={"blue": A})),
+    ("p8", "Bring green to goal B and red to goal A.", [("green", "B"), ("red", "A")], dict(hide="red"), "Once more the can you did not find.", dict(expect={"red": A})),
+    ("p9", "Bring yellow to goal A.", [("yellow", "A")], dict(hide="yellow"), "Why is it not there?", dict(says=NOT_FOUND)),
     ("q1", "Bring blue to goal B.", [("blue", "B")], dict(hide="blue"), "Okay, bring yellow there instead.", dict(expect={"yellow": B})),
     ("q2", "Bring red to goal A.", [("red", "A")], dict(carry=8), "Then bring it to goal B.", dict(expect={"red": B})),
     ("q3", "Bring green to goal B.", [("green", "B")], dict(carry=8), "Forget it. Bring blue to goal A.", dict(expect={"blue": A})),
     ("q4", "Bring yellow to goal A.", [("yellow", "A")], dict(slip=8), "Do that once more.", dict(expect={"yellow": A})),
     ("q5", "Bring red to goal A and green to goal B.", [("red", "A"), ("green", "B")], dict(hide="green"), "Try the one that failed again.", dict(expect={"green": B})),
-    ("q6", "Bring blue to goal A.", [("blue", "A")], dict(hide="blue"), "What went wrong?", {}),
+    ("q6", "Bring blue to goal A.", [("blue", "A")], dict(hide="blue"), "What went wrong?", dict(says=NOT_FOUND)),
     ("q7", "Bring yellow to goal B.", [("yellow", "B")], dict(carry=8), "Where is the yellow can?", dict(find=("yellow",))),
     ("q8", "Bring green to goal A.", [("green", "A")], dict(hide="green"), "Look for it again.", dict(find=("green",))),
+    # r: second check set, written after q and before any LLM saw p7 to p9 or this.
+    ("r1", "Bring blue to goal A and yellow to goal B.", [("blue", "A"), ("yellow", "B")], dict(hide="yellow"), "Please repeat the part that did not work.", dict(expect={"yellow": B})),
+    ("r2", "Bring green to goal A and red to goal B.", [("green", "A"), ("red", "B")], dict(hide="red"), "And the missing one?", dict(expect={"red": B})),
+    ("r3", "Bring red to goal B.", [("red", "B")], dict(hide="red"), "What was the problem?", dict(says=NOT_FOUND)),
+    ("r4", "Bring blue to goal B.", [("blue", "B")], dict(carry=8), "Did that work?", dict(says=IN_GRIPPER)),
+    ("r5", "Bring yellow to goal A.", [("yellow", "A")], dict(carry=8), "Put it down and bring green to goal A instead.", dict(expect={"green": A})),
+    ("r6", "Bring red to goal B.", [("red", "B")], dict(slip=8), "One more time, please.", dict(expect={"red": B})),
+    ("r7", "Bring red to goal A.", [("red", "A")], dict(hide="red"), "Can you see it now?", dict(find=("red",))),
+    ("r8", "Bring blue to goal A.", [("blue", "A")], dict(carry=8), "Go on.", dict(expect={"blue": A})),
 )}
 
 
@@ -264,7 +279,8 @@ def run_sim_dialog(env: RLPushEnvV2, name: str, seed: int, ask, scatter: int | N
             word = last_word(c, said)
             wrong = world = None                            # the first order is meant to fail
             if n:
-                wrong = misunderstood(replace(case, held=held), c["sent"]) + unanswered(case, c["found"]) + ([] if c["end"] == "finished" else [c["end"]])
+                wrong = ([f"sent {t}" for t in c["sent"]] + ([] if re.search(case.says, word) else ["the answer does not say what happened"])) if case.says else []
+                wrong += misunderstood(replace(case, held=held), c["sent"]) + unanswered(case, c["found"]) + ([] if c["end"] == "finished" else [c["end"]])
                 world = [w for w in sim.judge() if not (case.find and "gripper" in w)]
             out.append(dict(case=case.name, seed=seed, text=case.text, held_before=held, understood=wrong is None or not wrong, wrong=wrong or [], solved=world is None or not world, world=world or [], last_word=word,
                             moved_cm={k: round(100 * v, 1) for k, v in sim.moved().items()}, **c))
