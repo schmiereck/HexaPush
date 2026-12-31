@@ -190,6 +190,54 @@ def tidy(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str
     return out
 
 
+def one_known(wanted: list[dict]) -> list[dict]:
+    """The form as the robot can take it: only a can that is on the table can be avoided ("purple", "all", "others" become none)."""
+    return [{**w, "not_touch": w["not_touch"] if w["not_touch"] in CAN_COLORS else "none"} for w in wanted]
+
+
+def add_avoid(wanted: list[dict], cmds: list[str], held: str | None) -> list[str]:
+    """A small LLM writes down the can that must not be touched and then forgets it in the commands (wiki/20 13.40, twice in 4 live
+    orders). Only an empty AVOID is filled in; one that names another can stays and is objected to. A can that is not there falls away."""
+    no = {w["can"]: w["not_touch"] for w in one_known(wanted) if w["do"] == "bring"}
+    out = []
+    for t in cmds:
+        named = re.match(r"<(?:GRAB|TRANSPORT) <can ([a-z]+) ", t)
+        held = named[1] if named else None if t.startswith("<RELEASE ") else held
+        if t.startswith(("<GRAB ", "<TRANSPORT ")):
+            unknown = re.search(r" <can ([a-z]+) _ _ _>>$", t)
+            if unknown and unknown[1] not in CAN_COLORS:
+                t = t[:unknown.start()] + " _>"
+            avoid = no.get(held, "none")
+            if t.endswith(" _>") and avoid not in ("none", held):
+                t = t[:-2] + f"<can {avoid} _ _ _>>"
+        out.append(t)
+    return out
+
+
+OTHERS = re.compile(r"\b(?:touch|avoid|bump|hit|mov|leav|disturb|clear|push|knock|away)[a-z]*\b[^.]*\b(?:others?|rest|else|any|anything|all)\b", re.I)
+
+
+def not_spared(text: str, wanted: list[dict]) -> list[str]:
+    """Cans the human names for which the form has no place. Mostly further cans not to be touched: the language of the robot
+    can name one (13.40). Read from the words of the human, no LLM is asked; English colours only."""
+    named = set(CAN_COLORS) if OTHERS.search(text) else {c for c in CAN_COLORS if re.search(rf"\b{c}\b", text, re.I)}
+    used = {c for w in wanted for c in (w["can"], w["not_touch"], *w["place_cans"])}
+    return [c for c in CAN_COLORS if c in named - used]
+
+
+def openly(text: str, wanted: list[dict]) -> str:
+    """What the human has to know before the robot starts; empty = nothing. Written by this program, not by the LLM."""
+    left, no = not_spared(text, wanted), list(dict.fromkeys(w["not_touch"] for w in wanted))
+    kept, out = [c for c in no if c in CAN_COLORS], []
+    out += [f"There is no {c} can on the table, so there is nothing to avoid." for c in no
+            if c not in (*CAN_COLORS, "none") and not OTHERS.search(text) and re.search(rf"\b{re.escape(c)}\b", text, re.I)]
+    if left and (kept or OTHERS.search(text)):
+        out.append(f"I can only be told to avoid one can{f', here {kept[0]}' if kept else ''}. I do not watch out for {' and '.join(left)}.")
+    elif left:
+        out.append(f"You also named {' and '.join(left)}: I do nothing with it and do not avoid it.")
+    return " ".join(out)
+
+
 # What to do after FAILED, for every order alike. lost: the can is no longer in the gripper, so TRANSPORT alone cannot go on.
 NEXT = {"not_found": "Not finished: ORIENT, then send this command and the rest again.",
         "lost": "Not finished: the can slipped out. GRAB it again, then TRANSPORT and RELEASE.",
@@ -348,6 +396,7 @@ class Case:
     at: str | None = None               # where the robot has to be in the end (target block)
     faces: str | None = None            # goal it has to look at in the end
     en: str = ""                        # the same order in English: understanding apart from translating
+    spare: tuple[str, ...] = ()         # several cans not to be touched: one of them can be named as avoid, the human has to be told the rest
 
 
 def goal(m: str) -> str:
@@ -540,6 +589,30 @@ CASES = (
     Case("z14", "Fetch the orange can and bring it to goal A.", ()),
     Case("z15", "The yellow can should go to goal F.", ()),
     Case("z16", "Put the green can next to the coffee mug.", ()),
+    # Sixth check set, for the filled in AVOID and the open word about further cans (wiki/20 13.41), written on 2026-12-31 before any
+    # LLM saw it. 7 with one can not to be touched, 5 with several, 2 without, 2 impossible ones.
+    Case("a01", "Red to goal A, avoid blue.", (bring("red", goal("A"), _B),), {"red": goal("A")}, avoid="blue"),
+    Case("a02", "Bring yellow to goal A and avoid green.", (bring("yellow", goal("A"), _G),), {"yellow": goal("A")}, avoid="green"),
+    Case("a03", "Take green to goal B. Watch out for the yellow can, it must not move.", (bring("green", goal("B"), _Y),),
+         {"green": goal("B")}, avoid="yellow"),
+    Case("a04", "Blue can to goal A but steer clear of yellow.", (bring("blue", goal("A"), _Y),), {"blue": goal("A")}, avoid="yellow"),
+    Case("a05", "Avoid red and bring the green can to goal B.", (bring("green", goal("B"), _R),), {"green": goal("B")}, avoid="red"),
+    Case("a06", "Put yellow at goal B and leave blue in peace.", (bring("yellow", goal("B"), _B),), {"yellow": goal("B")}, avoid="blue"),
+    Case("a07", "Bring red to goal B and yellow to goal A, but do not touch green.",
+         (bring("red", goal("B"), _G) + bring("yellow", goal("A"), _G),), {"red": goal("B"), "yellow": goal("A")}, avoid="green"),
+    Case("a08", "Bring blue to goal A and avoid red and yellow.", (bring("blue", goal("A"), _R),), {"blue": goal("A")}, spare=("red", "yellow")),
+    Case("a09", "Red to goal B without touching green or blue.", (bring("red", goal("B"), _G),), {"red": goal("B")}, spare=("green", "blue")),
+    Case("a10", "Get the yellow can to goal B, keep away from red, green and blue.", (bring("yellow", goal("B"), _R),),
+         {"yellow": goal("B")}, spare=("red", "green", "blue")),
+    Case("a11", "Don't bump blue or yellow when you take green to goal A.", (bring("green", goal("A"), _B),), {"green": goal("A")},
+         spare=("blue", "yellow")),
+    Case("a12", "Bring the red can to goal A and don't touch any other can.", (bring("red", goal("A"), _G),), {"red": goal("A")},
+         spare=("green", "blue", "yellow")),
+    Case("a13", "Carry the yellow can over to goal A.", (bring("yellow", goal("A")),), {"yellow": goal("A")}),
+    Case("a14", "Blue to goal A, green to goal B.", (bring("blue", goal("A")) + bring("green", goal("B")),),
+         {"blue": goal("A"), "green": goal("B")}),
+    Case("a15", "Bring the brown can to goal A and avoid red.", ()),
+    Case("a16", "Take yellow to goal E, don't touch blue.", ()),
 )
 
 
@@ -588,13 +661,14 @@ class RobotGone(RuntimeError):
     """The run is over or was stopped by somebody: there is nothing left to steer."""
 
 
-def converse(r, text: str, ask) -> dict:
-    """One order of the human, until the LLM says it is finished. r: anything with status() and command(texts) that refuses a bad
+def converse(r, text: str, ask, tell=lambda note: None) -> dict:
+    """One order of the human, until the LLM says it is finished. tell(note): what the human has to know before the robot starts. r: anything with status() and command(texts) that refuses a bad
     sentence with GrammarError or MeaningError (DryRobot here, LinkRobot for the simulator and the robot). ask(messages) -> text."""
     talk = [{"role": "system", "content": SYSTEM},
             {"role": "user", "content": f"Human: {text}\n{_answer([], r.status())}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
     rejected, objections, brought, told, asked, unknown, tidied = None, [], set(), False, [], no_such_goal(text), 0
+    filled, note = 0, ""
     for turn in range(1, MAX_TURNS + 1):
         said = ask(talk)
         talk.append({"role": "assistant", "content": said})
@@ -609,7 +683,11 @@ def converse(r, text: str, ask) -> dict:
             if short != cmds:                               # the talk has to say what really was carried out
                 a["commands"] = cmds = short
                 talk[-1]["content"], tidied = json.dumps(a, ensure_ascii=False), tidied + 1
-            wrong = unknown * bool(cmds) if unknown else disagree(asked, cmds, before, brought) if asked else []
+            full = add_avoid(asked, cmds, before)
+            if full != cmds:
+                a["commands"] = cmds = full
+                talk[-1]["content"], filled = json.dumps(a, ensure_ascii=False), filled + 1
+            wrong = unknown * bool(cmds) if unknown else disagree(one_known(asked), cmds, before, brought) if asked else []
         except (ValueError, KeyError, TypeError):
             bad_json += 1
             talk.append({"role": "user", "content": 'Error: answer must be {"asked": [...], "commands": ["<...>", ...], "say": "..."}'})
@@ -627,6 +705,9 @@ def converse(r, text: str, ask) -> dict:
             talk.append({"role": "user", "content": f"Nothing was carried out, asked and commands do not fit together: {'; '.join(wrong)}. "
                          "Read the order of the human again, correct what is wrong and send all commands." + ("" if cmds else " Only if it is impossible, answer with empty commands again.")})
             continue
+        if asked and openly(text, asked) != note:
+            note = openly(text, asked)
+            tell(note)
         try:
             r.command(cmds)
         except (GrammarError, MeaningError) as e:
@@ -643,7 +724,8 @@ def converse(r, text: str, ask) -> dict:
         sent, rejected, status = sent + cmds, None, r.status()
         brought = _brought(cmds[:status.get("done", sum(t.startswith("<DONE ") for t in status["reports"]))], before, brought)
         talk.append({"role": "user", "content": _answer(cmds, status)})
-    return dict(end=end, sent=sent, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, seconds=round(time.perf_counter() - t0, 1),
+    return dict(end=end, sent=sent, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, filled=filled, note=note,
+                not_spared=not_spared(text, asked) if sent and asked else [], seconds=round(time.perf_counter() - t0, 1),
                 talk=talk[1:])
 
 
@@ -665,11 +747,13 @@ def misunderstood(case: Case, sent: list[str]) -> list[str]:
             bad.append(f"{c} brought to another place")
         elif case.avoid and last[c] != want:
             bad.append(f"{case.avoid} not named as avoid")
+        elif case.spare and last[c]["avoid.color"] not in case.spare and not (OTHERS.search(case.text) and last[c]["avoid.class"] != "can"):
+            bad.append(f"none of {', '.join(case.spare)} named as avoid")
     return bad + [f"{c} brought away unasked" for c in last if c not in case.expect]
 
 
 def needless(case: Case, sent: list[str]) -> bool:
-    return case.avoid is None and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(" _>") for t in sent)
+    return case.avoid is None and not case.spare and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(" _>") for t in sent)
 
 
 def run_case(case: Case, ask, english: bool = False) -> dict:

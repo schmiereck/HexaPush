@@ -33,12 +33,13 @@ def drive(order: str, ask, launch, port: int, note=lambda **k: None) -> dict:
         return launch([x for c in commands for x in ("--command", c)] + ["--command-port", str(port)])
     robot = LiveRobot(f"http://127.0.0.1:{port}", start)
     try:
-        r = converse(robot, order, asked)
+        r = converse(robot, order, asked, lambda text: note(tell=text))
     finally:
         robot.end()
     # Only the last word of a talk that came to its end counts: "I have brought the can" is often written before the robot starts.
     last = next((m["content"] for m in reversed(r["talk"]) if m["role"] == "assistant"), "")
     say = json.loads(last).get("say", "") if r["end"] == "finished" else ""
+    say = f"{say} {r['note']}".strip() if r["end"] == "finished" and r["sent"] else say
     out = dict(end=r["end"], say=say, sent=r["sent"], turns=r["turns"], started=robot.run is not None, episode=(robot.last or {}).get("episode"))
     note(result=out)
     if robot.run is not None and hasattr(robot.run, "wait"):

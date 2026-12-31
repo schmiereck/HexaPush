@@ -3,8 +3,8 @@ import re
 
 import pytest
 
-from bench.llm_dry import (CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, bring, disagree, goal, in_short, run_case,
-                           no_such_goal, sentence_pattern, tidy)
+from bench.llm_dry import (CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, disagree, goal, in_short, misunderstood,
+                           no_such_goal, not_spared, openly, run_case, sentence_pattern, tidy)
 from robot.language.grammar import parse
 
 BY = {c.name: c for c in CASES}
@@ -25,13 +25,13 @@ def test_every_case_can_be_solved(name):
     assert r["refused"] == (name == "e01")
 
 
-@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16", "z14", "z15", "z16")])
+@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16", "z14", "z15", "z16", "a15", "a16")])
 def test_doing_nothing_solves_nothing(name):
     assert not run_case(BY[name], answers())["ok"]
 
 
 def test_ten_tasks_five_errors_and_the_check_sets():
-    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16 + ["z"] * 16
+    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16 + ["z"] * 16 + ["a"] * 16
 
 
 def test_wrong_results_are_seen():
@@ -279,8 +279,90 @@ def test_the_talk_says_what_was_carried_out():
 
 
 def test_goals_that_do_not_exist():
-    assert [c.name for c in CASES if no_such_goal(c.text) or no_such_goal(getattr(c, "en", "") or "")] == ["x16", "y15", "z15"]
+    assert [c.name for c in CASES if no_such_goal(c.text) or no_such_goal(getattr(c, "en", "") or "")] == ["x16", "y15", "z15", "a16"]
     assert no_such_goal("Take it to the goal I mean, goal A or Tor B.") == []
     first = json.dumps(dict(asked=[dict(WANT[0], place="goal_B")], commands=[f"<GO _ {goal('B')} _>"], say="there is no goal D"))
     r = run_case(BY["y15"], answers(first))                                         # y: the objection made the LLM drive to goal B
     assert r["ok"] and r["turns"] == 2 and "no goal D" in r["objections"][0][0] and len(r["objections"][0]) == 1
+
+
+# -- a can that must not be touched (wiki/20 13.40, 13.41) --------------------------------------------------------------
+def sure(can="red", no="blue", place="goal_A"):
+    return dict(do="bring", can=can, place=place, place_cans=[], not_touch=no)
+
+
+def test_a_forgotten_avoid_is_filled_in():
+    marked = list(bring("red", goal("A"), "<can blue _ _ _>"))
+    assert add_avoid([sure()], list(RED), None) == marked and add_avoid([sure()], marked, None) == marked
+    assert add_avoid([sure()], list(RED[1:]), "red") == marked[1:]                          # the can in the gripper is not named
+    assert add_avoid([sure(no="none")], list(RED), None) == list(RED)
+    assert add_avoid([sure(no="red")], list(RED), None) == list(RED)                        # nonsense: not ours to repair
+    other = list(bring("red", goal("A"), "<can yellow _ _ _>"))
+    assert add_avoid([sure()], other, None) == other and disagree([sure()], other, None, set())
+    two = add_avoid([sure(), sure("green", "none", "goal_B")], [*RED, *GREEN], None)
+    assert two == [*marked, *GREEN]                                                         # only where the human wants it
+    assert all(parse(t) for t in marked)
+
+
+def test_a_can_that_is_not_there_is_not_avoided():
+    for word in ("purple", "all", "others"):
+        wrong = list(bring("red", goal("A"), f"<can {word} _ _ _>"))
+        assert add_avoid([sure(no=word)], wrong, None) == list(RED)
+    r = run_case(BY["t01"], answers(json.dumps(dict(asked=[sure(no="purple")], commands=wrong, say=""))))
+    assert r["ok"] and r["filled"] == 1 and not r["objections"]
+
+
+def test_no_answer_is_rejected_for_a_forgotten_avoid():
+    r = run_case(BY["a01"], answers(json.dumps(dict(asked=[sure()], commands=list(RED), say=""))))
+    assert r["ok"] and r["turns"] == 2 and r["filled"] == 1 and not r["objections"] and r["note"] == ""
+    assert "<can blue _ _ _>" in r["talk"][1]["content"]                                    # the talk says what was sent
+
+
+@pytest.mark.parametrize("text, wanted, left", [
+    ("Bring green to goal A and avoid blue, red and yellow.", [sure("green")], ["red", "yellow"]),          # live run 4
+    ("Bring blue to goal B and avoid red.", [sure("blue", "red", "goal_B")], []),
+    ("Bring blue to goal B and avoid red.", [sure("blue", "none", "goal_B")], ["red"]),
+    ("Red to goal A, don't touch any other can.", [sure()], ["green", "yellow"]),
+    ("Red to goal A, don't touch the others.", [sure(no="others")], ["green", "blue", "yellow"]),
+    ("Red to goal A. I am bored.", [sure(no="none")], []),
+    ("Put yellow beside the red can.", [dict(sure("yellow", "none"), place="beside_can", place_cans=["red"])], []),
+])
+def test_what_the_form_has_no_place_for(text, wanted, left):
+    assert not_spared(text, wanted) == left and bool(openly(text, wanted)) == bool(left)
+
+
+def test_the_words_for_the_human():
+    assert openly(BY["a08"].text, [sure("blue", "red")]) == "I can only be told to avoid one can, here red. I do not watch out for yellow."
+    assert "You also named blue" in openly("Red to goal A and blue to goal B.", [sure(no="none")])       # an order that was forgotten
+    assert openly("Red to goal A, avoid the purple can.", [sure(no="purple")]) == "There is no purple can on the table, so there is nothing to avoid."
+
+
+def test_only_orders_with_several_cans_to_spare_get_a_note():
+    for c in CASES:
+        text = c.en or c.text
+        if c.name[0] not in "xyza" or not c.good or c.held or not c.expect:
+            continue
+        w = [dict(do="bring", can=k, place="", not_touch=c.avoid or (c.spare or ("none",))[0], place_cans=[]) for k in c.expect]
+        w[0]["place_cans"] = [x for x in ("red", "green", "blue", "yellow") if f"<can {x}" in " ".join(c.expect.values())]
+        assert not_spared(text, w) == [x for x in ("red", "green", "blue", "yellow") if x in c.spare[1:]], c.name
+
+
+def test_one_of_several_cans_has_to_be_named():
+    c = BY["a08"]
+    assert not misunderstood(c, list(c.good[0])) and not misunderstood(c, list(bring("blue", goal("A"), "<can yellow _ _ _>")))
+    assert misunderstood(c, list(bring("blue", goal("A")))) == ["none of red, yellow named as avoid"]
+    assert not misunderstood(BY["a12"], list(RED))                                          # "any other can": no colour to name
+
+
+def test_the_human_is_told_before_the_robot_starts():
+    from bench.llm_dry import converse
+    did = []
+
+    class Seen(DryRobot):
+        def command(self, texts):
+            did.append("start")
+            super().command(texts)
+    c = BY["a08"]
+    said = json.dumps(dict(asked=[sure("blue", "red")], commands=list(c.good[0]), say=""))
+    r = converse(Seen({"red": (0.3, 0.15), "blue": (0.35, -0.2)}), c.text, answers(said), did.append)
+    assert len(did) == 2 and "yellow" in did[0] and did[1] == "start" and r["not_spared"] == ["yellow"] and r["note"] == did[0]

@@ -286,3 +286,14 @@ def test_a_run_that_ends_by_itself_ends_the_talk():
     assert out["end"] == "the run has ended" and out["sent"] == [GRAB]
     out = drive("x", lambda talk: json.dumps({"commands": [GRAB], "say": "I have brought the can."}), lambda args: Dead(), free_port())
     assert out["say"] == ""                             # said before the robot had started, so it is no result
+
+
+def test_the_last_word_says_what_was_not_watched():
+    from bench.llm_live import drive
+    order, form = "Bring red to goal A and avoid blue and yellow.", dict(do="bring", can="red", place="goal_A", place_cans=[], not_touch="blue")
+    left = [json.dumps(dict(asked=[form], commands=[GRAB, T, RELEASE], say="")), json.dumps(dict(asked=[], commands=[], say="I avoided all."))]
+    notes, port = [], free_port()
+    out = drive(order, lambda talk: left.pop(0), lambda args: Run(port, args[1:-2:2], [dict(index=3, failed=None)]), port, lambda **k: notes.append(k))
+    told, start = (next(n for n, k in enumerate(notes) if key in k) for key in ("tell", "start"))
+    assert told < start and "yellow" in notes[told]["tell"] and out["say"] == "I avoided all. " + notes[told]["tell"]
+    assert all("<can blue _ _ _>>" in c for c in notes[start]["start"][:2])
