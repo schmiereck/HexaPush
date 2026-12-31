@@ -191,8 +191,14 @@ def tidy(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str
 
 
 def one_known(wanted: list[dict]) -> list[dict]:
-    """The form as the robot can take it: only a can that is on the table can be avoided ("purple", "all", "others" become none)."""
-    return [{**w, "not_touch": w["not_touch"] if w["not_touch"] in CAN_COLORS else "none"} for w in wanted]
+    """The form as the robot can take it: only a can that is on the table can be avoided ("purple", "all", "others" become none).
+    One can not to be touched in the whole order holds for every can of it: "red to B and yellow to A, but do not touch green" was
+    written down for yellow alone (wiki/20 13.41, a07). Not if it is to be moved itself, nor where a can is to stand beside it."""
+    out = [{**w, "not_touch": w["not_touch"] if w["not_touch"] in CAN_COLORS else "none"} for w in wanted]
+    no = {w["not_touch"] for w in out} - {"none"}
+    if len(no) == 1 and not no & {w["can"] for w in out if w["do"] == "bring"}:
+        out = [{**w, "not_touch": min(no)} if w["do"] == "bring" and not no & set(w["place_cans"]) else w for w in out]
+    return out
 
 
 def add_avoid(wanted: list[dict], cmds: list[str], held: str | None) -> list[str]:

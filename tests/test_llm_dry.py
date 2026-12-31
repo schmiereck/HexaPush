@@ -4,7 +4,7 @@ import re
 import pytest
 
 from bench.llm_dry import (CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, disagree, goal, in_short, misunderstood,
-                           no_such_goal, not_spared, openly, run_case, sentence_pattern, tidy)
+                           no_such_goal, not_spared, one_known, openly, run_case, sentence_pattern, tidy)
 from robot.language.grammar import parse
 
 BY = {c.name: c for c in CASES}
@@ -299,8 +299,6 @@ def test_a_forgotten_avoid_is_filled_in():
     assert add_avoid([sure(no="red")], list(RED), None) == list(RED)                        # nonsense: not ours to repair
     other = list(bring("red", goal("A"), "<can yellow _ _ _>"))
     assert add_avoid([sure()], other, None) == other and disagree([sure()], other, None, set())
-    two = add_avoid([sure(), sure("green", "none", "goal_B")], [*RED, *GREEN], None)
-    assert two == [*marked, *GREEN]                                                         # only where the human wants it
     assert all(parse(t) for t in marked)
 
 
@@ -366,3 +364,28 @@ def test_the_human_is_told_before_the_robot_starts():
     said = json.dumps(dict(asked=[sure("blue", "red")], commands=list(c.good[0]), say=""))
     r = converse(Seen({"red": (0.3, 0.15), "blue": (0.35, -0.2)}), c.text, answers(said), did.append)
     assert len(did) == 2 and "yellow" in did[0] and did[1] == "start" and r["not_spared"] == ["yellow"] and r["note"] == did[0]
+
+
+def test_one_can_to_spare_holds_for_the_whole_order():
+    red, green = list(bring("red", goal("A"), "<can blue _ _ _>")), list(bring("green", goal("B"), "<can blue _ _ _>"))
+    for first, second in (("blue", "none"), ("none", "blue"), ("blue", "blue")):
+        form = [sure(no=first), sure("green", second, "goal_B")]
+        assert add_avoid(form, [*RED, *GREEN], None) == [*red, *green]
+        assert disagree(one_known(form), [*red, *green], None, set()) == []
+
+
+def test_it_does_not_hold_for_every_can_if_it_is_moved_itself_or_there_are_two():
+    moved = [sure(no="green"), sure("green", "none", "goal_B")]                             # red without touching green, then green
+    assert add_avoid(moved, [*RED, *GREEN], None) == [*bring("red", goal("A"), "<can green _ _ _>"), *GREEN]
+    two = [sure(no="blue"), sure("green", "yellow", "goal_B"), sure("yellow", "none", "goal_A")]
+    assert [w["not_touch"] for w in one_known(two)] == ["blue", "yellow", "none"]
+    beside = [sure(no="blue"), dict(sure("green", "none"), place="beside_can", place_cans=["blue"])]
+    assert [w["not_touch"] for w in one_known(beside)] == ["blue", "none"]
+
+
+def test_the_misunderstood_order_of_the_fifth_check_set_is_right_now():
+    c = BY["a07"]
+    form = [sure("red", "none", "goal_B"), sure("yellow", "green", "goal_A")]
+    cmds = [*bring("red", goal("B")), *bring("yellow", goal("A"), "<can green _ _ _>")]
+    r = run_case(c, answers(json.dumps(dict(asked=form, commands=cmds, say=""))))
+    assert r["ok"] and r["filled"] == 1 and not r["objections"]
