@@ -25,13 +25,13 @@ def test_every_case_can_be_solved(name):
     assert r["refused"] == (name == "e01")
 
 
-@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16")])
+@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16")])
 def test_doing_nothing_solves_nothing(name):
     assert not run_case(BY[name], answers())["ok"]
 
 
 def test_ten_tasks_five_errors_and_the_check_sets():
-    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16
+    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16
 
 
 def test_wrong_results_are_seen():

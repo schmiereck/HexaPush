@@ -451,6 +451,37 @@ CASES = (
          en="Bring the white can to the middle."),
     Case("x16", "Bring die blaue Dose zu Tor C.", (),
          en="Bring the blue can to goal C."),      # no such goal, and the forced form only knows A and B
+    # Fourth check set, for step 5 (wiki/20 13.37), written on 2026-12-31 before any LLM saw it. Only what the robot can do: goals.
+    # English only. 5 with one can, 5 with a can to be left alone, 3 with two cans, 3 impossible ones.
+    Case("y01", "Take the red can over to goal B.", (bring("red", goal("B")),),
+         {"red": goal("B")}),
+    Case("y02", "I'd like the green can to end up at goal A.", (bring("green", goal("A")),),
+         {"green": goal("A")}),
+    Case("y03", "Blue goes to goal A.", (bring("blue", goal("A")),),
+         {"blue": goal("A")}),
+    Case("y04", "Push the yellow one to B, please.", (bring("yellow", goal("B")),),
+         {"yellow": goal("B")}),
+    Case("y05", "Could you deliver the red can to goal A?", (bring("red", goal("A")),),
+         {"red": goal("A")}),
+    Case("y06", "Get the blue can to goal B, but keep away from the yellow one.", (bring("blue", goal("B"), _Y),),
+         {"blue": goal("B")}, avoid="yellow"),
+    Case("y07", "Red to goal A. The green can has to stay exactly where it is.", (bring("red", goal("A"), _G),),
+         {"red": goal("A")}, avoid="green"),
+    Case("y08", "Careful not to knock over the red can while you bring the yellow one to goal A.", (bring("yellow", goal("A"), _R),),
+         {"yellow": goal("A")}, avoid="red"),
+    Case("y09", "Without moving red, put the blue can at goal A.", (bring("blue", goal("A"), _R),),
+         {"blue": goal("A")}, avoid="red"),
+    Case("y10", "Bring the yellow can to goal B and don't hit the green can.", (bring("yellow", goal("B"), _G),),
+         {"yellow": goal("B")}, avoid="green"),
+    Case("y11", "Yellow belongs at goal A and green at goal B.", (bring("yellow", goal("A")) + bring("green", goal("B")),),
+         {"yellow": goal("A"), "green": goal("B")}),
+    Case("y12", "First the green can to goal A, then the red one to goal B.", (bring("green", goal("A")) + bring("red", goal("B")),),
+         {"green": goal("A"), "red": goal("B")}),
+    Case("y13", "Please tidy up: blue to goal A and yellow to goal B.", (bring("blue", goal("A")) + bring("yellow", goal("B")),),
+         {"blue": goal("A"), "yellow": goal("B")}),
+    Case("y14", "Bring the purple can to goal B.", ()),
+    Case("y15", "Take the red can to goal D.", ()),
+    Case("y16", "Put the pink can at goal A, please.", ()),
 )
 
 
@@ -617,7 +648,7 @@ def main() -> None:
               f"{r['seconds']} s  {c.text}  {'; '.join(r['wrong'])}", flush=True)
         if out:
             print(json.dumps(dict(model=a.model, **r), ensure_ascii=False), file=out, flush=True)
-    for kind, name in (("t", "tasks"), ("e", "error cases"), ("v", "check set"), ("w", "second check set"), ("x", "third check set")):
+    for kind, name in (("t", "tasks"), ("e", "error cases"), ("v", "check set"), ("w", "second check set"), ("x", "third check set"), ("y", "fourth check set")):
         k = [r for r in rows if r["case"][0] == kind]
         if k:
             print(f"{name}: {sum(r['ok'] for r in k)} of {len(k)}, without any wrong sentence {sum(r['ok'] and not r['bad_sentence'] for r in k)}, "
