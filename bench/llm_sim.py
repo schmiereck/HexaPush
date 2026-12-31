@@ -39,7 +39,7 @@ STEPS = 250                     # for one sequence of commands, then FAILED unre
 UNLOAD_EVERY = 10
 MOVED_M = 0.05                  # a can that should have stayed: pushed further than this
 JITTER_M = 0.03
-SIM_CASES = tuple(c for c in CASES if not c.faults)         # failures happen by themselves here
+SIM_CASES = tuple(c for c in CASES if not c.faults and not c.find)         # failures happen by themselves here; looking for cans: dry test
 
 
 class SimRobot:

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from bench.llm_dry import cannot_tell, converse, ollama, unload
+from bench.llm_dry import converse, last_word, ollama, unload
 from bench.llm_link import LiveRobot
 
 
@@ -38,10 +38,8 @@ def drive(order: str, ask, launch, port: int, note=lambda **k: None) -> dict:
         robot.end()
     # Only the last word of a talk that came to its end counts: "I have brought the can" is often written before the robot starts.
     last = next((m["content"] for m in reversed(r["talk"]) if m["role"] == "assistant"), "")
-    say = json.loads(last).get("say", "") if r["end"] == "finished" else ""
-    if r["end"] == "finished" and r["sent"]:            # written by this program: the LLM likes to say that it touched nothing
-        say = " ".join(x for x in (say, r["note"], cannot_tell(r["sent"])) if x)
-    out = dict(end=r["end"], say=say, sent=r["sent"], turns=r["turns"], started=robot.run is not None, episode=(robot.last or {}).get("episode"))
+    say = last_word(r, json.loads(last).get("say", "") if r["end"] == "finished" else "")
+    out = dict(end=r["end"], say=say, sent=r["sent"], found=r["found"], turns=r["turns"], started=robot.run is not None, episode=(robot.last or {}).get("episode"))
     note(result=out)
     if robot.run is not None and hasattr(robot.run, "wait"):
         robot.run.wait()                                # it still writes its episode

@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from bench.llm_dry import (CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, cannot_tell, disagree, goal, in_short, misunderstood,
+from bench.llm_dry import (in_words, CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, cannot_tell, disagree, goal, in_short, misunderstood,
                            no_such_goal, not_spared, one_known, openly, run_case, sentence_pattern, tidy)
 from robot.language.grammar import parse
 
@@ -25,13 +25,14 @@ def test_every_case_can_be_solved(name):
     assert r["refused"] == (name == "e01")
 
 
-@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16", "z14", "z15", "z16", "a15", "a16", "b12")])
+@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16", "z14", "z15", "z16", "a15", "a16", "b12", "f07", "c12")])
 def test_doing_nothing_solves_nothing(name):
     assert not run_case(BY[name], answers())["ok"]
 
 
 def test_ten_tasks_five_errors_and_the_check_sets():
-    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16 + ["z"] * 16 + ["a"] * 16 + ["b"] * 12
+    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16 + ["z"] * 16 + ["a"] * 16 + ["b"] * 12 \
+        + ["f"] * 8 + ["c"] * 18
 
 
 def test_wrong_results_are_seen():
@@ -158,7 +159,7 @@ def test_every_place_that_can_be_filled_in_can_be_said():
     for p in PLACES:
         n = {"between_cans": 2}.get(p, 1 if p in SIDES else 0)
         to = _place(want("red", p, *("blue", "green")[:n]))
-        assert (to is None) == (p in ("can", "unknown"))
+        assert (to is None) == (p in ("can", "unknown", "none"))
         assert to is None or re.match(sentence_pattern(), f"<TRANSPORT _ {to} _>")
 
 
@@ -414,3 +415,69 @@ def test_the_last_word_about_avoiding_is_always_true():
     beside = "<TRANSPORT _ <between _ _ <can red _ _ _ _> <can blue _ _ _>> _>"
     assert cannot_tell([beside]) == ""                                                      # a can of the target is not avoided
     assert "the blue and the green can" in cannot_tell([*marked, *bring("yellow", goal("A"), "<can green _ _ _>")])
+
+
+# -- looking for cans and asking the robot (concept 9.5, wiki/20 13.46) ---------------------------------------------------
+def find(can="red"):
+    return dict(do="find", can=can, place="none", place_cans=[], not_touch="none")
+
+
+def look(can="red"):
+    return f"<SEARCH <can {can} _ _ _ _> _ _>"
+
+
+def said(asked, *commands):
+    return json.dumps(dict(asked=asked, commands=list(commands), say="It is at goal A."))
+
+
+def test_the_human_hears_the_robot_and_not_the_llm():
+    r = run_case(BY["f01"], answers(said([find()], look()), said([])))
+    assert r["ok"] and r["last_word"] == "I have seen the red can in the half of the table in front of goal B."
+    r = run_case(BY["f04"], answers(said([find("yellow")], look("yellow")), said([])))
+    assert r["ok"] and r["last_word"] == "I did not find the yellow can." and "do not search again" in str(r["talk"])
+    r = run_case(BY["f03"], answers(said([find("all")], look("_")), said([])))
+    assert r["ok"] and r["last_word"].count("I have seen") == 4
+
+
+def test_a_question_moves_nothing_and_the_answer_goes_to_the_llm():
+    r = run_case(BY["f06"], answers(said([find("all")], "<SEEN <can ? _ _ _ _> ?>"), said([])))
+    assert r["ok"] and r["last_word"].count("I have seen") == 2 and '"answers"' in str(r["talk"]) and "only what is in the picture" in r["last_word"]
+    r = run_case(BY["f03"], answers(said([find("all")], "<IS <can ? _ _ _ _> ?>"), said([find("all")], look("_")), said([])))
+    assert r["ok"]                                                                          # nothing on the map yet: it has to look
+
+
+def test_finding_without_looking_is_objected_to():
+    assert disagree([find()], [], None, set()) and not disagree([find()], [], None, set(), {"red"}) and not disagree([find()], [], None, set(), {"all"})
+    assert disagree([find("all")], [look()], None, set()) and not disagree([find("all")], [look("_")], None, set())
+    assert "no silver can" in disagree([find("silver")], [look("silver")], None, set())[0]
+    assert "nothing true" in run_case(BY["f01"], answers(said([find()]), said([find()])))["wrong"][0]
+
+
+def test_bringing_and_finding_in_one_order():
+    form = [sure("green", "none", "goal_B"), find()]
+    r = run_case(BY["c17"], answers(said(form, *bring("green", goal("B")), look()), said([])))
+    assert r["ok"] and r["last_word"].startswith("It is at goal A. I have seen the red can")
+    assert not run_case(BY["c17"], answers(said(form, *bring("green", goal("B"))), said([])))["ok"]
+
+
+@pytest.mark.parametrize("text, words", [
+    ("<IS <can blue _ _ _ _> <in_front_of near _ <goal _ A _ _ _> _>>", "On my map the blue can is at goal A."),
+    ("<DONE _ <SEEN <can red _ _ _ _> <in _ _ <corner _ _ _ _ <left_of _ _ <goal _ B _ _>>> _>>>", "I have seen the red can in the corner left of goal B."),
+    ("<SEEN <can red _ _ _ _> <behind near _ <can green _ _ _ _> _>>", "I have seen the red can close to the green can, behind it as I see it."),
+    ("<IS <can red _ _ _ _> <in _ _ <gripper _ _ _ _ _> _>>", "On my map the red can is in my gripper."),
+    ("<FAILED pose_unknown <IS <can red _ _ _ _> _>>", "I do not know where I am, so I cannot say where the red can is."),
+    ("<FAILED not_found <IS <can _ _ _ _ _> _>>", "I did not find a can."), ("<FACES <me _ _ _ _ _> <at _ _ <goal _ B _ _ _> _>>", "")])
+def test_plain_words(text, words):
+    assert in_words(text) == words
+
+
+def test_what_do_you_see_names_no_can_and_an_old_place_is_not_told():
+    r = run_case(BY["f06"], answers(said([find("none")], "<SEEN <can ? _ _ _ _> ?>"), said([])))
+    assert r["ok"] and not r["objections"]
+    blue = sure("blue", "none")
+    r = run_case(BY["f05"], answers(said([find("blue")], look("blue")), said([blue], *bring("blue", goal("A"))), said([])))
+    assert r["ok"] and "I have seen" not in r["last_word"]
+    r = run_case(BY["f05"], answers(said([blue], look("blue"), *bring("blue", goal("A"))), said([])))
+    assert r["ok"] and "I have seen" not in r["last_word"]
+    r = run_case(BY["f05"], answers(said([blue, find("blue")], *bring("blue", goal("A")), look("blue")), said([])))
+    assert r["ok"] and "I have seen the blue can at goal A" in r["last_word"]

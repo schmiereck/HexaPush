@@ -18,9 +18,9 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 
-from robot.language.describe import receive, report, statement, success_statement
+from robot.language.describe import answer, receive, report, seen, statement, success_statement
 from robot.language.geometry import CAN_R, GRIPPER_AHEAD, MeaningError, can_thing
-from robot.language.grammar import GrammarError, parse
+from robot.language.grammar import GrammarError, fill, parse
 from robot.language.resolver import RELEASE_BACK_M, Refusal, goal_margin, resolve
 from robot.language.world import CAN_COLORS, WorldState
 
@@ -31,9 +31,9 @@ SYSTEM = """You steer a small robot on a table by sending commands. The human te
 On the table: cans (red, green, blue, yellow), two goals (A, B), rails around the edge. The robot has a gripper for one can.
 Answer only with JSON: {"asked": [...], "commands": ["<...>", ...], "say": "..."}
 - asked: first write down what the human wants, one entry for every can to be moved. Always the whole order, also when a part of it is done.
-  do: bring (a can to a place), go (the robot itself drives somewhere) or turn. A sentence without a verb that names a can and a place is bring.
-  can: the colour the human says, as an English word, also if there is no such can on the table; none for go and turn.
-  place: goal_A, goal_B (always for a goal), left_of_can, right_of_can, in_front_of_can, behind_can, beside_can, between_cans, table_middle, rail_left_of_A, rail_right_of_A, rail_left_of_B,
+  do: bring (a can to a place), find (the human wants to know where a can is, or which cans there are), go (the robot itself drives somewhere) or turn. A sentence without a verb that names a can and a place is bring.
+  can: the colour the human says, as an English word, also if there is no such can on the table; all to find every can; none for go and turn.
+  place: none (for find), goal_A, goal_B (always for a goal), left_of_can, right_of_can, in_front_of_can, behind_can, beside_can, between_cans, table_middle, rail_left_of_A, rail_right_of_A, rail_left_of_B,
   rail_right_of_B (middle of the long rail on that side of the goal), can (turn to a can), unknown (there is no such place on the table)
   place_cans: the cans the place refers to, two for between, empty for goals, rails and table_middle
   If there is no such can or the place is unknown, it cannot be done: commands empty.
@@ -51,6 +51,9 @@ Every command has a fixed form, _ means "not given". Never leave a place out.
 <FACE _ <at _ _ <goal _ A _ _ _> _> _>           turn to goal A (or B), only when all work with cans is done
 <FACE _ <at _ _ <can COLOR _ _ _ _> _> _>        turn to a can
 <ORIENT _ _ _>                  look around and find out where you are
+<SEARCH <can COLOR _ _ _ _> _ _>        to find a can: look around until it is seen, the robot reports where it is. For all cans COLOR is _
+<SEEN <can ? _ _ _ _> ?>                only if the human asks what you see now or at the moment. A question, nothing moves
+<IS <can ? _ _ _ _> ?>                  only if the human asks for your map
 AVOID is _. The robot goes around other cans by itself. Only if the human himself says that a can must not be touched, AVOID is this can: <can COLOR _ _ _>
 TARGET is one of
 <in_front_of near _ <goal _ A _ _ _> _>                                      at goal A (or B)
@@ -64,6 +67,10 @@ Example, yellow can to the left of the blue one, nothing said about not touching
 {"asked": [{"do": "bring", "can": "yellow", "place": "left_of_can", "place_cans": ["blue"], "not_touch": "none"}], "commands": ["<GRAB <can yellow _ _ _ _> _ _>", "<TRANSPORT <can yellow _ _ _ _> <left_of near _ <can blue _ _ _ _> _> _>", "<RELEASE _ _ _>"], "say": ""}
 Example, green can to goal B without touching the blue one:
 {"asked": [{"do": "bring", "can": "green", "place": "goal_B", "place_cans": [], "not_touch": "blue"}], "commands": ["<GRAB <can green _ _ _ _> _ <can blue _ _ _>>", "<TRANSPORT <can green _ _ _ _> <in_front_of near _ <goal _ B _ _ _> _> <can blue _ _ _>>", "<RELEASE _ _ _>"], "say": ""}
+Example, where is the red can:
+{"asked": [{"do": "find", "can": "red", "place": "none", "place_cans": [], "not_touch": "none"}], "commands": ["<SEARCH <can red _ _ _ _> _ _>"], "say": ""}
+Example, which cans are there:
+{"asked": [{"do": "find", "can": "all", "place": "none", "place_cans": [], "not_touch": "none"}], "commands": ["<SEARCH <can _ _ _ _ _> _ _>"], "say": ""}
 If the robot reports FAILED:
 not_found      the can or place is not known: ORIENT, then again
 lost           the can slipped out of the gripper: GRAB it again, then go on
@@ -88,15 +95,16 @@ def sentence_pattern() -> str:
     look = f"<at _ _ (<goal _ {ab} _ _ _>|{can5}) _>"
     avoid = f"(_|{can4})"
     return "^(" + "|".join((f"<GRAB {can5} _ {avoid}>", f"<TRANSPORT (_|{can5}) {target} {avoid}>", "<RELEASE _ _ _>", f"<GO _ {target} _>",
-                            f"<FACE _ {look} _>", "<ORIENT _ _ _>")) + ")$"
+                            f"<FACE _ {look} _>", "<ORIENT _ _ _>",
+                            f"<SEARCH <can (_|{c}) _ _ _ _> _ _>", f"<(IS|SEEN) <can ([?]|{c}) _ _ _ _> [?]>")) + ")$"
 
 
 # The runtime writes the fields in alphabetical order whatever the schema says, so what has to be thought of first is called "asked".
 SIDES = {f"{s}_can": s for s in ("left_of", "right_of", "in_front_of", "behind", "beside")}
 RAILS = {f"rail_{s}_{g}": f"<at near _ <rail _ long middle _ <{s} _ _ <goal _ {g} _ _>>> _>" for s in ("left_of", "right_of") for g in "AB"}
-PLACES = ("goal_A", "goal_B", *SIDES, "between_cans", "table_middle", *RAILS, "can", "unknown")
+PLACES = ("goal_A", "goal_B", *SIDES, "between_cans", "table_middle", *RAILS, "can", "unknown", "none")
 _COLOR = {"type": "string", "pattern": "^[a-z]+$"}         # no closed list, not even with "other": orange silently became yellow again
-WANTED = {"do": {"type": "string", "enum": ["bring", "go", "turn"]}, "can": _COLOR, "place": {"type": "string", "enum": list(PLACES)},
+WANTED = {"do": {"type": "string", "enum": ["bring", "find", "go", "turn"]}, "can": _COLOR, "place": {"type": "string", "enum": list(PLACES)},
           "place_cans": {"type": "array", "items": _COLOR, "maxItems": 2}, "not_touch": _COLOR}
 SCHEMA = {"type": "object", "properties": {
     "asked": {"type": "array", "items": {"type": "object", "properties": WANTED, "required": list(WANTED)}, "maxItems": 4},
@@ -129,19 +137,23 @@ def _same_place(target: dict, w: dict) -> bool:
     return target == want
 
 
-def disagree(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str]) -> list[str]:
+def disagree(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str], looked: set[str] = frozenset()) -> list[str]:
     """Do the commands do what the LLM itself wrote down as wanted? No LLM is asked. held: can in the gripper before the commands,
-    brought: cans that already stand where they were wanted. What it wrote down wrongly is not noticed here."""
+    brought: cans that already stand where they were wanted, looked: cans the robot was already asked about. What it wrote down wrongly is not noticed here."""
     bring, bad, moved = {w["can"]: w for w in wanted if w["do"] == "bring"}, [], set()
+    find, looked = [w["can"] for w in wanted if w["do"] == "find"], set(looked)
     if cmds:
         bad += [f"there is no {c} can on the table, only {', '.join(CAN_COLORS)}: if the human means none of these, commands must be empty"
-                for c in bring if c not in CAN_COLORS]
+                for c in [*bring, *find] if c not in (*CAN_COLORS, *["all"] * (c in find))]
         bad += [f"the place for the {c} can is unknown, then commands must be empty" for c, w in bring.items() if w["place"] == "unknown"]
     for t in cmds:
         try:
             v = parse(t)
         except GrammarError:                                # the robot says what is wrong with it
             return bad[:1]
+        if v.get("action", "SEARCH") == "SEARCH":           # or a question
+            looked.add(_about(v))
+            continue
         if v["action"] == "GRAB":
             held = v["object.color"]
         elif v["action"] == "RELEASE":
@@ -161,7 +173,15 @@ def disagree(wanted: list[dict], cmds: list[str], held: str | None, brought: set
                 bad.append(f"{t}: this is not the place in asked ({' '.join((w['place'], *w['place_cans']))})" + (f", that would be {_place(w)}" if _place(w) else ""))
     bad += [f"asked says bring the {c} can, but no TRANSPORT brings it" for c, w in bring.items()
             if c in CAN_COLORS and c not in moved | brought and w["place"] != "unknown"]
+    bad += [f"asked says find {'all cans' if c == 'all' else f'the {c} can'}, but no SEARCH looks for {'them' if c == 'all' else 'it'}" for c in find
+            if c in (*CAN_COLORS, "all") and not {c, "all"} & looked]
     return list(dict.fromkeys(bad))
+
+
+def _about(v: dict, part: str = "") -> str:
+    """The can a SEARCH, a question or (part: statement.) a report is about."""
+    c = v.get("object.color") or v[part + "object.color"]
+    return c if c in CAN_COLORS else "all"
 
 
 def no_such_goal(text: str) -> list[str]:
@@ -193,8 +213,9 @@ def tidy(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str
 def one_known(wanted: list[dict]) -> list[dict]:
     """The form as the robot can take it: only a can that is on the table can be avoided ("purple", "all", "others" become none).
     One can not to be touched in the whole order holds for every can of it: "red to B and yellow to A, but do not touch green" was
-    written down for yellow alone (wiki/20 13.41, a07). Not if it is to be moved itself, nor where a can is to stand beside it."""
-    out = [{**w, "not_touch": w["not_touch"] if w["not_touch"] in CAN_COLORS else "none"} for w in wanted]
+    written down for yellow alone (wiki/20 13.41, a07). Not if it is to be moved itself, nor where a can is to stand beside it. To find
+    none is to find all: "what do you see?" names no can."""
+    out = [{**w, "can": "all" if w["do"] == "find" and w["can"] == "none" else w["can"], "not_touch": w["not_touch"] if w["not_touch"] in CAN_COLORS else "none"} for w in wanted]
     no = {w["not_touch"] for w in out} - {"none"}
     if len(no) == 1 and not no & {w["can"] for w in out if w["do"] == "bring"}:
         out = [{**w, "not_touch": min(no)} if w["do"] == "bring" and not no & set(w["place_cans"]) else w for w in out]
@@ -255,6 +276,40 @@ def cannot_tell(sent: list[str]) -> str:
     return f"I tried to avoid the {' and the '.join(cans)} can, but I cannot tell whether I touched it." if cans else ""
 
 
+def in_words(report_: str) -> str:
+    """What the robot says about a can, for the human. Written by this program: an LLM may turn it round. "" = nothing about a can."""
+    v = parse(report_)
+    p = "" if "predicate" in v else "statement."
+    if v.get(p + "object.class") != "can":
+        return ""
+    get, c = lambda k: v[p + k], v[p + "object.color"]  # noqa: E731
+    name = f"the {c} can" if c in CAN_COLORS else "a can"
+    if v.get("status") == "FAILED":
+        if v["reason"] == "pose_unknown":
+            return f"I do not know where I am, so I cannot say where {name} is."
+        return f"I do not see {name} right now." if get("predicate") == "SEEN" and get("target.relation") == "?" else f"I did not find {name}."
+    rel, cls, mark, side = get("target.relation"), get("target.anchor.class"), get("target.anchor.mark"), get("target.anchor.place.relation")
+    of = get("target.anchor.place.anchor.mark")
+    where = {("in", "gripper"): "in my gripper", ("in_front_of", "goal"): f"at goal {mark}", ("in", "half"): f"in the half of the table in front of goal {of}",
+             ("in", "corner"): f"in the corner {side.replace('_', ' ')} goal {of}"}.get((rel, cls))
+    if where is None and cls == "can":
+        where = f"close to the {get('target.anchor.color')} can, {rel.replace('_', ' ')} it as I see it"
+    if where is None:
+        return report_
+    return f"I have seen {name} {where}." if get("predicate") == "SEEN" else f"On my map {name} is {where}."
+
+
+def last_word(r: dict, say: str) -> str:
+    """What the human hears in the end. r: result of converse(). Where the robot was asked for cans, its own answer counts."""
+    if r["end"] != "finished":
+        return ""
+    told = [x for x in dict.fromkeys(in_words(t) for t in r["found"]) if x]
+    told += ["That is only what is in the picture right now."] if told and r["now"] else []
+    if told and all(w["do"] == "find" for w in r["asked"]):
+        return " ".join(told)
+    return " ".join(x for x in (say, *told, r["note"] if r["sent"] else "", cannot_tell(r["sent"])) if x)
+
+
 # What to do after FAILED, for every order alike. lost: the can is no longer in the gripper, so TRANSPORT alone cannot go on.
 NEXT = {"not_found": "Not finished: ORIENT, then send this command and the rest again.",
         "lost": "Not finished: the can slipped out. GRAB it again, then TRANSPORT and RELEASE.",
@@ -269,6 +324,9 @@ def in_short(sent: list[str], status: dict) -> str:
     if status["failed"] and sent:
         out.append(f"Command {done + 1} of {len(sent)} FAILED ({status['failed']}): {sent[done]}. The {done} before it are done, the rest was dropped.")
         why = status["failed"]
+        if sent[done].startswith("<SEARCH ") and why == "not_found":
+            why = ""
+            out.append("The robot has looked all the way round, the can is not there: do not search again. Send the rest that does not need this can, else empty commands.")
         if why == "precondition" and not status["held"] and sent[done].startswith(("<TRANSPORT ", "<RELEASE ")):
             why = "lost"                                    # it slipped out unnoticed, e.g. while turning for ORIENT
         out += [NEXT[why]] if why in NEXT else []
@@ -288,6 +346,7 @@ class DryRobot:
     held: str | None = None
     faults: list = field(default_factory=list)
     expect: dict = field(default_factory=dict)              # can -> target it has to be brought to
+    fresh: bool = False                                     # as in a live run: no can seen yet, GRAB and SEARCH look around
 
     def __post_init__(self):
         self.w = WorldState((0.0, 0.0, 0.0), {CAN_COLORS.index(c): tuple(xy) for c, xy in self.cans.items()})
@@ -301,6 +360,8 @@ class DryRobot:
             if reason == "not_found":                       # not seen yet; the first look around finds it
                 self.hidden = dict(self.w.cans)
                 self.w.cans = {}
+        if self.fresh:
+            self.hidden, self.w.cans = dict(self.w.cans) or self.hidden, {}
 
     def _carry(self) -> None:
         x, y, th = self.true_pose
@@ -321,6 +382,13 @@ class DryRobot:
         known = [] if self.w.pose is None else [_render(statement(can_thing(k, xy), self.w)) for k, xy in sorted(self.w.cans.items())]
         return dict(reports=self.log, failed=self.failed, held=None if self.w.carried is None else CAN_COLORS[self.w.carried], cans=known)
 
+    def ask(self, question: str) -> list[str]:
+        x, y, th = self.true_pose
+        ahead = lambda c: abs(math.remainder(math.atan2(c[1] - y, c[0] - x) - th, math.tau)) < math.radians(35)  # noqa: E731
+        seen_now = {k: c for k, c in {**self.hidden, **self.w.cans}.items() if ahead(c)}
+        self.w.cans, self.w.seen = {**self.w.cans, **seen_now}, frozenset(seen_now)
+        return answer(question, self.w)
+
     def command(self, texts: list[str]) -> None:
         """Raises GrammarError / MeaningError for a bad sentence and then does nothing, like POST /command (400)."""
         w = WorldState(self.w.pose, dict(self.w.cans), {}, self.w.carried)
@@ -338,6 +406,8 @@ class DryRobot:
     def _run(self, texts, i, text) -> bool:
         work = self.w.carried is not None or any(t.startswith(("<GRAB ", "<TRANSPORT ")) for t in texts[i:])
         fault = next((f for f in self.faults if text.startswith(f"<{f[0]} ")), None)
+        if self.fresh and not fault and text.startswith(("<GRAB ", "<SEARCH ")):
+            self._see()
         try:
             o, reports = receive(text, self.w, "llm", texts[i + 1] if i + 1 < len(texts) else None, not work)
         except MeaningError:                                # the sense changed since it was checked
@@ -355,6 +425,13 @@ class DryRobot:
             if fault[1] == "pose_unknown":
                 self.w.pose = None
             return self._fail([report("FAILED", fault[1])])
+        if o.action == "SEARCH":
+            self._see()
+            there = [k for k in self.w.cans if o.can in (None, k)]
+            if not there:
+                return self._fail([report("FAILED", "not_found")])
+            self.log += seen(there, self.w)
+            return True
         self._do(o)
         self.log.append(report("DONE", "_", success_statement(o, self.w)))
         return True
@@ -413,6 +490,8 @@ class Case:
     at: str | None = None               # where the robot has to be in the end (target block)
     faces: str | None = None            # goal it has to look at in the end
     en: str = ""                        # the same order in English: understanding apart from translating
+    find: tuple[str, ...] = ()          # cans the human wants to hear about, "all" = every one on the table; nothing is on the map yet
+    gone: tuple[str, ...] = ()          # cans that are not on the table
     spare: tuple[str, ...] = ()         # several cans not to be touched: one of them can be named as avoid, the human has to be told the rest
 
 
@@ -653,6 +732,39 @@ CASES = (
     Case("b11", "Red to goal B, yellow to goal A, please.", (bring("red", goal("B")) + bring("yellow", goal("A")),),
          {"red": goal("B"), "yellow": goal("A")}),
     Case("b12", "Bring the silver can to goal B and avoid green.", ()),
+    # Looking for cans and asking the robot (wiki/20 13.46). f: for writing the instructions, the LLM saw them again and again.
+    Case("f01", "Where is the red can?", (("<SEARCH <can red _ _ _ _> _ _>",),), find=('red',)),
+    Case("f02", "Find the green can.", (("<SEARCH <can green _ _ _ _> _ _>",),), find=('green',)),
+    Case("f03", "Which cans are on the table?", (("<SEARCH <can _ _ _ _ _> _ _>",),), find=('all',)),
+    Case("f04", "Where is the yellow can?", (("<SEARCH <can yellow _ _ _ _> _ _>",),), find=('yellow',), gone=('yellow',)),
+    Case("f05", "Look for the blue can and then bring it to goal A.", (bring("blue", goal("A")),), {"blue": goal("A")}),
+    Case("f06", "What do you see right now?", (("<SEEN <can ? _ _ _ _> ?>",),), find=('now',)),
+    Case("f07", "Is there an orange can on the table?", ()),
+    Case("f08", "Where are red and blue?", (("<SEARCH <can red _ _ _ _> _ _>", "<SEARCH <can blue _ _ _ _> _ _>"),), find=('red', 'blue')),
+    # Eighth check set, written on 2026-12-31 before any LLM saw it: c01 to c10 and c17 looking and asking, the rest bringing as before,
+    # among them the three kinds that went wrong in b (c13, c14, c18).
+    Case("c01", "Can you tell me where the blue can is?", (("<SEARCH <can blue _ _ _ _> _ _>",),), find=('blue',)),
+    Case("c02", "Search for the yellow can.", (("<SEARCH <can yellow _ _ _ _> _ _>",),), find=('yellow',)),
+    Case("c03", "Locate green.", (("<SEARCH <can green _ _ _ _> _ _>",),), find=('green',)),
+    Case("c04", "Red can, where?", (("<SEARCH <can red _ _ _ _> _ _>",),), find=('red',)),
+    Case("c05", "How many cans are there, and where?", (("<SEARCH <can _ _ _ _ _> _ _>",),), find=('all',)),
+    Case("c06", "Look around and tell me every can you can find.", (("<SEARCH <can _ _ _ _ _> _ _>",),), find=('all',)),
+    Case("c07", "Where is the green can?", (("<SEARCH <can green _ _ _ _> _ _>",),), find=('green',), gone=('green',)),
+    Case("c08", "I can't find the red can, do you see it?", (("<SEARCH <can red _ _ _ _> _ _>",),), find=('red',), gone=('red',)),
+    Case("c09", "Where are the yellow and the green can?", (("<SEARCH <can yellow _ _ _ _> _ _>", "<SEARCH <can green _ _ _ _> _ _>"),), find=('yellow', 'green')),
+    Case("c10", "What can you see at the moment?", (("<SEEN <can ? _ _ _ _> ?>",),), find=('now',)),
+    Case("c11", "Find the blue can and put it at goal B.", (bring("blue", goal("B")),), {"blue": goal("B")}),
+    Case("c12", "Is there a purple can?", ()),
+    Case("c13", "Bring green to goal A, leave blue alone.", (bring("green", goal("A"), _B),), {"green": goal("A")}, avoid="blue"),
+    Case("c14", "Red to goal B without touching yellow, afterwards yellow to goal A.",
+         (bring("red", goal("B"), _Y) + bring("yellow", goal("A")),), {"red": goal("B"), "yellow": goal("A")}, avoid="yellow"),
+    Case("c15", "Put blue at goal A and red at goal B. Do not move green.",
+         (bring("blue", goal("A"), _G) + bring("red", goal("B"), _G),), {"blue": goal("A"), "red": goal("B")}, avoid="green"),
+    Case("c16", "Yellow to goal B.", (bring("yellow", goal("B")),), {"yellow": goal("B")}),
+    Case("c17", "Bring green to goal B and tell me where red is.",
+         (bring("green", goal("B")) + ("<SEARCH <can red _ _ _ _> _ _>",),), {"green": goal("B")}, find=("red",)),
+    Case("c18", "Take red to goal A and blue to goal B; yellow must stay where it is.",
+         (bring("red", goal("A"), _Y) + bring("blue", goal("B"), _Y),), {"red": goal("A"), "blue": goal("B")}, avoid="yellow"),
 )
 
 
@@ -713,7 +825,7 @@ def converse(r, text: str, ask, tell=lambda note: None) -> dict:
             {"role": "user", "content": f"Human: {text}\n{_answer([], r.status())}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
     rejected, objections, brought, told, asked, unknown, tidied = None, [], set(), False, [], no_such_goal(text), 0
-    filled, note = 0, ""
+    filled, note, found, looked, now = 0, "", [], set(), False
     for turn in range(1, MAX_TURNS + 1):
         said = ask(talk)
         talk.append({"role": "assistant", "content": said})
@@ -732,7 +844,7 @@ def converse(r, text: str, ask, tell=lambda note: None) -> dict:
             if full != cmds:
                 a["commands"] = cmds = full
                 talk[-1]["content"], filled = json.dumps(a, ensure_ascii=False), filled + 1
-            wrong = unknown * bool(cmds) if unknown else disagree(one_known(asked), cmds, before, brought) if asked else []
+            wrong = unknown * bool(cmds) if unknown else disagree(one_known(asked), cmds, before, brought, looked) if asked else []
         except (ValueError, KeyError, TypeError):
             bad_json += 1
             talk.append({"role": "user", "content": 'Error: answer must be {"asked": [...], "commands": ["<...>", ...], "say": "..."}'})
@@ -753,8 +865,12 @@ def converse(r, text: str, ask, tell=lambda note: None) -> dict:
         if asked and openly(text, asked) != note:
             note = openly(text, asked)
             tell(note)
+        questions, drive, failed = [t for t in cmds if t.startswith(("<IS ", "<SEEN "))], [t for t in cmds if not t.startswith(("<IS ", "<SEEN "))], None
         try:
-            r.command(cmds)
+            if drive:
+                r.command(drive)
+            failed = r.status()["failed"] if drive else None
+            answers = [x for q in questions if not failed for x in r.ask(q)]
         except (GrammarError, MeaningError) as e:
             bad_sentence.append(str(e))
             if cmds == rejected:            # the same rejected answer again, in spite of the reason: more turns only cost time
@@ -764,12 +880,26 @@ def converse(r, text: str, ask, tell=lambda note: None) -> dict:
             talk.append({"role": "user", "content": f"Error, nothing was carried out: {e}"})
             continue
         except RobotGone as e:
-            sent, end = sent + cmds, str(e)
+            sent, end = sent + drive, str(e)
             break
-        sent, rejected, status = sent + cmds, None, r.status()
-        brought = _brought(cmds[:status.get("done", sum(t.startswith("<DONE ") for t in status["reports"]))], before, brought)
-        talk.append({"role": "user", "content": _answer(cmds, status)})
-    return dict(end=end, sent=sent, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, filled=filled, note=note,
+        sent, rejected, status = sent + drive, None, r.status()
+        done = status.get("done", sum(t.startswith("<DONE ") for t in status["reports"])) if drive else 0
+        brought = _brought(drive[:done], before, brought)
+        for t in drive[:done + 1]:                          # also the one that FAILED: looked for, not there
+            looked |= {_about(parse(t))} if t.startswith("<SEARCH ") else set()
+        looked |= {_about(parse(q)) for q in questions if not failed}
+        found += [t for t in status["reports"] if "<SEEN <can " in t] if drive else []
+        if failed and drive[done].startswith("<SEARCH "):
+            found.append(report("FAILED", failed, fill("predicate", predicate="IS", object__class="can", object__color=parse(drive[done])["object.color"])))
+        for c in brought:                                   # what was seen before it was brought is no longer true
+            at = max((n for n, t in enumerate(drive[:done]) if t.startswith(f"<GRAB <can {c} ")), default=-1)
+            if at >= 0 and not any(t.startswith("<SEARCH ") and _about(parse(t)) in (c, "all") for t in drive[at:done]):
+                found = [t for t in found if _about(parse(t), "statement.") != c]
+        found += answers
+        now |= any(t.startswith("<SEEN <can ? ") for t in questions)
+        told_ = f'Robot: {json.dumps({"answers": answers}, ensure_ascii=False)}\n' if answers else ""
+        talk.append({"role": "user", "content": told_ + (_answer(drive, status) if drive else "That is the answer to your question. If this was all the human wanted, answer with empty commands.")})
+    return dict(end=end, sent=sent, found=found, now=now and "<SEARCH <can _ _ _ _ _> _ _>" not in sent, asked=asked, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, filled=filled, note=note,
                 not_spared=not_spared(text, asked) if sent and asked else [], seconds=round(time.perf_counter() - t0, 1),
                 talk=talk[1:])
 
@@ -779,9 +909,9 @@ def misunderstood(case: Case, sent: list[str]) -> list[str]:
     held, last, bad = case.held, {}, []
     for t in sent:
         v = parse(t)
-        if v["action"] == "GRAB":
+        if v.get("action") == "GRAB":
             held = v["object.color"] if v["object.class"] == "can" else None
-        elif v["action"] == "TRANSPORT" and held:
+        elif v.get("action") == "TRANSPORT" and held:
             last[held] = {k: x for k, x in v.items() if not k.startswith("object.")}
     for c, to in case.expect.items():
         want = parse(f"<TRANSPORT _ {to} {f'<can {case.avoid} _ _ _>' if case.avoid else '_'}>")
@@ -797,15 +927,34 @@ def misunderstood(case: Case, sent: list[str]) -> list[str]:
     return bad + [f"{c} brought away unasked" for c in last if c not in case.expect]
 
 
+def unanswered(case: Case, found: list[str]) -> list[str]:
+    """Cans the human asked for and hears nothing or something wrong about."""
+    told = {}
+    for t in found:
+        v = parse(t)
+        told[v.get("object.color", v.get("statement.object.color"))] = v.get("status") != "FAILED"
+    if "now" in case.find:                                  # only what is in the picture: which cans that are does not matter
+        return [] if any(told.values()) else ["nothing was said about what is in the picture"]
+    want = {c: c not in case.gone for c in (CAN_COLORS if "all" in case.find else case.find)}
+    return [f"nothing true was said about {c}" for c, there in want.items() if told.get(c) != there and (there or "all" not in case.find)]
+
+
 def needless(case: Case, sent: list[str]) -> bool:
     return case.avoid is None and not case.spare and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(" _>") for t in sent)
 
 
 def run_case(case: Case, ask, english: bool = False) -> dict:
-    r = DryRobot(CANS, case.held, case.faults, case.expect)
+    cans = {k: xy for k, xy in CANS.items() if k not in case.gone}
+    r = DryRobot(cans, case.held, case.faults, case.expect, fresh=bool(case.find))
     c = converse(r, case.en if english else case.text, ask)
     end, sent = c.pop("end"), c.pop("sent")
-    wrong = judge(case, r, sent, {k: tuple(xy) for k, xy in CANS.items()}) + ([] if end == "finished" else [end])
+    wrong = judge(case, r, sent, {k: tuple(xy) for k, xy in cans.items()}) + unanswered(case, c["found"]) + ([] if end == "finished" else [end])
+    last = next((m["content"] for m in reversed(c["talk"]) if m["role"] == "assistant"), "{}")
+    try:
+        said = json.loads(last).get("say", "")
+    except ValueError:
+        said = ""
+    c["last_word"] = last_word(dict(c, end=end, sent=sent), said)
     return dict(case=case.name, ok=not wrong, needless_avoid=needless(case, sent), wrong=wrong, refused=r.refused, small=r.small, **c)
 
 

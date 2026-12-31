@@ -297,3 +297,21 @@ def test_the_last_word_says_what_was_not_watched():
     told, start = (next(n for n, k in enumerate(notes) if key in k) for key in ("tell", "start"))
     assert told < start and "yellow" in notes[told]["tell"] and out["say"] == f"I avoided all. {notes[told]['tell']} I tried to avoid the blue can, but I cannot tell whether I touched it."
     assert all("<can blue _ _ _>>" in c for c in notes[start]["start"][:2])
+
+
+def test_search_and_questions_over_the_link(env):
+    sim = SimRobot(env, case("t01"), 0)
+    r = LinkRobot(sim.url)
+    try:
+        before = env.cans.copy()
+        r.command(["<SEARCH <can _ _ _ _ _> _ _>"])
+        s = r.status()
+        assert s["failed"] is None and s["done"] == 1 and sum("<SEEN <can " in t for t in s["reports"]) >= 2
+        assert len(r.ask("<IS <can ? _ _ _ _> ?>")) >= 2 and abs(env.cans - before).max() < 0.02
+        pose = tuple(env.pose)
+        assert r.ask("<SEEN <can ? _ _ _ _> ?>") and tuple(env.pose) == pose
+        with pytest.raises(ValueError):
+            r.ask("<GRAB <can red _ _ _ _> _ _>")
+    finally:
+        r.end()
+        sim.thread.join(10)

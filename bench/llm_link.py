@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 
 from bench.llm_dry import RobotGone
-from robot.language.describe import statement
+from robot.language.describe import answer, statement
 from robot.language.geometry import MeaningError, can_thing
 from robot.language.grammar import render
 from robot.language.resolver import Refusal, resolve
@@ -44,7 +44,7 @@ class LinkRobot:
         """The part of /status an LLM needs, in the form of DryRobot. RUNNING and what the robot repaired by itself is left out."""
         s = self.last
         new = [t for _, t in s["log"][self.seen:]]
-        reports = [t for t in new if t.startswith("<DONE ")] + ([t for t in new if t.startswith("<FAILED ")][-1:] if s["failed"] else [])
+        reports = [t for t in new if t.startswith(("<DONE ", "<SEEN "))] + ([t for t in new if t.startswith("<FAILED ")][-1:] if s["failed"] else [])
         cans = []
         if s["pose"] is not None and s["failed"] != "pose_unknown":
             w = WorldState(tuple(s["pose"]), {CAN_COLORS.index(c): tuple(xy) for c, xy in s["cans"].items()}, {},
@@ -62,6 +62,13 @@ class LinkRobot:
         self.seen, self.start, self.fresh = len(self.last["log"]), self.last["index"], False
         time.sleep(0.1)                     # the link answers just before it stops saying "waiting"
         self.last = self._wait()
+
+    def ask(self, question: str) -> list[str]:
+        """Answered from what the robot knows now, nothing moves. Raises MeaningError for what is no question."""
+        code, a = self._http("/ask", {"question": question})
+        if code == 400:
+            raise MeaningError(a.get("error", "bad question"))
+        return a["answer"] if code == 200 else answer(question, WorldState((0.0, 0.0, 0.0), {}))
 
     def end(self) -> None:
         self._http("/end", {})
@@ -88,6 +95,11 @@ class LiveRobot(LinkRobot):
 
     def status(self) -> dict:
         return dict(reports=[], failed=None, held=None, cans=[], done=0) if self.last is None else super().status()
+
+    def ask(self, question: str) -> list[str]:
+        if self.run is not None:
+            return super().ask(question)
+        return answer(question, WorldState((0.0, 0.0, 0.0), {}))        # not started: it knows of no can, SEARCH has to look
 
     def command(self, texts: list[str]) -> None:
         if self.run is not None:
