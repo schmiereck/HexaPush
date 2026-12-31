@@ -383,6 +383,22 @@ def test_it_does_not_hold_for_every_can_if_it_is_moved_itself_or_there_are_two()
     assert [w["not_touch"] for w in one_known(beside)] == ["blue", "none"]
 
 
+def test_the_can_just_brought_is_not_to_be_avoided_if_the_form_names_none():
+    form = [sure(no="green"), sure("green", "none", "goal_B")]                              # b07: the commands avoided red on the second trip
+    wrong = [*bring("red", goal("A"), "<can green _ _ _>"), *bring("green", goal("B"), "<can red _ _ _>")]
+    r = run_case(BY["b07"], answers(json.dumps(dict(asked=form, commands=wrong, say=""))))
+    assert r["ok"] and not r["objections"]
+    blue = list(bring("green", goal("B"), "<can blue _ _ _>"))                              # blue was not brought: maybe the form forgot it
+    assert add_avoid(form[1:], blue, None) == blue and disagree(form[1:], blue, None, set())
+    assert add_avoid(form[1:], blue, None, {"blue"}) == list(GREEN)                         # brought with an earlier answer
+
+
+def test_an_entry_that_is_no_order_does_not_hide_a_can():
+    form = [sure("green", "none", "goal_B"), dict(sure("red", "none", "unknown"), do="go")]      # b03: "leave red where it is"
+    assert not_spared("Bring green to goal B and leave red where it is.", form) == ["red"]
+    assert "do not avoid it" in openly("Bring green to goal B and leave red where it is.", form)
+
+
 def test_the_misunderstood_order_of_the_fifth_check_set_is_right_now():
     c = BY["a07"]
     form = [sure("red", "none", "goal_B"), sure("yellow", "green", "goal_A")]

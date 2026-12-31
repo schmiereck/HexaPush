@@ -201,21 +201,24 @@ def one_known(wanted: list[dict]) -> list[dict]:
     return out
 
 
-def add_avoid(wanted: list[dict], cmds: list[str], held: str | None) -> list[str]:
+def add_avoid(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str] = frozenset()) -> list[str]:
     """A small LLM writes down the can that must not be touched and then forgets it in the commands (wiki/20 13.40, twice in 4 live
-    orders). Only an empty AVOID is filled in; one that names another can stays and is objected to. A can that is not there falls away."""
+    orders). Only an empty AVOID is filled in; one that names another can stays and is objected to. Two fall away: a can that is not there, and one
+    the robot has brought itself before while the form names none ("red to A without touching green, then green to B" came with red to
+    be avoided on the second trip, 13.44)."""
     no = {w["can"]: w["not_touch"] for w in one_known(wanted) if w["do"] == "bring"}
-    out = []
+    out, there = [], set(brought)
     for t in cmds:
         named = re.match(r"<(?:GRAB|TRANSPORT) <can ([a-z]+) ", t)
         held = named[1] if named else None if t.startswith("<RELEASE ") else held
         if t.startswith(("<GRAB ", "<TRANSPORT ")):
             unknown = re.search(r" <can ([a-z]+) _ _ _>>$", t)
-            if unknown and unknown[1] not in CAN_COLORS:
+            if unknown and (unknown[1] not in CAN_COLORS or no.get(held) == "none" and unknown[1] in there - {held}):
                 t = t[:unknown.start()] + " _>"
             avoid = no.get(held, "none")
             if t.endswith(" _>") and avoid not in ("none", held):
                 t = t[:-2] + f"<can {avoid} _ _ _>>"
+            there |= {held} if t.startswith("<TRANSPORT ") and held else set()
         out.append(t)
     return out
 
@@ -225,9 +228,10 @@ OTHERS = re.compile(r"\b(?:touch|avoid|bump|hit|mov|leav|disturb|clear|push|knoc
 
 def not_spared(text: str, wanted: list[dict]) -> list[str]:
     """Cans the human names for which the form has no place. Mostly further cans not to be touched: the language of the robot
-    can name one (13.40). Read from the words of the human, no LLM is asked; English colours only."""
+    can name one (13.40). Read from the words of the human, no LLM is asked; English colours only. An entry that is no order (go, place
+    unknown) is how "leave red where it is" was written down (13.44): nobody watches out for that can."""
     named = set(CAN_COLORS) if OTHERS.search(text) else {c for c in CAN_COLORS if re.search(rf"\b{c}\b", text, re.I)}
-    used = {c for w in wanted for c in (w["can"], w["not_touch"], *w["place_cans"])}
+    used = {c for w in wanted if w["do"] == "bring" or w["place"] != "unknown" for c in (w["can"], w["not_touch"], *w["place_cans"])}
     return [c for c in CAN_COLORS if c in named - used]
 
 
@@ -724,7 +728,7 @@ def converse(r, text: str, ask, tell=lambda note: None) -> dict:
             if short != cmds:                               # the talk has to say what really was carried out
                 a["commands"] = cmds = short
                 talk[-1]["content"], tidied = json.dumps(a, ensure_ascii=False), tidied + 1
-            full = add_avoid(asked, cmds, before)
+            full = add_avoid(asked, cmds, before, brought)
             if full != cmds:
                 a["commands"] = cmds = full
                 talk[-1]["content"], filled = json.dumps(a, ensure_ascii=False), filled + 1
