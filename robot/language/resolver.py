@@ -19,7 +19,8 @@ from .world import CAN_COLORS, WorldState
 
 ORDER_VERSION = "order_v1"
 ORIGINS = ("human", "llm", "planner")
-RELEASE_BACK_M = 0.10           # RELEASE walks backwards about this far
+RELEASE_BACK_M = 0.16           # RELEASE walks backwards about this far if there is room (wiki/20 13.50)
+RELEASE_MIN_M = 0.05            # less room than this: no use to start
 TIE_M = 0.03                    # places closer together than this count as equally near
 
 
@@ -57,6 +58,7 @@ class Order:
     hint_xy: XY | None = None           # GRAB only: where the can goes next
     small: bool = False                 # small-step command (wiki/20 §5): a run with one counts as assisted
     goal: Goal | None = None
+    room_m: float | None = None         # RELEASE only: room behind the robot on the map, at most RELEASE_BACK_M
     command: dict = field(default_factory=dict, compare=False)
 
 
@@ -155,6 +157,23 @@ def _closest(cand: list[Thing], xy: XY) -> list[Thing]:
 # -- where to? ---------------------------------------------------------------------------------------------------------
 def _on_table(p: XY, r: float) -> bool:
     return abs(p[0]) <= TABLE_X - r + 1e-6 and abs(p[1]) <= TABLE_Y - r + 1e-6
+
+
+def _room_behind(w: WorldState) -> float | None:
+    """How far the robot can walk back with the can in front of it (at most RELEASE_BACK_M); None: not even RELEASE_MIN_M.
+    Refusing leaves the robot standing there with the can, so a short way back is better than none.
+    A can only counts if it is in the way for sure: next to the goal the map is 6-18 cm off and blocked 3 of 27 releases
+    with room behind (sim 2026-12-23). A robot pushed off the table on its map comes back onto it: the end point counts."""
+    x, y, th = w.pose
+    room = None
+    for cm in range(round(RELEASE_MIN_M * 100), round(RELEASE_BACK_M * 100) + 1):
+        back = (x - cm / 100 * math.cos(th), y - cm / 100 * math.sin(th))
+        if any(math.hypot(back[0] - c[0], back[1] - c[1]) + w.sigma(k) + w.pose_sigma < ROBOT_R + CAN_R
+               for k, c in w.cans.items() if k != w.carried):
+            break
+        if _on_table(back, ROBOT_R):
+            room = cm / 100
+    return room
 
 
 def _free(p: XY, r: float, w: WorldState, skip: tuple) -> bool:
@@ -298,15 +317,10 @@ def resolve(command: str | dict, w: WorldState, origin: str, next_command: str |
         if w.pose is None:
             raise Refusal("not_found", "robot position unknown")
         if act == "RELEASE":
-            x, y, th = w.pose
-            back = (x - RELEASE_BACK_M * math.cos(th), y - RELEASE_BACK_M * math.sin(th))
-            # A can only counts if it is in the way for sure: next to the goal the map is 6-18 cm off and blocked 3 of 27
-            # releases with room behind (sim 2026-12-23). Refusing leaves the robot standing there with the can.
-            sure = {k: c for k, c in w.cans.items() if k != w.carried
-                    and math.hypot(back[0] - c[0], back[1] - c[1]) + w.sigma(k) + w.pose_sigma < ROBOT_R + CAN_R}
-            if sure or not _on_table(back, ROBOT_R):
+            room = _room_behind(w)
+            if room is None:
                 raise Refusal("unreachable", "no room behind the robot")
-            return Order(**base, subject="can", can=w.carried)
+            return Order(**base, subject="can", can=w.carried, room_m=room)
         g, part = _goal(v, w)
         if w.carried in [t.can for t in (g.anchor, g.anchor2) if t is not None and t.can is not None]:
             raise MeaningError("the target refers to the carried can itself")

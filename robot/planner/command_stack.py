@@ -6,7 +6,7 @@ Drop-in for RLPushStack / PlannerStack (same observe / decide / step / executed,
 they are. Skills:
     GRAB, TRANSPORT to a goal   RL push net, called exactly as in RLPushStack (its own arrival rule is switched off)
     TRANSPORT elsewhere         _route + E2 + E1; the net has only ever been trained on the two goals
-    RELEASE                     release_steps backwards
+    RELEASE                     release_steps backwards, fewer if the map shows less room behind
     GO                          _route + E2 + E1
     FACE, LOOK                  E2, head
     ORIENT                      one turn on the spot, then a new pose for the pose memory (orient.py)
@@ -56,6 +56,7 @@ from .orient import LAST, SIGMA, Turn
 from .avoid_net import TwoNets
 from .rl_push import OBS_V2_DIM, RL_ACT_DIM, RLPushStack, build_obs_v2, legal_action_mask, ray_wall_dists
 
+BACK_STEP_M = 0.034             # one step backwards
 STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40, "SEARCH": 45}
 NEARER_M = 0.05                 # what counts as nearer for no_progress_steps
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
@@ -448,6 +449,7 @@ class CommandStack:
             self.failed = reports[0].split()[1]
             return None
         self.order, self.steps, self._away, self._overshot, self._side = o, 0, 0, False, 0
+        self._from = tuple(st.pose_xy_yaw[:2])
         self.no_progress_steps, self._best = 0, math.inf
         self.assisted |= o.small and work_left
         things = (o.goal.anchor, o.goal.anchor2) if o.action == "TRANSPORT" and o.goal is not None else ()
@@ -498,8 +500,12 @@ class CommandStack:
                 return "not_found"
             return None if st.pose_valid else "pose_unknown"
         if o.action == "RELEASE":
-            if self.steps >= self.release_steps and not cs.pixel_target_in_pusher:
+            back = math.hypot(st.pose_xy_yaw[0] - self._from[0], st.pose_xy_yaw[1] - self._from[1])
+            at_end = o.room_m is not None and self.steps > 0 and back + BACK_STEP_M / 2 > o.room_m
+            if (self.steps >= self.release_steps or at_end) and not cs.pixel_target_in_pusher:
                 return None
+            if at_end:
+                return "unreachable"                        # no more room and the can is still in the gripper
         else:
             c = check(o, self._world(st, cs, True))
             done = c.done

@@ -875,3 +875,31 @@ def test_search_goes_with_other_commands_and_keeps_off_a_held_can():
     assert w.s.finished and not w.s.assisted
     w = seeing([goal_commands(0)[0], SEARCH_RED], {0: (-0.35, 0.05)})
     assert w.s.failed == "precondition" and w.s.held == 0
+
+
+def _release(x, stuck=False, steps=5):
+    """A robot with a red can in front of it, facing goal B, and the rail behind it at x = -0.64 (its middle)."""
+    w = World(["<RELEASE _ _ _>"], pose=(x, 0, 0), cans={0: (x + AHEAD, 0.0)}, release_steps=steps)
+    w.m.carried = w.s.held = 0
+    if stuck:                                                    # the can comes along
+        def each(w, t):
+            w.m.carried = 0
+            w.m.cans[0] = w.m.pose[:2] + [AHEAD, 0.0]
+        w.run(each=each)
+    else:
+        w.run()
+    return w, w.actions.count(BACKWARD)
+
+
+def test_release_walks_back_as_far_as_there_is_room():
+    assert [_release(x)[1] for x in (0.0, -0.45)] == [5, 5] and _release(0.0, steps=3)[1] == 3
+    w, n = _release(-0.54)                                       # 10 cm: as before, not refused and not into the rail
+    assert w.s.finished and n == 3 and w.m.pose[0] >= -0.64
+    w, n = _release(-0.58)                                       # 6 cm: refused until 2026-12-31
+    assert w.s.finished and 1 <= n <= 2 and w.m.pose[0] >= -0.65
+    assert _release(-0.62)[0].s.failed == "unreachable"
+
+
+def test_release_without_success_ends_where_the_room_ends():
+    w, n = _release(-0.56, stuck=True)
+    assert w.s.failed == "unreachable" and n <= 3 and w.m.pose[0] >= -0.66 and w.s.held == 0
