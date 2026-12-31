@@ -3,8 +3,8 @@ import re
 
 import pytest
 
-from bench.llm_dry import (in_words, CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, cannot_tell, disagree, goal, in_short, misunderstood,
-                           no_such_goal, not_spared, one_known, openly, run_case, sentence_pattern, tidy)
+from bench.llm_dry import (CASES, DIALOGS, PAST_MAX, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, cannot_tell, converse, disagree, goal, in_short, in_words, misunderstood,
+                           no_such_goal, not_spared, one_known, openly, run_case, run_dialog, sentence_pattern, tidy)
 from robot.language.grammar import parse
 
 BY = {c.name: c for c in CASES}
@@ -497,3 +497,27 @@ def test_a_wish_to_spare_a_can_that_was_not_understood_is_told(text, note):
     form = [sure("green", "none", "goal_B"), find()]
     assert ("not understood any can as one to avoid" in openly(text, form)) == note
     assert "not understood" not in openly(text, [sure("green", "red", "goal_B")])
+
+
+# -- sessions (wiki/20 13.47) ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("name", DIALOGS)
+def test_every_session_can_be_solved(name):
+    left = [t for c in DIALOGS[name] for t in (*[json.dumps({"commands": list(g), "say": ""}) for g in c.good], END)]
+    out = run_dialog(DIALOGS[name], lambda talk: left.pop(0))
+    assert all(r["ok"] for r in out), [(r["case"], r["wrong"]) for r in out]
+
+
+def test_doing_an_old_order_again_is_seen():
+    blue = json.dumps({"commands": list(bring("blue", goal("B"))), "say": ""})
+    both = json.dumps({"commands": [*bring("blue", goal("A")), *bring("green", goal("A"), "<can blue _ _ _>")], "say": ""})
+    left = [blue, END, both, END]
+    a, b = run_dialog(DIALOGS["g2"], lambda talk: left.pop(0))
+    assert a["ok"] and "blue was moved" in b["wrong"]
+
+
+def test_the_past_is_short_and_a_single_order_looks_as_before():
+    talks, ask = [], lambda talk: (talks.append(talk[1]["content"]), END)[1]
+    converse(DryRobot({"red": (0.3, 0.1)}), "Hello.", ask)
+    converse(DryRobot({"red": (0.3, 0.1)}), "Hello.", ask, past=[f"- order {n} -> done" for n in range(9)])
+    assert talks[0].startswith("Human: Hello.") and talks[1].endswith(talks[0])
+    assert talks[1].count("-> done") == PAST_MAX and "order 8 " in talks[1] and "order 0 " not in talks[1]

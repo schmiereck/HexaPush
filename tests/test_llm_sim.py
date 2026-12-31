@@ -253,7 +253,7 @@ def live(reports, *answers):
         assert args[-2:] == ["--command-port", str(port)] and set(args[:-2:2]) == {"--command"}
         runs.append(Run(port, args[1:-2:2], reports))
         return runs[-1]
-    return drive("Bring the red can to goal A.", Script(*answers), launch, port, lambda **k: notes.append(k)), runs, notes
+    return drive("Bring the red can to goal A.", Script(*answers), launch, port, lambda **k: notes.append(k))[0], runs, notes
 
 
 def test_the_run_starts_with_the_first_commands_and_goes_on_after_a_failure():
@@ -282,9 +282,9 @@ def test_a_run_that_ends_by_itself_ends_the_talk():
         def poll(self):
             return 1
     from bench.llm_live import drive
-    out = drive("x", Script([GRAB]), lambda args: Dead(), free_port())
+    out = drive("x", Script([GRAB]), lambda args: Dead(), free_port())[0]
     assert out["end"] == "the run has ended" and out["sent"] == [GRAB]
-    out = drive("x", lambda talk: json.dumps({"commands": [GRAB], "say": "I have brought the can."}), lambda args: Dead(), free_port())
+    out = drive("x", lambda talk: json.dumps({"commands": [GRAB], "say": "I have brought the can."}), lambda args: Dead(), free_port())[0]
     assert out["say"] == ""                             # said before the robot had started, so it is no result
 
 
@@ -293,7 +293,7 @@ def test_the_last_word_says_what_was_not_watched():
     order, form = "Bring red to goal A and avoid blue and yellow.", dict(do="bring", can="red", place="goal_A", place_cans=[], not_touch="blue")
     left = [json.dumps(dict(asked=[form], commands=[GRAB, T, RELEASE], say="")), json.dumps(dict(asked=[], commands=[], say="I avoided all."))]
     notes, port = [], free_port()
-    out = drive(order, lambda talk: left.pop(0), lambda args: Run(port, args[1:-2:2], [dict(index=3, failed=None)]), port, lambda **k: notes.append(k))
+    out = drive(order, lambda talk: left.pop(0), lambda args: Run(port, args[1:-2:2], [dict(index=3, failed=None)]), port, lambda **k: notes.append(k))[0]
     told, start = (next(n for n, k in enumerate(notes) if key in k) for key in ("tell", "start"))
     assert told < start and "yellow" in notes[told]["tell"] and out["say"] == f"I avoided all. {notes[told]['tell']} I tried to avoid the blue can, but I cannot tell whether I touched it."
     assert all("<can blue _ _ _>>" in c for c in notes[start]["start"][:2])
@@ -315,3 +315,30 @@ def test_search_and_questions_over_the_link(env):
     finally:
         r.end()
         sim.thread.join(10)
+
+
+def test_a_session_goes_on_in_the_same_run():
+    from bench.llm_live import drive
+    port, runs, talks = free_port(), [], []
+
+    def launch(args):
+        runs.append(Run(port, args[1:-2:2], [dict(index=1, failed=None), dict(index=3, failed=None)]))
+        return runs[-1]
+    said = [[GRAB], [], [T, RELEASE], []]
+
+    def ask(talk):
+        talks.append(talk[1]["content"])
+        return json.dumps({"commands": said.pop(0), "say": "Done with it."})
+    a, b = drive(["Grab the red can.", "Now bring it to goal A."], ask, launch, port)
+    assert a["say"] == b["say"] == "Done with it." and len(runs) == 1 and runs[0].got == [[T, RELEASE]] and b["sent"] == [T, RELEASE]
+    assert "Earlier" not in talks[0] and "- Grab the red can. -> Done with it." in talks[2] and "Human: Now bring it" in talks[2]
+    runs[0].t.join(5)
+
+
+def test_a_session_ends_with_the_run():
+    from bench.llm_live import drive
+
+    class Dead:
+        def poll(self):
+            return 1
+    assert len(drive(["x", "y"], Script([GRAB], [GRAB]), lambda args: Dead(), free_port())) == 1

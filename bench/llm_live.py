@@ -2,7 +2,7 @@
 
     python -m bench.llm_live --model qwen3:4b-instruct --out talk.jsonl "Bring the red can to goal A." -- python robot/live_fsm.py --profile robot_v5 ...
 
-Everything after -- is the live_fsm call as usual, without --command; the commands and --command-port are added. If the order cannot be
+Several orders in one call are one session ("Find the red can." "Bring it to goal A."). Everything after -- is the live_fsm call as usual, without --command; the commands and --command-port are added. If the order cannot be
 done, the robot never starts. At every stand the LLM gets what the robot itself reports, never the overhead camera. The model runs on
 this computer (Ollama), nothing leaves it. STOP by somebody else ends the talk, the LLM does not start the robot again.
 """
@@ -14,13 +14,15 @@ import json
 import subprocess
 import sys
 import time
+from itertools import chain
 
-from bench.llm_dry import converse, last_word, ollama, unload
-from bench.llm_link import LiveRobot
+from bench.llm_dry import converse, last_word, ollama, past_line, unload
+from bench.llm_link import GONE, LiveRobot
 
 
-def drive(order: str, ask, launch, port: int, note=lambda **k: None) -> dict:
-    """One order. note(**what) writes everything down as it happens."""
+def drive(orders, ask, launch, port: int, note=lambda **k: None) -> list[dict]:
+    """One session: orders (a text or several, one after the other) to the same run; the robot keeps what it knows, the LLM gets one line
+    about each order before. Ends with the last order or with the run. note(**what) writes everything down as it happens."""
     def asked(talk) -> str:
         note(robot=talk[-1]["content"])
         t = time.perf_counter()
@@ -31,19 +33,32 @@ def drive(order: str, ask, launch, port: int, note=lambda **k: None) -> dict:
     def start(commands):
         note(start=commands)
         return launch([x for c in commands for x in ("--command", c)] + ["--command-port", str(port)])
-    robot = LiveRobot(f"http://127.0.0.1:{port}", start)
+    robot, past, results = LiveRobot(f"http://127.0.0.1:{port}", start), [], []
     try:
-        r = converse(robot, order, asked, lambda text: note(tell=text))
+        for order in [orders] if isinstance(orders, str) else orders:
+            note(order=order)
+            robot.next_order()
+            r = converse(robot, order, asked, lambda text: note(tell=text), past)
+            # Only the last word of a talk that came to its end counts: "I have brought the can" is often written before the robot starts.
+            last = next((m["content"] for m in reversed(r["talk"]) if m["role"] == "assistant"), "")
+            say = last_word(r, json.loads(last).get("say", "") if r["end"] == "finished" else "")
+            results.append(dict(end=r["end"], say=say, sent=r["sent"], found=r["found"], turns=r["turns"], started=robot.run is not None,
+                                episode=(robot.last or {}).get("episode")))
+            note(result=results[-1])
+            past.append(past_line(order, r, say))
+            if robot.run is not None and robot.run.poll() is not None or r["end"] in GONE:
+                break
     finally:
         robot.end()
-    # Only the last word of a talk that came to its end counts: "I have brought the can" is often written before the robot starts.
-    last = next((m["content"] for m in reversed(r["talk"]) if m["role"] == "assistant"), "")
-    say = last_word(r, json.loads(last).get("say", "") if r["end"] == "finished" else "")
-    out = dict(end=r["end"], say=say, sent=r["sent"], found=r["found"], turns=r["turns"], started=robot.run is not None, episode=(robot.last or {}).get("episode"))
-    note(result=out)
     if robot.run is not None and hasattr(robot.run, "wait"):
         robot.run.wait()                                # it still writes its episode
-    return out
+    return results
+
+
+def typed():
+    """Orders from the keyboard, until an empty line."""
+    while text := input("Order (empty = end): ").strip():
+        yield text
 
 
 def main() -> None:
@@ -52,7 +67,7 @@ def main() -> None:
         sys.exit("the live_fsm call is missing: ... \"order\" -- python robot/live_fsm.py --profile robot_v5 ...")
     own, call = argv[:argv.index("--")], argv[argv.index("--") + 1:]
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("order")
+    ap.add_argument("orders", nargs="+", help="one after the other in the same run; - = go on with orders from the keyboard")
     ap.add_argument("--model", required=True)
     ap.add_argument("--url", default="http://127.0.0.1:11434")
     ap.add_argument("--port", type=int, default=5570)
@@ -64,9 +79,9 @@ def main() -> None:
         def note(**what) -> None:
             print(json.dumps(dict(t=round(time.time(), 1), **what), ensure_ascii=False), file=f, flush=True)
             print("[llm_live]", *(f"{k}: {v}" for k, v in what.items()), flush=True)
-        note(order=a.order, model=a.model, call=call)
+        note(orders=a.orders, model=a.model, call=call)
         try:
-            drive(a.order, ollama(a.model, a.url), lambda extra: subprocess.Popen(call + extra), a.port, note)
+            drive(chain(*(typed() if o == "-" else [o] for o in a.orders)), ollama(a.model, a.url), lambda extra: subprocess.Popen(call + extra), a.port, note)
         finally:
             unload(a.model, a.url)
 

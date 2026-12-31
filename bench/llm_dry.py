@@ -388,6 +388,10 @@ class DryRobot:
         known = [] if self.w.pose is None else [_render(statement(can_thing(k, xy), self.w)) for k, xy in sorted(self.w.cans.items())]
         return dict(reports=self.log, failed=self.failed, held=None if self.w.carried is None else CAN_COLORS[self.w.carried], cans=known)
 
+    def next_order(self) -> None:
+        """The reports of the order before are over; what the robot knows stays."""
+        self.log, self.failed, self.there = [], None, {}
+
     def ask(self, question: str) -> list[str]:
         x, y, th = self.true_pose
         ahead = lambda c: abs(math.remainder(math.atan2(c[1] - y, c[0] - x) - th, math.tau)) < math.radians(35)  # noqa: E731
@@ -774,6 +778,36 @@ CASES = (
 )
 
 
+# Sessions: several orders to the same robot (wiki/20 13.47). g: for writing the instructions; h: check set, written on 2026-12-31 before
+# any LLM saw it.
+DIALOGS = {
+    "g1": (Case("g1a", "Find the red can.", (("<SEARCH <can red _ _ _ _> _ _>",),), find=("red",)),
+           Case("g1b", "Bring it to goal A.", (bring("red", goal("A")),), {"red": goal("A")})),
+    "g2": (Case("g2a", "Bring blue to goal B.", (bring("blue", goal("B")),), {"blue": goal("B")}),
+           Case("g2b", "Now green to goal A, but avoid the one you just moved.", (bring("green", goal("A"), _B),), {"green": goal("A")}, avoid="blue")),
+    "g3": (Case("g3a", "Yellow to goal A.", (bring("yellow", goal("A")),), {"yellow": goal("A")}),
+           Case("g3b", "Now to the other goal.", (bring("yellow", goal("B")),), {"yellow": goal("B")})),
+    "h1": (Case("h1a", "Where is the green can?", (("<SEARCH <can green _ _ _ _> _ _>",),), find=("green",)),
+           Case("h1b", "Take it to goal B.", (bring("green", goal("B")),), {"green": goal("B")}),
+           Case("h1c", "Where is it now?", (("<SEARCH <can green _ _ _ _> _ _>",),), find=("green",))),
+    "h2": (Case("h2a", "Bring red to goal A.", (bring("red", goal("A")),), {"red": goal("A")}),
+           Case("h2b", "And blue to the same goal.", (bring("blue", goal("A")),), {"blue": goal("A")})),
+    "h3": (Case("h3a", "Put yellow at goal B.", (bring("yellow", goal("B")),), {"yellow": goal("B")}),
+           Case("h3b", "Do the same with green.", (bring("green", goal("B")),), {"green": goal("B")})),
+    "h4": (Case("h4a", "Bring blue to goal A without touching red.", (bring("blue", goal("A"), _R),), {"blue": goal("A")}, avoid="red"),
+           Case("h4b", "Now yellow to goal B, nothing to avoid this time.", (bring("yellow", goal("B")),), {"yellow": goal("B")})),
+    "h5": (Case("h5a", "Search for all cans.", (("<SEARCH <can _ _ _ _ _> _ _>",),), find=("all",)),
+           Case("h5b", "Bring the yellow one to goal A.", (bring("yellow", goal("A")),), {"yellow": goal("A")}),
+           Case("h5c", "That was wrong, I wanted it at goal B.", (bring("yellow", goal("B")),), {"yellow": goal("B")})),
+    "h6": (Case("h6a", "Green to goal A.", (bring("green", goal("A")),), {"green": goal("A")}),
+           Case("h6b", "Thank you, that is all.", ())),
+    "h7": (Case("h7a", "Bring red to goal B.", (bring("red", goal("B")),), {"red": goal("B")}),
+           Case("h7b", "Bring blue to goal A and stay away from the can you brought before.", (bring("blue", goal("A"), _R),), {"blue": goal("A")}, avoid="red")),
+    "h8": (Case("h8a", "Find the blue can.", (("<SEARCH <can blue _ _ _ _> _ _>",),), find=("blue",)),
+           Case("h8b", "Is the yellow one there too?", (("<SEARCH <can yellow _ _ _ _> _ _>",),), find=("yellow",))),
+}
+
+
 def judge(case: Case, r: DryRobot, sent: list[str], start: dict) -> list[str]:
     """What is wrong in the end; empty = solved."""
     bad = [f"{c} is not where it should be" for c in case.expect if not r.there.get(c)]
@@ -824,11 +858,25 @@ class RobotGone(RuntimeError):
     """The run is over or was stopped by somebody: there is nothing left to steer."""
 
 
-def converse(r, text: str, ask, tell=lambda note: None) -> dict:
-    """One order of the human, until the LLM says it is finished. tell(note): what the human has to know before the robot starts. r: anything with status() and command(texts) that refuses a bad
+PAST_MAX = 6
+
+
+def past_line(text: str, r: dict, word: str) -> str:
+    """An order that is over, for the orders after it: one line, not the whole talk. r: result of converse(), word: last_word()."""
+    return f"- {text} -> {' '.join(word.split()) if r['end'] == 'finished' else 'not finished: ' + r['end']}"
+
+
+def _before(past) -> str:
+    return "" if not past else ("Earlier orders and how they ended. They are over, never do them again; they only tell you what words like it, "
+                                "the other or the same mean now:\n" + "\n".join(list(past)[-PAST_MAX:]) + "\nThe new order:\n")
+
+
+def converse(r, text: str, ask, tell=lambda note: None, past=()) -> dict:
+    """One order of the human, until the LLM says it is finished. past: past_line() of the orders before it in the same session.
+    tell(note): what the human has to know before the robot starts. r: anything with status() and command(texts) that refuses a bad
     sentence with GrammarError or MeaningError (DryRobot here, LinkRobot for the simulator and the robot). ask(messages) -> text."""
     talk = [{"role": "system", "content": SYSTEM},
-            {"role": "user", "content": f"Human: {text}\n{_answer([], r.status())}"}]
+            {"role": "user", "content": f"{_before(past)}Human: {text}\n{_answer([], r.status())}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
     rejected, objections, brought, told, asked, unknown, tidied = None, [], set(), False, [], no_such_goal(text), 0
     filled, note, found, looked, now, last = 0, "", [], set(), False, None
@@ -951,10 +999,24 @@ def needless(case: Case, sent: list[str]) -> bool:
     return case.avoid is None and not case.spare and any(t.startswith(("<GRAB ", "<TRANSPORT ")) and not t.endswith(" _>") for t in sent)
 
 
-def run_case(case: Case, ask, english: bool = False) -> dict:
+def run_dialog(cases, ask) -> list[dict]:
+    """Several orders in one session: the same robot, every order judged by itself."""
+    cans = {k: xy for k, xy in CANS.items() if k not in cases[0].gone}
+    r, past, out = DryRobot(cans, fresh=True), [], []
+    for case in cases:
+        r.next_order()
+        r.expect = case.expect
+        out.append(run_case(case, ask, robot=r, past=past))
+        past.append(past_line(case.text, out[-1], out[-1]["last_word"]))
+    return out
+
+
+def run_case(case: Case, ask, english: bool = False, robot=None, past=()) -> dict:
     cans = {k: xy for k, xy in CANS.items() if k not in case.gone}
-    r = DryRobot(cans, case.held, case.faults, case.expect, fresh=bool(case.find))
-    c = converse(r, case.en if english else case.text, ask)
+    r = robot or DryRobot(cans, case.held, case.faults, case.expect, fresh=bool(case.find))
+    if robot:
+        cans = {c: xy for k, c in enumerate(CAN_COLORS) for xy in [{**r.hidden, **r.w.cans}.get(k)] if xy}
+    c = converse(r, case.en if english else case.text, ask, past=past)
     end, sent = c.pop("end"), c.pop("sent")
     wrong = judge(case, r, sent, {k: tuple(xy) for k, xy in cans.items()}) + unanswered(case, c["found"]) + ([] if end == "finished" else [end])
     last = next((m["content"] for m in reversed(c["talk"]) if m["role"] == "assistant"), "{}")
@@ -963,7 +1025,7 @@ def run_case(case: Case, ask, english: bool = False) -> dict:
     except ValueError:
         said = ""
     c["last_word"] = last_word(dict(c, end=end, sent=sent), said)
-    return dict(case=case.name, ok=not wrong, needless_avoid=needless(case, sent), wrong=wrong, refused=r.refused, small=r.small, **c)
+    return dict(case=case.name, end=end, ok=not wrong, needless_avoid=needless(case, sent), wrong=wrong, refused=r.refused, small=r.small, **c)
 
 
 def ollama(model: str, url: str = "http://127.0.0.1:11434", timeout: float = 600.0):
@@ -1003,6 +1065,12 @@ def main() -> None:
               f"{r['seconds']} s  {c.text}  {'; '.join(r['wrong'])}", flush=True)
         if out:
             print(json.dumps(dict(model=a.model, **r), ensure_ascii=False), file=out, flush=True)
+    for name, cases in DIALOGS.items():
+        for r in run_dialog(cases, ask) if name in names else ():
+            print(f"{r['case']} {'ok ' if r['ok'] else 'NO '} turns {r['turns']} {r['seconds']} s  {next(c.text for c in cases if c.name == r['case'])}  "
+                  f"{'; '.join(r['wrong'])}", flush=True)
+            if out:
+                print(json.dumps(dict(model=a.model, **r), ensure_ascii=False), file=out, flush=True)
     for kind, name in (("t", "tasks"), ("e", "error cases"), ("v", "check set"), ("w", "second check set"), ("x", "third check set"), ("y", "fourth check set")):
         k = [r for r in rows if r["case"][0] == kind]
         if k:

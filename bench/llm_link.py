@@ -16,6 +16,8 @@ from robot.language.resolver import Refusal, resolve
 from robot.language.world import CAN_COLORS, WorldState
 from robot.planner.command_link import ORIGIN
 
+GONE = ("the run has ended", "somebody stopped the robot", "the robot does not come to a stand", "the robot does not start")
+
 
 class LinkRobot:
     def __init__(self, url: str, timeout: float = 600.0):
@@ -63,6 +65,11 @@ class LinkRobot:
         time.sleep(0.1)                     # the link answers just before it stops saying "waiting"
         self.last = self._wait()
 
+    def next_order(self) -> None:
+        """What was reported so far belongs to the order before."""
+        if self.last is not None:
+            self.seen, self.start, self.fresh = len(self.last["log"]), self.last["index"], True
+
     def ask(self, question: str) -> list[str]:
         """Answered from what the robot knows now, nothing moves. Raises MeaningError for what is no question."""
         code, a = self._http("/ask", {"question": question})
@@ -103,6 +110,8 @@ class LiveRobot(LinkRobot):
 
     def command(self, texts: list[str]) -> None:
         if self.run is not None:
+            if self.run.poll() is not None:             # nobody gave an order for too long
+                raise RobotGone(GONE[0])
             return super().command(texts)
         check(texts)
         self.run, self.fresh = self.launch(texts), False
@@ -112,7 +121,7 @@ class LiveRobot(LinkRobot):
         t0, met = time.monotonic(), self.last is not None
         while time.monotonic() - t0 < (self.timeout if met else self.boot):
             if self.run.poll() is not None:
-                raise RobotGone("the run has ended")
+                raise RobotGone(GONE[0])
             try:
                 _, s = self._http("/status")
             except OSError:                 # still loading its nets, or just ending
@@ -122,10 +131,10 @@ class LiveRobot(LinkRobot):
                 met, t0 = True, time.monotonic()
             if s.get("state") == "waiting":
                 if s.get("stopped"):
-                    raise RobotGone("somebody stopped the robot")
+                    raise RobotGone(GONE[1])
                 return s
             time.sleep(0.1)
-        raise RobotGone("the robot does not come to a stand" if met else "the robot does not start")
+        raise RobotGone(GONE[2] if met else GONE[3])
 
     def end(self) -> None:
         if self.run is not None and self.run.poll() is None:
