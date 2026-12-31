@@ -891,7 +891,7 @@ def _release(x, stuck=False, steps=5):
     return w, w.actions.count(BACKWARD)
 
 
-def test_release_walks_further_back_only_where_it_is_free_for_sure():
+def test_release_walks_further_back_only_where_the_map_shows_room():
     assert [_release(x)[1] for x in (0.0, -0.40)] == [5, 5] and _release(0.0, steps=3)[1] == 3
     w, n = _release(-0.53)                                       # 11 cm: as with release_steps=3
     assert w.s.finished and n == 3

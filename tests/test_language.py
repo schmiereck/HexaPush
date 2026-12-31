@@ -220,12 +220,12 @@ def test_release_needs_room_behind():
     assert resolve("<RELEASE _ _ _>", carrying(R, (0.2, 0.0), blue=(-0.15, 0.0)), "llm").can == R
 
 
-def test_release_walks_further_back_only_where_it_is_free_for_sure():
+def test_release_walks_further_back_only_where_the_map_shows_room():
     room = lambda x, **cans: resolve("<RELEASE _ _ _>", carrying(R, (x, 0.0), **cans), "llm").room_m
     assert room(0.0) == RELEASE_MORE_M
     rooms = [room(x) for x in (-0.33, -0.36, -0.40)]            # the rail comes closer
     assert rooms == sorted(rooms, reverse=True) and rooms[0] > rooms[-1] == 0.0
-    # Not in the way for sure, so it is no reason to refuse, but no reason to walk further either.
+    # No reason to refuse, but in the way on the map, so no reason to walk further either.
     assert room(0.2, blue=(-0.15, 0.0)) == 0.0 and room(0.2, blue=(-0.40, 0.0)) == RELEASE_MORE_M
 
 

@@ -6,7 +6,7 @@ Drop-in for RLPushStack / PlannerStack (same observe / decide / step / executed,
 they are. Skills:
     GRAB, TRANSPORT to a goal   RL push net, called exactly as in RLPushStack (its own arrival rule is switched off)
     TRANSPORT elsewhere         _route + E2 + E1; the net has only ever been trained on the two goals
-    RELEASE                     3 steps backwards, up to release_steps where it is free for sure
+    RELEASE                     3 steps backwards, up to release_steps where the map shows room
     GO                          _route + E2 + E1
     FACE, LOOK                  E2, head
     ORIENT                      one turn on the spot, then a new pose for the pose memory (orient.py)

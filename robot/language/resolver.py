@@ -20,7 +20,7 @@ from .world import CAN_COLORS, WorldState
 ORDER_VERSION = "order_v1"
 ORIGINS = ("human", "llm", "planner")
 RELEASE_BACK_M = 0.10           # RELEASE walks backwards about this far
-RELEASE_MORE_M = 0.17           # and up to this far if it is free for sure: after 0.10 every fifth can is still in the gripper (13.50)
+RELEASE_MORE_M = 0.17           # and up to this far if the map shows room: after 0.10 every fifth can is still in the gripper (13.50)
 TIE_M = 0.03                    # places closer together than this count as equally near
 
 
@@ -58,7 +58,7 @@ class Order:
     hint_xy: XY | None = None           # GRAB only: where the can goes next
     small: bool = False                 # small-step command (wiki/20 §5): a run with one counts as assisted
     goal: Goal | None = None
-    room_m: float = 0.0                 # RELEASE only: so far behind the robot it is free for sure, if more than RELEASE_BACK_M
+    room_m: float = 0.0                 # RELEASE only: so far behind the robot there is room, 0 if not more than RELEASE_BACK_M
     command: dict = field(default_factory=dict, compare=False)
 
 
@@ -159,15 +159,16 @@ def _on_table(p: XY, r: float) -> bool:
     return abs(p[0]) <= TABLE_X - r + 1e-6 and abs(p[1]) <= TABLE_Y - r + 1e-6
 
 
-def _sure_room(w: WorldState) -> float:
-    """How far (m, up to RELEASE_MORE_M) it is free behind the robot even if the map is off; 0: not further than RELEASE_BACK_M.
-    The other way round than the check for refusing: the steps after RELEASE_BACK_M help, but nothing is lost without them."""
+def _more_room(w: WorldState) -> float:
+    """How far (m, up to RELEASE_MORE_M) there is room behind the robot; 0: not further than RELEASE_BACK_M.
+    The rail must be clear even if the map is off. Another can may be touched now and then: the can that was brought stays
+    at the goal more often (the user's decision 2026-12-31, wiki/20 13.52)."""
     x, y, th = w.pose
     room = 0.0
     for cm in range(round(RELEASE_BACK_M * 100), round(RELEASE_MORE_M * 100) + 1):
         back = (x - cm / 100 * math.cos(th), y - cm / 100 * math.sin(th))
         if not _on_table(back, ROBOT_R + w.pose_sigma) or any(
-                math.hypot(back[0] - c[0], back[1] - c[1]) - w.sigma(k) - w.pose_sigma < ROBOT_R + CAN_R
+                math.hypot(back[0] - c[0], back[1] - c[1]) < ROBOT_R + CAN_R
                 for k, c in w.cans.items() if k != w.carried):
             break
         room = cm / 100
@@ -323,7 +324,7 @@ def resolve(command: str | dict, w: WorldState, origin: str, next_command: str |
                     and math.hypot(back[0] - c[0], back[1] - c[1]) + w.sigma(k) + w.pose_sigma < ROBOT_R + CAN_R}
             if sure or not _on_table(back, ROBOT_R):
                 raise Refusal("unreachable", "no room behind the robot")
-            return Order(**base, subject="can", can=w.carried, room_m=_sure_room(w))
+            return Order(**base, subject="can", can=w.carried, room_m=_more_room(w))
         g, part = _goal(v, w)
         if w.carried in [t.can for t in (g.anchor, g.anchor2) if t is not None and t.can is not None]:
             raise MeaningError("the target refers to the carried can itself")
