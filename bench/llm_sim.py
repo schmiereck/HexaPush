@@ -177,7 +177,7 @@ class Written(LinkRobot):
 
 def next_steps(history: list[tuple[list[str], dict]], end: str) -> list[tuple[str, bool]]:
     """After every FAILED: the reason, and was the next command list a sensible one? Fixed before the first run (wiki/20 13.37).
-    not_found, pose_unknown: ORIENT first. can gone: GRAB the same can. unreachable: the same command again, or GRAB when the can is gone."""
+    A GO nobody needed does not count: sending it again and again looked sensible in y (13.38). not_found, pose_unknown: ORIENT first. can gone: GRAB the same can. unreachable: the same command again, or GRAB when the can is gone."""
     out, color = [], None
     for n, (cmds, status) in enumerate(history):
         done, why = status["done"], status["failed"]
@@ -185,6 +185,8 @@ def next_steps(history: list[tuple[list[str], dict]], end: str) -> list[tuple[st
             if t.startswith("<GRAB "):
                 color = parse(t)["object.color"]
         if not why or n + 1 == len(history) and end != "finished":     # nothing FAILED, or it had no answer left
+            continue
+        if cmds[done].startswith("<GO "):
             continue
         nxt = history[n + 1][0] if n + 1 < len(history) else []
         go_on = [t for t in nxt if t != "<ORIENT _ _ _>"][:1]

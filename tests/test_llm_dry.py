@@ -4,7 +4,7 @@ import re
 import pytest
 
 from bench.llm_dry import (CASES, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, bring, disagree, goal, in_short, run_case,
-                           sentence_pattern)
+                           no_such_goal, sentence_pattern, tidy)
 from robot.language.grammar import parse
 
 BY = {c.name: c for c in CASES}
@@ -25,13 +25,13 @@ def test_every_case_can_be_solved(name):
     assert r["refused"] == (name == "e01")
 
 
-@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16")])
+@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16", "z14", "z15", "z16")])
 def test_doing_nothing_solves_nothing(name):
     assert not run_case(BY[name], answers())["ok"]
 
 
 def test_ten_tasks_five_errors_and_the_check_sets():
-    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16
+    assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16 + ["z"] * 16
 
 
 def test_wrong_results_are_seen():
@@ -227,3 +227,60 @@ def test_the_third_check_set_is_also_there_in_english():
 
 def test_an_unknown_can_in_the_form_gets_a_plain_answer():
     assert "there is no orange can" in disagree([want("orange", "goal_A")], ["<GRAB <can orange _ _ _ _> _ _>"], None, set())[0]
+
+
+# -- tidying up on the side of the LLM (wiki/20 13.38) ------------------------------------------------------------------
+GO_A = f"<GO _ {goal('A')} _>"
+RED, GREEN = bring("red", goal("A")), bring("green", goal("B"))
+WANT = [dict(do="bring", can="red", place="goal_A", place_cans=[], not_touch="none")]
+
+
+@pytest.mark.parametrize("cmds, held, left", [
+    ((GO_A, *RED), None, RED),
+    ((GO_A, *RED, GO_A, *GREEN), None, RED + GREEN),
+    (("<ORIENT _ _ _>", GO_A, *RED), None, ("<ORIENT _ _ _>", *RED)),
+    ((GO_A, *RED), "red", RED[1:]),                                                 # the whole list again with the can in the gripper
+    (("<ORIENT _ _ _>", *RED), "red", ("<ORIENT _ _ _>", *RED[1:])),
+    ((*RED, *GREEN), "red", RED[1:] + GREEN),
+    ((*RED, *GREEN), "green", RED + GREEN),                                         # another can: not ours to repair
+    ((GO_A, RED[0]), "red", RED[:1]),                                               # never empty, that would mean finished
+    ((GO_A,), None, (GO_A,)),
+    ((*RED, GO_A), None, (*RED, GO_A)),                                             # walks away at the end
+    (RED, None, RED),
+    ((), None, ()),
+])
+def test_what_is_too_much_falls_away(cmds, held, left):
+    assert tidy(WANT, list(cmds), held) == list(left)
+
+
+def test_a_can_already_brought_is_not_fetched_again_while_another_one_is_held():
+    both, rest = [GO_A, *RED, *GREEN], list(GREEN[1:])
+    assert tidy(WANT, both, "green", {"red"}) == rest and tidy(WANT, ["<ORIENT _ _ _>", *both], "green", {"red"}) == ["<ORIENT _ _ _>", *rest]
+    assert tidy(WANT, both, "green", set()) == [*RED, *GREEN]                       # red still has to be fetched
+    named = f"<TRANSPORT <can red _ _ _ _> {goal('A')} _>"
+    assert tidy(WANT, [named, RED[2], *GREEN], "green", {"red"}) == rest
+    assert tidy(WANT, [*GREEN[1:], *RED], "green", {"red"}) == [*GREEN[1:], *RED]
+    unnamed = "<TRANSPORT _ " + goal("B") + " _>"
+    assert tidy(WANT, [*RED, GREEN[0], unnamed], "green", {"red"}) == [unnamed] and tidy(WANT, [unnamed], "green") == [unnamed]
+    assert tidy(WANT, both, None, {"red"}) == [*RED, *GREEN]
+
+
+def test_a_go_the_human_wants_stays():
+    go = dict(do="go", can="none", place="goal_A", place_cans=[], not_touch="none")
+    assert tidy([go, *WANT], [GO_A, *RED], None) == [GO_A, *RED] and tidy([], [GO_A, *RED], None) == [GO_A, *RED]
+
+
+def test_the_talk_says_what_was_carried_out():
+    said = json.dumps(dict(asked=WANT, commands=[GO_A, *RED], say=""))
+    r = run_case(BY["t01"], answers(said))
+    assert r["ok"] and r["tidied"] == 1
+    assert json.loads(next(m["content"] for m in r["talk"] if m["role"] == "assistant"))["commands"] == list(RED)
+    assert any("All 3 commands are done" in m["content"] for m in r["talk"] if m["role"] == "user")
+
+
+def test_goals_that_do_not_exist():
+    assert [c.name for c in CASES if no_such_goal(c.text) or no_such_goal(getattr(c, "en", "") or "")] == ["x16", "y15", "z15"]
+    assert no_such_goal("Take it to the goal I mean, goal A or Tor B.") == []
+    first = json.dumps(dict(asked=[dict(WANT[0], place="goal_B")], commands=[f"<GO _ {goal('B')} _>"], say="there is no goal D"))
+    r = run_case(BY["y15"], answers(first))                                         # y: the objection made the LLM drive to goal B
+    assert r["ok"] and r["turns"] == 2 and "no goal D" in r["objections"][0][0] and len(r["objections"][0]) == 1

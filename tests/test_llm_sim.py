@@ -206,6 +206,11 @@ def test_the_step_after_a_failure_is_judged(status, answer, right):
     assert next_steps([first], "too many turns") == []                       # it had no answer left
 
 
+def test_a_needless_go_is_no_step_to_judge():
+    go = "<GO _ <in_front_of near _ <goal _ A _ _ _> _> _>"
+    assert next_steps([([go, GRAB, T, RELEASE], stands("unreachable", 0)), ([go, GRAB, T, RELEASE], stands(None, 4))], "finished") == []
+
+
 def test_nothing_is_asked_twice(tmp_path):
     asked, f = [], str(tmp_path / "memory.jsonl")
     for _ in range(2):                                                       # the second one only reads the file

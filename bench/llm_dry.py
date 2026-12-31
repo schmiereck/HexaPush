@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -161,6 +162,32 @@ def disagree(wanted: list[dict], cmds: list[str], held: str | None, brought: set
     bad += [f"asked says bring the {c} can, but no TRANSPORT brings it" for c, w in bring.items()
             if c in CAN_COLORS and c not in moved | brought and w["place"] != "unknown"]
     return list(dict.fromkeys(bad))
+
+
+def no_such_goal(text: str) -> list[str]:
+    """Goals the human names that do not exist. The form only knows A and B: the LLM says "there is no goal D" and fills in B."""
+    named = {g.upper() for g in re.findall(r"\b(?:goal|tor)\s+([a-z])\b", text, re.I)} - {"A", "B", "I"}      # "the goal I mean"
+    return [f"there is no goal {g} on the table, only A and B: if the human means none of these, commands must be empty" for g in sorted(named)]
+
+
+def tidy(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str] = frozenset()) -> list[str]:
+    """Without what a small LLM likes to send too much (wiki/20 13.38), only if cans are to be brought and nothing else: a GO right
+    before a GRAB (GRAB walks by itself), and with a can in the gripper everything before its TRANSPORT (an ORIENT in front stays), but
+    only if that is about this can or about cans the robot has already brought. A can still to be fetched is never skipped."""
+    if not wanted or any(w["do"] != "bring" for w in wanted):
+        return cmds
+    out: list[str] = []
+    for t in reversed(cmds):
+        if not (t.startswith("<GO ") and out and out[0].startswith("<GRAB ")):
+            out.insert(0, t)
+    now, before = held, set()                                # can in the gripper while the list runs, cans named so far
+    for n, t in enumerate(out):
+        named = re.match(r"<(?:GRAB|TRANSPORT) <can ([a-z]+) ", t)
+        now = named[1] if named else None if t.startswith("<RELEASE ") else now
+        if held and t.startswith("<TRANSPORT ") and now == held:
+            return [x for x in out[:1] if x == "<ORIENT _ _ _>"] + out[n:] if before <= {held} | brought else out
+        before |= {named[1]} if named else set()
+    return out
 
 
 # What to do after FAILED, for every order alike. lost: the can is no longer in the gripper, so TRANSPORT alone cannot go on.
@@ -482,6 +509,37 @@ CASES = (
     Case("y14", "Bring the purple can to goal B.", ()),
     Case("y15", "Take the red can to goal D.", ()),
     Case("y16", "Put the pink can at goal A, please.", ()),
+    # Fifth check set, for the tidying up on the side of the LLM (wiki/20 13.38), written on 2026-12-31 before any LLM saw it. Same
+    # kinds as y. z16 names no letter: the check for goals that do not exist cannot see it.
+    Case("z01", "The blue can belongs at goal B.", (bring("blue", goal("B")),),
+         {"blue": goal("B")}),
+    Case("z02", "Would you move yellow to goal A for me?", (bring("yellow", goal("A")),),
+         {"yellow": goal("A")}),
+    Case("z03", "Green can, goal A, thanks.", (bring("green", goal("A")),),
+         {"green": goal("A")}),
+    Case("z04", "Go and get the red can and leave it at goal A.", (bring("red", goal("A")),),
+         {"red": goal("A")}),
+    Case("z05", "I want to see blue standing in front of A.", (bring("blue", goal("A")),),
+         {"blue": goal("A")}),
+    Case("z06", "Yellow has to get to goal B, but the blue can must not be bumped.", (bring("yellow", goal("B"), _B),),
+         {"yellow": goal("B")}, avoid="blue"),
+    Case("z07", "Move green over to goal A and stay clear of the red can.", (bring("green", goal("A"), _R),),
+         {"green": goal("A")}, avoid="red"),
+    Case("z08", "Leave yellow alone and take the red can to goal B.", (bring("red", goal("B"), _Y),),
+         {"red": goal("B")}, avoid="yellow"),
+    Case("z09", "Blue to goal B, and please don't push the green can around.", (bring("blue", goal("B"), _G),),
+         {"blue": goal("B")}, avoid="green"),
+    Case("z10", "Get the green can to goal B without so much as touching yellow.", (bring("green", goal("B"), _Y),),
+         {"green": goal("B")}, avoid="yellow"),
+    Case("z11", "Red goes to A and blue goes to B.", (bring("red", goal("A")) + bring("blue", goal("B")),),
+         {"red": goal("A"), "blue": goal("B")}),
+    Case("z12", "Bring yellow to goal B. After that, bring green to goal A.", (bring("yellow", goal("B")) + bring("green", goal("A")),),
+         {"yellow": goal("B"), "green": goal("A")}),
+    Case("z13", "I need two cans moved: the blue one to goal A, the red one to goal B.", (bring("blue", goal("A")) + bring("red", goal("B")),),
+         {"blue": goal("A"), "red": goal("B")}),
+    Case("z14", "Fetch the orange can and bring it to goal A.", ()),
+    Case("z15", "The yellow can should go to goal F.", ()),
+    Case("z16", "Put the green can next to the coffee mug.", ()),
 )
 
 
@@ -536,7 +594,7 @@ def converse(r, text: str, ask) -> dict:
     talk = [{"role": "system", "content": SYSTEM},
             {"role": "user", "content": f"Human: {text}\n{_answer([], r.status())}"}]
     sent, bad_json, bad_sentence, end, t0 = [], 0, [], "too many turns", time.perf_counter()
-    rejected, objections, brought, told, asked = None, [], set(), False, []
+    rejected, objections, brought, told, asked, unknown, tidied = None, [], set(), False, [], no_such_goal(text), 0
     for turn in range(1, MAX_TURNS + 1):
         said = ask(talk)
         talk.append({"role": "assistant", "content": said})
@@ -547,7 +605,11 @@ def converse(r, text: str, ask) -> dict:
                 raise ValueError
             before = r.status()["held"]
             asked = a.get("asked") or asked                 # not there: commands from a script; empty in the end: the order still holds
-            wrong = disagree(asked, cmds, before, brought) if asked else []
+            short = tidy(asked, cmds, before, brought)
+            if short != cmds:                               # the talk has to say what really was carried out
+                a["commands"] = cmds = short
+                talk[-1]["content"], tidied = json.dumps(a, ensure_ascii=False), tidied + 1
+            wrong = unknown * bool(cmds) if unknown else disagree(asked, cmds, before, brought) if asked else []
         except (ValueError, KeyError, TypeError):
             bad_json += 1
             talk.append({"role": "user", "content": 'Error: answer must be {"asked": [...], "commands": ["<...>", ...], "say": "..."}'})
@@ -581,7 +643,7 @@ def converse(r, text: str, ask) -> dict:
         sent, rejected, status = sent + cmds, None, r.status()
         brought = _brought(cmds[:status.get("done", sum(t.startswith("<DONE ") for t in status["reports"]))], before, brought)
         talk.append({"role": "user", "content": _answer(cmds, status)})
-    return dict(end=end, sent=sent, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, seconds=round(time.perf_counter() - t0, 1),
+    return dict(end=end, sent=sent, turns=turn, bad_json=bad_json, bad_sentence=bad_sentence, objections=objections, tidied=tidied, seconds=round(time.perf_counter() - t0, 1),
                 talk=talk[1:])
 
 
