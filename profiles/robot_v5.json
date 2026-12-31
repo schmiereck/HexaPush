@@ -1,6 +1,6 @@
 {
   "name": "robot_v5",
-  "about": "robot_v4 + a second push net (t2_r2) that drives around marked cans; ppo_e6_s0 drives everything else as before and takes over again after 10 steps without progress or 40 of the second net (robot/planner/avoid_net.py). Accepted in the simulator with and without gyro (ProveNet wiki/20 13.28), six live runs within the forecast (13.30). Standard profile since 2026-12-30.",
+  "about": "robot_v4 + a second push net (t2_r2) that drives around marked cans; ppo_e6_s0 drives everything else as before and takes over again after 10 steps without progress or 40 of the second net (robot/planner/avoid_net.py). Accepted in the simulator with and without gyro (ProveNet wiki/20 13.28), six live runs within the forecast (13.30). Standard profile since 2026-12-30. Since 2026-12-31 e6_t2r2_s35: the same weights with again_m = 0.35, given back while the marked can was farther than 35 cm away, t2_r2 gets its steps once more close to it (13.42); live runs before that used e6_t2r2.npz, which stays for replays.",
   "provisional": ["bearing_head", "can_bearing", "wall_map", "rail_pose"],
   "goal_bearing_carrying": {"head": "b1@0", "factor": 1.27},
   "beside_fails_m": 0.105,
@@ -11,7 +11,7 @@
     "cip_encoder": "evC@0",
     "range_head": "cls",
     "home_e3a": "gyro",
-    "rl_weights": "rl/e6_t2r2.npz",
+    "rl_weights": "rl/e6_t2r2_s35.npz",
     "stack_look_head": true,
     "target_memory": true,
     "pixel_target_color": true,

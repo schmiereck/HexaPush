@@ -54,7 +54,7 @@ def test_robot_v4_is_robot_v3_with_the_new_pusher_net():
 
 def test_robot_v5_is_robot_v4_with_a_second_push_net():
     a, b = load("robot_v4"), load("robot_v5")
-    assert {k: v for k, v in b["live"].items() if a["live"].get(k) != v} == {"rl_weights": "rl/e6_t2r2.npz"} and a["live"].keys() == b["live"].keys()
+    assert {k: v for k, v in b["live"].items() if a["live"].get(k) != v} == {"rl_weights": "rl/e6_t2r2_s35.npz"} and a["live"].keys() == b["live"].keys()
     assert {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)} == {"name", "about", "live"}
 
 
