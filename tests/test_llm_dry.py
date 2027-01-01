@@ -4,7 +4,7 @@ import re
 import pytest
 
 from bench.llm_dry import (CASES, Case, DIALOGS, PAST_MAX, PLACES, SIDES, SYSTEM, DryRobot, _brought, _place, add_avoid, bring, cannot_tell, converse, disagree, goal, in_short, in_words, misunderstood,
-                           no_such_goal, not_spared, one_known, openly, run_case, run_dialog, sentence_pattern, tidy)
+                           WHICH_GOAL, invented_goal, no_such_goal, not_spared, past_line, one_known, openly, run_case, run_dialog, sentence_pattern, tidy)
 from robot.language.grammar import parse
 
 BY = {c.name: c for c in CASES}
@@ -25,14 +25,14 @@ def test_every_case_can_be_solved(name):
     assert r["refused"] == (name == "e01")
 
 
-@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16", "z14", "z15", "z16", "a15", "a16", "b12", "f07", "c12")])
+@pytest.mark.parametrize("name", [n for n in BY if n not in ("e05", "v11", "w11", "x15", "x16", "y14", "y15", "y16", "z14", "z15", "z16", "a15", "a16", "b12", "f07", "c12", *(f"k{n:02d}" for n in range(1, 13)))])
 def test_doing_nothing_solves_nothing(name):
     assert not run_case(BY[name], answers())["ok"]
 
 
 def test_ten_tasks_five_errors_and_the_check_sets():
     assert [c.name[0] for c in CASES] == ["t"] * 10 + ["e"] * 5 + ["v"] * 11 + ["w"] * 11 + ["x"] * 16 + ["y"] * 16 + ["z"] * 16 + ["a"] * 16 + ["b"] * 12 \
-        + ["f"] * 8 + ["c"] * 18
+        + ["f"] * 8 + ["c"] * 18 + ["k"] * 18
 
 
 def test_wrong_results_are_seen():
@@ -278,6 +278,36 @@ def test_the_talk_says_what_was_carried_out():
     assert r["ok"] and r["tidied"] == 1
     assert json.loads(next(m["content"] for m in r["talk"] if m["role"] == "assistant"))["commands"] == list(RED)
     assert any("All 3 commands are done" in m["content"] for m in r["talk"] if m["role"] == "user")
+
+
+NO_GOAL = tuple(f"k{n:02d}" for n in range(1, 13))
+
+
+def test_a_goal_nobody_named_is_asked_for():
+    goals = [dict(WANT[0], can="red", place="goal_B")]
+    first = json.dumps(dict(asked=goals, commands=list(bring("red", goal("B"))), say="I bring it to goal B"))
+    for name in NO_GOAL:
+        r = run_case(BY[name], answers(first))
+        assert r["ok"] and r["sent"] == [] and r["turns"] == 1 and r["end"] == WHICH_GOAL and "which goal" in r["last_word"]
+    for c in CASES:                                                                 # no order that names one is stopped
+        for text in filter(None, (c.text, c.en)):
+            named = any("<goal _ " in to for to in c.expect.values()) and any(to.startswith("<in_front_of near _ <goal") for to in c.expect.values())
+            assert not (named and invented_goal(text, (), goals)), text
+    for d in DIALOGS.values():
+        past = []
+        for c in d:
+            assert not c.expect or not invented_goal(c.text, past, goals), c.text
+            past.append(past_line(c.text, dict(end="finished"), "I have brought it."))
+    assert not invented_goal("Red to the third goal.", (), [dict(WANT[0], place="table_middle")])
+
+
+def test_after_the_question_for_the_goal_a_whole_order_is_wanted():
+    first = json.dumps(dict(asked=[dict(WANT[0], can="red", place="goal_B")], commands=list(bring("red", goal("B"))), say=""))
+    from bench.llm_dry import CANS, WHOLE, Session
+    s = Session(DryRobot(dict(CANS)), answers(first))
+    a, b = s.order("Take red to a goal."), s.order("The left one.")
+    assert a["end"] == WHICH_GOAL and a["say"].startswith("You did not say which goal, A or B. I have done nothing.") and WHOLE in a["say"]
+    assert b["end"] == "asked back" and b["say"] == a["say"]
 
 
 def test_goals_that_do_not_exist():

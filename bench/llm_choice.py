@@ -59,7 +59,7 @@ def saved() -> list[tuple]:
     out = []
     for c in CASES:
         text = c.en or c.text
-        if c.held or c.find or c.says or c.gone or c.at or c.faces or not text.isascii():
+        if c.name[0] == "k" or c.held or c.find or c.says or c.gone or c.at or c.faces or not text.isascii():
             continue
         if len(c.expect) == 1:
             (can, to), = c.expect.items()

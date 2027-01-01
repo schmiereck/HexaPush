@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bench.llm_dry import CANS, CASES, NEXT, Case, Session, bring, converse, goal, misunderstood, needless, ollama, unanswered, unload
+from bench.llm_dry import CANS, CASES, ENDED, NEXT, Case, Session, bring, converse, goal, misunderstood, needless, ollama, unanswered, unload
 from bench.llm_link import LinkRobot
 from bench.sim_obstacle import make_scene
 from robot.language.geometry import CAN_R, MeaningError
@@ -297,7 +297,7 @@ def run_sim_dialog(env: RLPushEnvV2, name: str, seed: int, ask, scatter: int | N
             wrong = world = None                            # the first order is meant to fail
             if n and c["end"] != "asked back":
                 wrong = ([f"sent {t}" for t in c["sent"]] + ([] if re.search(case.says, c["say"]) else ["the answer does not say what happened"])) if case.says else []
-                wrong += misunderstood(replace(case, held=held), c["sent"]) + unanswered(case, c["found"]) + ([] if c["end"] == "finished" else [c["end"]])
+                wrong += misunderstood(replace(case, held=held), c["sent"]) + unanswered(case, c["found"]) + ([] if c["end"] in ENDED else [c["end"]])
                 world = [w for w in sim.judge() if not (case.find and "gripper" in w)]
             out.append(dict(case=case.name, seed=seed, text=case.text, held_before=held, understood=wrong is None or not wrong, wrong=wrong or [], solved=world is None or not world,
                             world=world or [], moved_cm={k: round(100 * v, 1) for k, v in sim.moved().items()}, **c))
@@ -362,7 +362,7 @@ def run_sim_case(env: RLPushEnvV2, case: Case, seed: int, ask, scatter: int | No
             return dict(case=case.name, seed=seed, ok=None, wrong=["the can was not in the gripper at the start"])
         c = converse(robot, case.text, ask)
         end, sent = c.pop("end"), c.pop("sent")
-        wrong = sim.judge() + ([] if end == "finished" else [end])
+        wrong = sim.judge() + ([] if end in ENDED else [end])
         wrong_order = misunderstood(case, sent) or ([] if case.good else [f"sent {t}" for t in sent])
         fails = [m["content"].split("FAILED (")[1].split(")")[0] for m in c["talk"] if m["role"] == "user" and "FAILED (" in m["content"]]
         return dict(case=case.name, seed=seed, ok=not wrong, wrong=wrong, failed=fails, steps=env.t, needless_avoid=needless(case, sent), misunderstood=wrong_order,

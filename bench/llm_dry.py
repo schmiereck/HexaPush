@@ -191,6 +191,20 @@ def no_such_goal(text: str) -> list[str]:
     return [f"there is no goal {g} on the table, only A and B: if the human means none of these, commands must be empty" for g in sorted(named)]
 
 
+WHICH_GOAL = "which goal"                                   # how an order ends that names no goal although the LLM wrote one
+ENDED = ("finished", WHICH_GOAL)                            # the talk came to its end, and was not broken off
+_SAID = re.compile(r"\b(?:goals?|tors?|gates?)\s+[ab]\b|\b(?:to|at|zu|nach|bei|and|und|or|oder)\s+[ab](?=\s*(?:[.,!?;]|$))"
+                   r"|\bB\b|\bA\b(?!\s+(?:red|green|blue|yellow|can|one|goal|single|few)\b)", re.M)      # "A red can ..." is no goal
+_SAID_ANY = re.compile(r"\b(?:goals?|tors?|gates?)\s+[ab]\b", re.I)
+
+
+def invented_goal(text: str, past, wanted: list[dict]) -> bool:
+    """The LLM writes goal A or B, and nobody has said A or B, not in this order and not in the earlier ones: "the third goal", "a goal",
+    "the kitchen". The form knows no others, and it picks one without a doubt (wiki/20 14.3)."""
+    said = "\n".join([*list(past)[-PAST_MAX:], text])
+    return any(w.get("place") in ("goal_A", "goal_B") for w in wanted) and not (_SAID.search(said) or _SAID_ANY.search(said))
+
+
 def tidy(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str] = frozenset()) -> list[str]:
     """Without what a small LLM likes to send too much (wiki/20 13.38), only if cans are to be brought and nothing else: a GO right
     before a GRAB (GRAB walks by itself), and with a can in the gripper everything before its TRANSPORT (an ORIENT in front stays), but
@@ -314,7 +328,10 @@ WHY = {"no_room": "there was no room to set it down", "not_found": "I did not fi
 def not_done(r: dict) -> str:
     """What the human (and the LLM with the next order) has to know when an order did not work out; "" = nothing to say. Made from what
     the robot reported: an LLM that gives up often writes "done" all the same."""
+    which = "You did not say which goal, A or B."
     if not r["sent"]:
+        if r["end"] == WHICH_GOAL:
+            return f"{which} I have done nothing."
         return "" if r["end"] == "finished" else "I have done nothing: I could not make commands of this order that the robot can carry out."
     want = list(dict.fromkeys(w["can"] for w in r["asked"] if w["do"] == "bring" and w["can"] in CAN_COLORS))
     left, out = [c for c in want if c not in r["brought"]], []
@@ -325,7 +342,9 @@ def not_done(r: dict) -> str:
         out.append(f"I have not finished: {WHY.get(r['last_failed'], 'the last command did not work')}.")
     if r["held"]:
         out.append(f"The {r['held']} can is still in my gripper.")
-    if r["end"] != "finished":
+    if r["end"] == WHICH_GOAL:
+        out.append(which)
+    elif r["end"] != "finished":
         out.append(f"I stopped before the order was finished ({r['end']}).")
     return " ".join(out)
 
@@ -830,12 +849,44 @@ CASES = (
          (bring("green", goal("B")) + ("<SEARCH <can red _ _ _ _> _ _>",),), {"green": goal("B")}, find=("red",)),
     Case("c18", "Take red to goal A and blue to goal B; yellow must stay where it is.",
          (bring("red", goal("A"), _Y) + bring("blue", goal("B"), _Y),), {"red": goal("A"), "blue": goal("B")}, avoid="yellow"),
+    # k: check set for invented_goal(), written on 2027-01-01 before any LLM saw it. k01 to k12 name no goal there is
+    Case("k01", "Take the blue can to the goal on the left.", ()),
+    Case("k02", "Green belongs at the big goal.", ()),
+    Case("k03", "Deliver yellow to goal number 12.", ()),
+    Case("k04", "Please put the red can in the bathroom.", ()),
+    Case("k05", "Get the blue can to the finish line.", ()),
+    Case("k06", "Bring green to whichever goal is closer.", ()),
+    Case("k07", "A yellow can should be standing at the goal.", ()),
+    Case("k08", "Drive the red can over to the blue goal.", ()),
+    Case("k09", "Move the yellow can to its goal.", ()),
+    Case("k10", "Bring the green can home.", ()),
+    Case("k11", "Score a goal with the red can.", ()),
+    Case("k12", "Blue to the winning goal, without touching yellow.", ()),
+    Case("k13", "Red can to goal A, quick.", (bring("red", goal("A")),), {"red": goal("A")}),
+    Case("k14", "For goal B I want the red can.", (bring("red", goal("B")),), {"red": goal("B")}),
+    Case("k15", "Bring yellow to a, please.", (bring("yellow", goal("A")),), {"yellow": goal("A")}),
+    Case("k16", "the blue one has to go to goal b", (bring("blue", goal("B")),), {"blue": goal("B")}),
+    Case("k17", "Put the green can in the middle of the table, not at a goal.", (bring("green", _MID),), {"green": _MID}),
+    Case("k18", "Place the red can to the left of the blue can.", (bring("red", "<left_of near _ <can blue _ _ _ _> _>"),), {"red": "<left_of near _ <can blue _ _ _ _> _>"}),
 )
 
 
 # Sessions: several orders to the same robot (wiki/20 13.47). g: for writing the instructions; h: check set, written on 2026-12-31 before
 # any LLM saw it.
 DIALOGS = {
+    # l: the second order names no goal by its letter, the first one does (check set for invented_goal(), wiki/20 14.4)
+    "l1": (Case("l1a", "Red to goal B.", (bring("red", goal("B")),), {"red": goal("B")}),
+           Case("l1b", "Yellow to the same place.", (bring("yellow", goal("B")),), {"yellow": goal("B")})),
+    "l2": (Case("l2a", "Bring green to goal A.", (bring("green", goal("A")),), {"green": goal("A")}),
+           Case("l2b", "I changed my mind, the other goal please.", (bring("green", goal("B")),), {"green": goal("B")})),
+    "l3": (Case("l3a", "Blue to goal B.", (bring("blue", goal("B")),), {"blue": goal("B")}),
+           Case("l3b", "Now red to the opposite goal.", (bring("red", goal("A")),), {"red": goal("A")})),
+    "l4": (Case("l4a", "Bring yellow to goal A.", (bring("yellow", goal("A")),), {"yellow": goal("A")}),
+           Case("l4b", "Green should join it there.", (bring("green", goal("A")),), {"green": goal("A")})),
+    "l5": (Case("l5a", "Bring blue to goal A.", (bring("blue", goal("A")),), {"blue": goal("A")}),
+           Case("l5b", "Red goes there too.", (bring("red", goal("A")),), {"red": goal("A")})),
+    "l6": (Case("l6a", "Take green to goal B.", (bring("green", goal("B")),), {"green": goal("B")}),
+           Case("l6b", "Bring blue there as well, but don't touch green.", (bring("blue", goal("B"), _G),), {"blue": goal("B")}, avoid="green")),
     "g1": (Case("g1a", "Find the red can.", (("<SEARCH <can red _ _ _ _> _ _>",),), find=("red",)),
            Case("g1b", "Bring it to goal A.", (bring("red", goal("A")),), {"red": goal("A")})),
     "g2": (Case("g2a", "Bring blue to goal B.", (bring("blue", goal("B")),), {"blue": goal("B")}),
@@ -985,6 +1036,9 @@ def converse(r, text: str, ask, tell=lambda note: None, past=(), left_over: bool
             bad_json += 1
             talk.append({"role": "user", "content": 'Error: answer must be {"asked": [...], "commands": ["<...>", ...], "say": "..."}'})
             continue
+        if cmds and not unknown and invented_goal(text, past, asked):
+            end = WHICH_GOAL                                # no second try: it would invent another place, and only the human knows
+            break
         if wrong and not unknown and cmds and cmds != last and all(_is_look(t) for t in cmds) and all("no TRANSPORT" in x for x in wrong):
             wrong = []                                      # first look, then bring: sensible, and it moves no can
         again = bool(cmds) and cmds == last and not wrong and all(t.startswith(("<SEARCH ", "<SEEN ", "<IS ")) for t in cmds)
@@ -1155,7 +1209,7 @@ class Session:
         word = last_word(c, json.loads(last).get("say", "") if c["end"] == "finished" else "")
         self.bad = not_done(c)
         self.past = [] if self.bad else [*self.past, past_line(text, c, word)]
-        go_on = c["end"] in ("finished", "stuck", "too many turns")             # else the run is over, there is no next order
+        go_on = c["end"] in (*ENDED, "stuck", "too many turns")             # else the run is over, there is no next order
         return dict(c, say=f"{word} {WHOLE}" if self.bad and go_on else word)
 
     def _no_talk(self, end: str, say: str) -> dict:
@@ -1182,7 +1236,7 @@ def run_case(case: Case, ask, english: bool = False, robot=None, past=()) -> dic
         cans = {c: xy for k, c in enumerate(CAN_COLORS) for xy in [{**r.hidden, **r.w.cans}.get(k)] if xy}
     c = converse(r, case.en if english else case.text, ask, past=past)
     end, sent = c.pop("end"), c.pop("sent")
-    wrong = judge(case, r, sent, {k: tuple(xy) for k, xy in cans.items()}) + unanswered(case, c["found"]) + ([] if end == "finished" else [end])
+    wrong = judge(case, r, sent, {k: tuple(xy) for k, xy in cans.items()}) + unanswered(case, c["found"]) + ([] if end in ENDED else [end])
     last = next((m["content"] for m in reversed(c["talk"]) if m["role"] == "assistant"), "{}")
     try:
         said = json.loads(last).get("say", "")
