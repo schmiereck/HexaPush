@@ -54,7 +54,6 @@ from .contracts import LOOK_HOME, LOOK_LEFT, LOOK_NONE, LOOK_RIGHT, LOOK_SCAN, S
 from .lost_alarm import LostAlarm
 from .orient import LAST, SIGMA, Turn
 from .avoid_net import TwoNets
-from .search_place import next_place
 from .rl_push import OBS_V2_DIM, RL_ACT_DIM, RLPushStack, build_obs_v2, legal_action_mask, ray_wall_dists
 
 STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40, "SEARCH": 45}
@@ -64,7 +63,6 @@ LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
 LOST_STEPS = 3                  # ... in this many sightings
 SEE_TIMES = 2                   # SEARCH: a can counts as seen after this many pictures, one alone may be something yellow behind the table
 SEARCH_STEPS = 30               # turn on the spot this long before not_found is reported; also for the cans a target names
-PLACE_TOL_M, PLACE_STEPS = 0.06, 40     # search_places: there, and at most this many steps to get there
 FREE_RESERVE_M = 0.02           # DONE away from the goals: this far inside the tolerance (at most half of it), the own pose is 7-13 cm off
 MAX_SELF_ORIENTS = 2            # per run; after that the robot goes on with the pose it has
 HEAD_MAX_DEG = 45.0
@@ -92,7 +90,7 @@ class CommandStack:
                  fix_pan_max_deg: float | None = 65.0, look_head: bool = True, release_steps: int = 3,
                  max_regrabs: int = 2, lost_alarm: str | None = None, side_steps: int = 0,
                  capture_map: bool = False, cable_twist: float | None = None, wall_map: bool = False,
-                 goal_bearing_carrying: float = 1.0, beside_fails_m: float | None = None, search_places: int = 0):
+                 goal_bearing_carrying: float = 1.0, beside_fails_m: float | None = None):
         if lost_alarm not in (None, "ask", "orient"):
             raise ValueError(f"lost_alarm: {lost_alarm}")
         self.commands, self.origin, self.allow_small = list(commands), origin, allow_small
@@ -114,14 +112,6 @@ class CommandStack:
         self.search_steps = 0               # scripted helper, counted per run (wiki/20 §5 rule 2)
         self.ref_search_steps = 0           # those of them that looked for a can the target names
         self._ref_steps, self._ref_over = 0, False         # once per command sequence
-        # Not found by turning on the spot: walk to at most this many other places from where the shadows of the known cans can be seen, and
-        # look around there, before GRAB reports not_found (search_place.py, wiki/20 14.8). 0 = off.
-        self.search_places = int(search_places)
-        self._looked: list[tuple[float, float]] = []        # where it looked around for the can of this command
-        self._place: tuple[float, float] | None = None      # on the way there
-        self._leave = False                 # GRAB gave up here: go to another place even if the can is on the map, until it is seen
-        self._place_steps = 0
-        self.place_log: list[tuple[int, float, float]] = []
         self._looking = False               # the last step was a search: keep the direction, also when the target can is known
         self.assisted = False               # small-step command before the last GRAB / TRANSPORT: no success (rule 3)
         self.range = GoalRange()
@@ -266,9 +256,6 @@ class CommandStack:
             reason = self._judge(st, cs)
             if reason == "":
                 break
-            if reason == "not_found" and self.order.action == "GRAB" and len(self._looked) < self.search_places:
-                self.order, self.steps, self._leave = None, SEARCH_STEPS, True      # turned enough here, also if the map has it somewhere
-                continue
             if self.order.action == "ORIENT" and reason is None:
                 x, y, yaw = self.turn.pose
                 self.pf.reanchor((x, y, wrap(yaw)), SIGMA, self.turn.cans())
@@ -355,7 +342,6 @@ class CommandStack:
         self.order, self.steps, self.held = None, 0, held
         self._regrabs_before = self.regrabs
         self._ref_steps, self._ref_over = 0, False
-        self._looked, self._place, self._leave = [], None, False
         self.expert.phase = "capture" if self.held is None else "push_goal"
         self._own = 0
         self.alarm.reset()
@@ -427,32 +413,6 @@ class CommandStack:
         self.expert.phase = "search"
         return self._act(Subgoal(np.zeros(2), look_target=LOOK_SCAN, phase_tag="search"), st, cs)
 
-    def _elsewhere(self, st: E3aState, cs: CaptureState) -> int | None:
-        """One step on the way to the next place to look from, or the first look there. None: no place left, not_found."""
-        if self.search_places <= 0 or not st.pose_valid:
-            return None
-        me = (float(st.pose_xy_yaw[0]), float(st.pose_xy_yaw[1]))
-        if self._place is None:
-            self._looked.append(me)
-            if len(self._looked) > self.search_places:
-                return None
-            tc = self.rl.tc
-            self._place = next_place(me, self._looked, [st.cans_world_xy[k] for k in range(4) if k != tc and st.can_known[k]],
-                                     st.cans_world_xy[tc] if st.can_known[tc] else None)
-            if self._place is None:
-                return None
-            self._place_steps, self.expert.wp = 0, None
-            self.place_log.append((self.t, *self._place))
-        if math.dist(me, self._place) <= PLACE_TOL_M or self._place_steps >= PLACE_STEPS:
-            self._place, self.steps = None, 1
-            return self._look_around(st, cs)
-        self._place_steps += 1
-        self.search_steps += 1
-        self._looking, self.expert.phase = False, "search"
-        look = self.expert._look(st)
-        pt, _ = self.expert._route(st, np.asarray(self._place), list(range(4)))
-        return self._act(look if look is not None else Subgoal(to_body(st.pose_xy_yaw, pt), tol_pos_m=0.0, phase_tag="search"), st, cs)
-
     def _ref_missing(self, st: E3aState) -> bool:
         """Before GRAB: the target of the TRANSPORT that follows names a can that is not on the map. Not for cans to be avoided."""
         if self._ref_over or self.held is not None or not self.commands[self.i].startswith("<GRAB "):
@@ -474,12 +434,6 @@ class CommandStack:
             self._ref_steps += 1
             self.ref_search_steps += 1
             return self._look_around(st, cs)
-        if self._leave:
-            k = self.rl.tc
-            a = None if st.can_known[k] and int(st.can_age_steps[k]) == 0 else self._elsewhere(st, cs)
-            self._leave = a is not None and self._place is not None
-            if a is not None:
-                return a
         text = self.commands[self.i]
         nxt = self.commands[self.i + 1] if self.i + 1 < len(self.commands) else None
         work_left = self.held is not None or any(c.startswith(("<GRAB ", "<TRANSPORT ")) for c in self.commands[self.i:])
@@ -493,10 +447,6 @@ class CommandStack:
         if missing and self.held is None and self.steps < SEARCH_STEPS:
             self.steps += 1                                 # look around first, then give up; or start without the can to be avoided
             return self._look_around(st, cs)
-        if missing and o is None and self.held is None:
-            a = self._elsewhere(st, cs)
-            if a is not None:
-                return a
         if o is not None and o.action == "ORIENT" and not hasattr(self.pf, "reanchor"):
             o, reports = None, [report("FAILED", "precondition")]       # this pose memory cannot be set
         self.log += [(self.t, r) for r in reports]
@@ -504,7 +454,6 @@ class CommandStack:
             self.failed = reports[0].split()[1]
             return None
         self.order, self.steps, self._away, self._overshot, self._side = o, 0, 0, False, 0
-        self._place, self._leave = None, False
         self.no_progress_steps, self._best = 0, math.inf
         self.assisted |= o.small and work_left
         things = (o.goal.anchor, o.goal.anchor2) if o.action == "TRANSPORT" and o.goal is not None else ()
@@ -631,7 +580,6 @@ class CommandStack:
     def _close(self, reason: str | None, st: E3aState, cs: CaptureState) -> None:
         o, self.order, self.steps = self.order, None, 0
         if reason is None:
-            self._looked = []
             self.held = {"GRAB": o.can, "RELEASE": None}.get(o.action, self.held)
             w = self._world(st, cs, False)
             there = [k for k in range(4) if self._found[k] >= SEE_TIMES and k in w.cans] if o.can is None else [o.can]
