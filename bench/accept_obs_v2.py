@@ -371,9 +371,11 @@ def main() -> None:
     drive(a, _work, names(a.pose, a.sets.split(",")), ap.error)
 
 
-def drive(a, work, tasks: list[tuple[str, int]], error) -> None:
-    """Drives what is not there yet and writes it to a.out."""
-    out, key = Path(a.out), dict(net=Path(a.net).stem, pose=a.pose, profile=a.profile, code=code())
+def drive(a, work, tasks: list[tuple[str, int]], error, start=None, name: str = "") -> None:
+    """Drives what is not there yet and writes it to a.out. start: (initializer, its arguments) of another worker; name: what is
+    compared, if it is not the push net."""
+    out, key = Path(a.out), dict(net=name or Path(a.net).stem, pose=a.pose, profile=a.profile, code=code())
+    init, args = start or (_start, (a.profile, a.pose, a.net, a.netresearch))
     there = [json.loads(x) for x in out.read_text(encoding="utf-8").splitlines()] if out.exists() else []
     if any({k: x.get(k) for k in key} != key for x in there):
         error(f"{out} belongs to another net, pose, profile or state of the code")
@@ -381,7 +383,7 @@ def drive(a, work, tasks: list[tuple[str, int]], error) -> None:
     jobs = [(s, i, a.profile, a.pose) for s, i in tasks if (s, i) not in have and (not a.limit or i < a.limit)]
     print(f"{key}, net {net_ms(a.net):.3f} ms per step (allowed {NET_MS}), {len(have)} there, {len(jobs)} to do", flush=True)
     t0 = time.time()
-    with Pool(a.procs, initializer=_start, initargs=(a.profile, a.pose, a.net, a.netresearch)) as pool, out.open("a", encoding="utf-8") as f:
+    with Pool(a.procs, initializer=init, initargs=args) as pool, out.open("a", encoding="utf-8") as f:
         for k, x in enumerate(pool.imap_unordered(work, jobs), 1):
             print(json.dumps({**key, **x}), file=f, flush=True)
             if k % 20 == 0 or k == len(jobs):

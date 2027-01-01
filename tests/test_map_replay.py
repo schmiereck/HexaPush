@@ -69,3 +69,14 @@ def test_evenly_spread_nets_cut_their_own_crop():
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "NetResearch"))
     own = cut(SimpleNamespace(even=True), dict(fovea_rgb=there, rgb=rgb))
     assert own.shape == (3, 48, 48) and own[0, 0, 0] == pytest.approx(rgb[:10, :13, 0].mean(), abs=12)
+
+
+def test_factor_of_the_run_belongs_to_its_own_bearing_head(monkeypatch, tmp_path):
+    import tools.map_replay as M
+    z, got = run(), []
+    np.savez(tmp_path / "live_fsm_live_task0_1798607450.npz", **z, fovea_rgb=np.zeros((12, 3, 48, 48), np.uint8))
+    monkeypatch.setattr(M, "percepts", lambda net, f, z: got.append(net) or sees())
+    monkeypatch.setattr(M, "replay", lambda z, pc, factor: got.append(factor) or replay(z, pc, factor))
+    for net in ("v18c@1+b1@0", "new@0+bnew@0", "new@0+bnew@0*1.1"):
+        M.one((net, str(tmp_path / "live_fsm_live_task0_1798607450.npz")))
+    assert got == ["v18c@1+b1@0", None, "new@0+bnew@0", 1.0, "new@0+bnew@0", 1.1]

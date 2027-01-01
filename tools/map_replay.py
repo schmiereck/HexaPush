@@ -5,7 +5,7 @@ differs. Per step and can that the overhead camera sees and that is not in the p
     well   on the map and at most 10 cm beside its place        wrong   on the map and more than 20 cm beside it
 Share of steps per run, mean over the runs. The overhead camera only measures here.
 
-    python tools/map_replay.py --nets v18c@1+b1@0 new@0+bnew@0 --runs 1798410783-1798413317"""
+    python tools/map_replay.py --nets v18c@1+b1@0 new@0+bnew@0*1.1 --runs 1798410783-1798413317"""
 from __future__ import annotations
 
 import argparse
@@ -94,13 +94,14 @@ def turned(z, n: int) -> list[tuple]:
     return out
 
 
-def replay(z, pc: dict) -> dict:
-    """-> pose [n, 3], cans [n, 4, 2] (nan: not on the map)"""
+def replay(z, pc: dict, factor: float | None = None) -> dict:
+    """factor: on the goal bearing while a can is carried, None = the one of the recorded run. -> pose [n, 3], cans [n, 4, 2] (nan: not on the map)"""
     n = len(z["action_id"])
     pan_max = 65.0 if z["stack_look_head"] else 7.5
     pf = GyroPose(pan_max=pan_max, yaw0=float(z["stack_pose_xy_yaw"][0][2]), rail_pose="cmd_rail_fixes" in z.files)
     still = z["cmd_standstill"].astype(bool) if "cmd_standstill" in z.files else np.zeros(n, bool)
-    factor = float(z["cmd_goal_bearing_carrying"]) if "cmd_goal_bearing_carrying" in z.files else 1.0
+    if factor is None:
+        factor = float(z["cmd_goal_bearing_carrying"]) if "cmd_goal_bearing_carrying" in z.files else 1.0
     can_bearing = "cmd_can_bearing" in z.files and bool(np.ravel(z["cmd_can_bearing"])[0])
     hold, turn, poses, cans = held(z, n), turned(z, n), [], []
     for t in range(n):
@@ -134,11 +135,13 @@ def score(z, r: dict) -> dict:
 
 def one(job) -> tuple:
     net, f = job
+    eyes, _, factor = net.partition("*")
+    factor = float(factor) if factor else None if eyes.endswith("+b1@0") else 1.0      # the one of the run was measured for b1@0
     with np.load(f, allow_pickle=True) as z:
         if lacks := NEEDS - set(z.files):
             return net, number(f), f"without {', '.join(sorted(lacks))}"
         z_ = _Kept(z)
-        return net, number(f), score(z_, replay(z_, percepts(net, Path(f), z_)))
+        return net, number(f), score(z_, replay(z_, percepts(eyes, Path(f), z_), factor))
 
 
 class _Kept:
@@ -154,7 +157,7 @@ class _Kept:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--nets", nargs="+", required=True, help="encoder, or encoder+bearing head; the first one is what the others are compared with")
+    ap.add_argument("--nets", nargs="+", required=True, help="encoder, encoder+bearing head or encoder+bearing head*factor on the goal bearing while carrying; the first one is what the others are compared with")
     ap.add_argument("--runs", required=True, help="first-last, by the number at the end of the file name")
     ap.add_argument("--procs", type=int, default=6)
     a = ap.parse_args()
