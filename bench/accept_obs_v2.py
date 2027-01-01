@@ -135,8 +135,9 @@ def aim(o, anchor0: dict, cans) -> np.ndarray:
     return p + np.mean([cans[k] - np.asarray(q) for k, q in anchor0.items()], axis=0) if anchor0 else p
 
 
-def run_task(job: tuple, t: dict | None = None, world: list[int] | None = None) -> dict:
-    """t, world: a task that is not from here and the numbers its world is drawn from (bench/accept_avoid.py)"""
+def run_task(job: tuple, t: dict | None = None, world: list[int] | None = None, more: dict | None = None, prepare=None) -> dict:
+    """t, world: a task that is not from here and the numbers its world is drawn from (bench/accept_avoid.py). more: further values of
+    Randomization; prepare(sim, stack) before the first step -> function whose dict is added to the result (bench/unknown_things.py)"""
     name, i, profile, pose = job
     from sim.hexapush_sim import HexaPushSim, Randomization, SimConfig
     from sim.safety_detector import apply_safety_shield_v1
@@ -144,7 +145,7 @@ def run_task(job: tuple, t: dict | None = None, world: list[int] | None = None) 
     t = t or task(name, i)
     sc, tc = t["scene"], t["scene"]["task"] // 2
     rand = Randomization(can_bands_p=0.0, can_rubber_p=1.0, can_real_rgb_p=1.0, can_light_lid_p=0.0, can_rim_p=0.9, goal_look_p=0.0,
-                         env_preset="real_lab", camera_look=True, contact_slip=t["slip"], rail_live=True)
+                         env_preset="real_lab", camera_look=True, contact_slip=t["slip"], rail_live=True, **(more or {}))
     seed = world or [TASK_SEED, sorted(SETS).index("avoid" if name == "plain" else name), i]
     seed = int(np.random.default_rng(seed).integers(0, 2 ** 31 - 1))        # plain and avoid: the same world
     sim = HexaPushSim(SimConfig(max_steps=100_000, spec="sim_s1_v7", rand=rand), seed=seed)
@@ -161,6 +162,7 @@ def run_task(job: tuple, t: dict | None = None, world: list[int] | None = None) 
         ctl._prev_tc = sim.tracker.target_can = s.expert.tc
         if pose == "true":
             exact(s.pf, sim)
+        finish = prepare(sim, s) if prepare else dict
         others = [k for k in range(4) if k != tc]
         c0, wrong, marked_held = sim.cans_xyz()[:, :2].copy(), False, False
         goal = goal_aim = down = None
@@ -204,7 +206,7 @@ def run_task(job: tuple, t: dict | None = None, world: list[int] | None = None) 
                     down=down, wrong_capture=wrong, foreign_cm=max(moved[k] for k in others),
                     marked_cm=None if t["marked"] is None else moved[t["marked"]], marked_held=marked_held,
                     grip=grip, avoid_net_steps=getattr(s.rl.net, "avoid_steps", 0), switches=getattr(s.rl.net, "switches", 0), handed_over=getattr(s.rl.net, "handed_over", 0), again=getattr(s.rl.net, "again", 0),
-                    regrabs=s.regrabs, ref_search_steps=s.ref_search_steps, log=[r for _, r in s.log][-6:])
+                    regrabs=s.regrabs, ref_search_steps=s.ref_search_steps, log=[r for _, r in s.log][-6:], **finish())
     finally:
         sim.close()
 
