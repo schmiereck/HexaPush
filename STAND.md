@@ -1,6 +1,6 @@
 # HexaPush — Aktueller Stand, Architektur-Leitplanken & Fahrplan
 
-**Stand:** 2026-12-30 (`HexaPush 57b24cc`, `ProveNet wiki/20 §13.33` & `wiki/21`, `NetResearch 7a72cc3`)  
+**Stand:** 2027-01-01 (`HexaPush 1d42601`, `ProveNet wiki/20 §14` & `wiki/21`, `NetResearch 7a72cc3`)  
 **Architektin & Reviewerin:** `antigravity` (verbindliche Langfassung in `ProveNet/wiki/20_Roboter_Sprache_und_Auftragsebene.md` und Forschungs-Ausblick in `ProveNet/wiki/21_Offene_Objektkarte_JEPA_und_Doppelspur.md`).
 
 ---
@@ -43,5 +43,7 @@
 | **2. Visuelle Eigenbewegung (`VO`)** ✅ | `TurnVO` (`2a`) live angenommen (`0,5°` Median gegen Gyro in `vd17`); kurzer Live-Check ohne Gyro (`--home-e3a vo`) folgt nach Servo-Tausch |
 | **3. Konsolidierung & Autonomie** ✅ | Standard-Profil `robot_v5` (`7d06ae8`), Altcode entfernt, passive Map-Visualisierung (`57b24cc`), Schritt B Blick nach unten bestanden → Schritt C im Sim |
 | **4. Stufe 4 (`obs_v2`-RL)** | `TwoNets` (`ppo_e6_s0 + t2_r2`) im Sim (mit/ohne Gyro) & live (`vd18`) bestanden; Backlog fürs spätere Grundnetz: freie Ziele, verdeckte Zieldose, zweite Dose im Tor |
-| **5. Klein-LLM-Test & Live ohne Hilfe** | Trockentest & Sim-Test mit `qwen3:4b` + `asked`-Formular erledigt; nächster Meilenstein: Live über `/command` + `/status` ohne Decken-Hilfe (API-Modell oder Choice-/Logit-API) |
-| **6. Ausblick: Doppelspur, 16-Objekt-Karte & Aktions-JEPA** `[I]` | Stabile Basis-Spur A immer parallel zu lernender/experimenteller Spur B; generischer `16`-Objekt-Vektor `(obj, dx, dy, radius, z)` für unbekannte Hindernisse & Aktions-JEPA im Wach-/Schlaf-Zyklus (`ProveNet/wiki/21`) |
+| **5. Klein-LLM-Test & Live ohne Hilfe** ✅ | Live-Sitzungen abgeschlossen (`8/8` verstanden, `6/6` am Tor ohne Hilfe, `0` falsche Aussagen, `SEEN`/`SEARCH`/`POST /ask`, `STOP` sicher eingerastet `1b8a906`, `pose`/`cans` aus `POST /command` entfernt `467c191`) |
+| **6.1 Wahrnehmung nachschärfen** | Encoder-Nachtraining auf neuen `--raw-dir`-Daten (`vd14`–Sitzungen): Grün/Gelb nah (`13–25 cm`), zwei Dosen eng, Tor B rechts mit Dose (`u48`); Doppelspur gegen `v18c@1 + b1@0` (Plan zuerst, Trainingsstart nur mit Thomas' Go) |
+| **6.2 Neues `obs_v2`-Grundnetz** | Direkt nach 6.1 auf frischem Fehlermodell: unmarkierte Fremddosen sanft schonen, zweite Dose im Tor danebenstellen, verdeckte Zieldose freifahren (Vorab-Check Gangmodell nach Servo-Tausch) |
+| **6.3 Doppelspur `wiki/21` (Option B) + Choice-API** | Parallel ohne Risiko für Spur A: `16`-Objekt-Vektor `frame_objects_v1` + unbekannte Hindernisse im Sim & `map_view.py` (`6.3a`), Offline-Vorstudie Aktions-JEPA auf `--raw-dir`-Läufen (`6.3b`), plus Merkposten Choice-/Logit-API offline (`6.3c`) |
