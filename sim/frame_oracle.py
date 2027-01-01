@@ -33,6 +33,14 @@ def look_vector(kind: str, rgb, radius: float, height: float) -> np.ndarray:
     return v / np.linalg.norm(v)
 
 
+KNOWN_COS = 0.96             # looks like one of the four cans (at 0.9 every eighth unknown thing did)
+
+
+def can_looks() -> np.ndarray:
+    """[4, 16] how the four cans look."""
+    return np.array([look_vector("can", c, CAN_R, CAN_H) for c in CAN_RGB])
+
+
 class SimOracle:
     def __init__(self, sim: HexaPushSim, seed: int = 0, error: OracleError | None = None):
         self.sim, self.error = sim, error or OracleError()

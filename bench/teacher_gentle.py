@@ -1,0 +1,115 @@
+"""How gently does the teacher for step 6.2 treat cans and things without a mark, and does it still deliver? (ProveNet wiki/20 14.7)
+
+    python -m bench.teacher_gentle --n 60 --out x.jsonl            # again with the same file: only what is missing
+
+Training world without pictures (sim/rl_push_env_v2.py, robot_v5's rules, gyro and no gyro as in the training). Scenes, the same for every arm:
+    plain    a can 4 to 10 cm beside the straight way, nobody said it is to be avoided
+    things   1 to 3 unknown things on the table, the robot sees them (open map with assumed errors)
+    second   another can stands at the goal already           hidden   another can hides the target can from the start
+Arms: "net" = the net that would be trained on (o2m_p1_s3) alone; a number = the teacher answers wherever something stands close to the way
+or to the robot, cans and things without a mark counted with this share of a marked one (AvoidTeacher(foreign=..., every=True)), else the net.
+No training data: nothing of it is kept but the numbers per run."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from multiprocessing import Pool
+from pathlib import Path
+
+import numpy as np
+
+KINDS, ARMS, SEED = ("plain", "things", "second", "hidden"), ("net", "0.2", "0.5", "1.0"), 1_620_000_000
+GOAL = "<TRANSPORT _ <in_front_of near _ <goal _ "
+_W: dict = {}
+
+
+def _start(net: str, noise: str) -> None:
+    import sim.rl_push_env_v2 as V
+    from robot.planner.rl_push import load_rl_checkpoint
+    from sim.percept_noise import PerceptNoise
+    draw = V.make_task
+
+    def make_task(kind, rng):                       # only to a goal, and a can close to the way gets no mark
+        for _ in range(100):
+            sc, commands, grab = draw(kind, rng)
+            if len(commands) == 2 and commands[1].startswith(GOAL):
+                if kind == "avoid":
+                    commands = [c[:c.rindex("<can ")] + "_>" for c in commands]
+                return sc, commands, grab
+        raise RuntimeError(f"no scene {kind}")
+    V.make_task = make_task
+    _W.update(env=V.RLPushEnvV2, net=load_rl_checkpoint(net)[0],
+              noise=[(PerceptNoise(f"{noise}/obsv2_noise_v2b.json"), 0.8), (PerceptNoise(f"{noise}/obsv2_noise_v0.json"), 0.2)])
+
+
+def run(job) -> dict:
+    from sim.avoid_teacher import AvoidTeacher
+    kind, i, arm = job
+    teacher = None if arm == "net" else AvoidTeacher(foreign=float(arm), every=True)
+    env = _W["env"](_W["noise"], profile="robot_v5", tasks={{"plain": "avoid", "things": "goal"}.get(kind, kind): 1.0}, lying_p=0.0,
+                    **(dict(foreign=(1, 3), see_things=True) if kind == "things" else {}))
+    try:
+        obs, info = env.reset(SEED + 10_000 * KINDS.index(kind) + i)
+        asked = 0
+        while not env.done:
+            a, mask = None, info["legal_mask"]
+            if teacher is not None and teacher.asked(env.stack, env.things()):
+                c = teacher.costs(env.stack, mask, env.things())
+                if np.isfinite(c).any():
+                    a, asked = int(np.argmin(c)), asked + 1
+            obs, _, _, info = env.step(_W["net"].act_greedy(obs, mask) if a is None else a)
+        return dict(kind=kind, i=i, arm=arm, true=info["true"], reason=info["reason"], steps=info["steps"], asked=asked, net_steps=info["net_steps"],
+                    cans_cm=info["foreign_moved_cm"], things_cm=info.get("things_moved_cm", 0.0), beside=info.get("beside", info["true"]),
+                    wrong=info["wrong_capture"], captured=info["captured"])
+    finally:
+        env.close()
+
+
+def report(file: str) -> None:
+    from bench.accept_obs_v2 import paired
+    rows: dict = {}
+    for r in map(json.loads, Path(file).read_text(encoding="utf-8").splitlines()):
+        rows.setdefault((r["kind"], r["arm"]), {})[r["i"]] = r
+    moved = lambda r: max(r["cans_cm"], r["things_cm"])
+    good = {"there": lambda r: r["true"], "left alone": lambda r: moved(r) <= 5.0, "both": lambda r: r["true"] and moved(r) <= 5.0}
+    for kind in KINDS:
+        for arm in ARMS:
+            d = rows.get((kind, arm))
+            if not d:
+                continue
+            v = list(d.values())
+            line = f"{kind:7}{arm:4} n {len(v)} | at the goal {100 * np.mean([r['true'] for r in v]):.0f} %, up to 14 cm {100 * np.mean([r['beside'] for r in v]):.0f} %, " \
+                   f"nothing moved over 5 cm {100 * np.mean([moved(r) <= 5 for r in v]):.0f} %, both {100 * np.mean([good['both'](r) for r in v]):.0f} %, " \
+                   f"moved {np.mean([moved(r) for r in v]):.1f} cm, steps {np.median([r['steps'] for r in v]):.0f}, teacher {100 * sum(r['asked'] for r in v) / max(1, sum(r['net_steps'] for r in v)):.0f} % of them"
+            o = rows.get((kind, "net"))
+            if arm != "net" and o and set(o) == set(d):
+                line += " | against the net: " + ", ".join(f"{k} +{q['won']} -{q['lost']} p {q['p']:.3f}" for k, g in good.items() for q in [paired(d, o, g)])
+            print(line)
+
+
+def main() -> None:
+    from robot.profile import DATA
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--n", type=int, default=60)
+    ap.add_argument("--kinds", default=",".join(KINDS))
+    ap.add_argument("--arms", default=",".join(ARMS))
+    ap.add_argument("--procs", type=int, default=8)
+    ap.add_argument("--net", default=str(DATA / "rl" / "o2m_p1_s3.npz"))
+    ap.add_argument("--noise", default=str(Path(__file__).resolve().parents[2] / "NetResearch" / "results"))
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    out = Path(a.out)
+    have = {(r["kind"], r["i"], r["arm"]) for r in map(json.loads, out.read_text(encoding="utf-8").splitlines())} if out.exists() else set()
+    jobs = [j for i in range(a.n) for k in a.kinds.split(",") for m in a.arms.split(",") if (j := (k, i, m)) not in have]
+    t0 = time.time()
+    with Pool(a.procs, initializer=_start, initargs=(a.net, a.noise)) as pool, out.open("a", encoding="utf-8") as f:
+        for r in pool.imap_unordered(run, jobs):
+            print(json.dumps(r), file=f, flush=True)
+    print(f"{len(jobs)} runs, {time.time() - t0:.0f} s")
+    report(a.out)
+
+
+if __name__ == "__main__":
+    main()

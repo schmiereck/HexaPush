@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from robot.language.geometry import CAN_R
 from sim.safety_detector import apply_safety_shield_v1
 
 from .avoid_net import AVOID, TwoNets
@@ -206,6 +207,31 @@ def build_obs_v2(
         obs[42:45] = np.clip(gap / WALL_CLEAR_NORM_M, 0.0, 1.5), math.sin(way), math.cos(way)
     obs[45] = np.clip(cip_silent_steps / CIP_SILENT_NORM, 0.0, 1.0)
     return obs
+
+
+THING_MIN_M = 0.05          # a large thing is moved this close at most
+
+
+def put_things(obs: np.ndarray, st: E3aState, tc: int, avoid: tuple[int, ...], things) -> np.ndarray:
+    """obs_v2 with the three NEAREST THINGS in the places of the three other cans: cans as before, and things the robot has no name
+    for, without a mark (ProveNet wiki/20 14.7). things: (x, y, radius, steps since seen) on the map. What is larger than a can is moved
+    closer by the difference, so that its edge is where a can's edge would be. Not used by robot_v5."""
+    if not len(things):
+        return obs
+    rel, known = st.cans_body(), np.asarray(st.can_known, bool).reshape(4)
+    rows = [(math.hypot(*rel[k]), float(rel[k][0]), float(rel[k][1]), float(st.can_age_steps[k]), float(k in avoid))
+            for k in range(4) if k != tc and known[k] and np.isfinite(rel[k]).all()]
+    for x, y, radius, age in things:
+        p = to_body(np.asarray(st.pose_xy_yaw, float).reshape(3), np.array([x, y], float))
+        far = math.hypot(*p)
+        near = max(min(far, THING_MIN_M), far - max(0.0, radius - CAN_R))
+        rows.append((near, *(float(v) * near / max(far, 1e-6) for v in p), float(age), 0.0))
+    out = obs.copy()
+    out[12:24], out[39:42] = np.tile((0.0, 0.0, 0.0, 1.0), 3), 0.0
+    for i, (_, x, y, age, marked) in enumerate(sorted(rows)[:3]):
+        out[12 + 4 * i:16 + 4 * i] = np.clip(x, -1.6, 1.6), np.clip(y, -1.6, 1.6), 1.0, np.clip(age / MAX_AGE_NORM, 0.0, 1.0)
+        out[39 + i] = marked
+    return out
 
 
 def widen_v1_to_v2(weights: dict[str, np.ndarray]) -> dict[str, np.ndarray]:

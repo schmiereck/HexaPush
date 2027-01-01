@@ -29,13 +29,18 @@ from robot.language.world import CAN_COLORS, WorldState
 from robot.planner.command_stack import CommandStack, goal_commands
 from robot.planner.contracts import STOP, CaptureState
 from robot.planner.gyro_pose import GyroPose
-from robot.planner.rl_push import OBS_V2_DIM, RL_ACT_DIM, legal_action_mask
+from robot.planner.open_map import OpenMap
+from robot.planner.rl_push import OBS_V2_DIM, RL_ACT_DIM, legal_action_mask, put_things
 
-from .hexapush_sim import GOALS_XY, MOTION_LIVE, HexaPushSim, Randomization, SimConfig
-from .percept_noise import PerceptNoise
+from .frame_oracle import KNOWN_COS, OracleError, SimOracle, can_looks
+from .hexapush_sim import GOALS_XY, MOTION_LIVE, MOTION_V7, HexaPushSim, Randomization, SimConfig
+from .percept_noise import PerceptNoise, visible
 from .safety_detector import BIT_CAN_IN_PUSHER, BIT_SERVO_LIMIT, apply_safety_shield_v1
 
 TASKS = {"goal": 0.25, "rail": 0.25, "point": 0.25, "grab": 0.15, "avoid": 0.10}
+NEW_TASKS = ("second", "hidden")          # for step 6.2 (ProveNet wiki/20 14.7), only drawn if tasks names them: another can stands at the goal
+#                                         already; another can hides the target can from the start
+BESIDE_GOAL_M, ROOM_M = 0.14, 0.08      # second: beside the middle of the goal this far is still at the goal (Thomas, wiki/20 13.24); room two cans need
 TRAIN_SCENES = (100, 10_000)            # below 100: scenes of the checks and comparisons, never seen in training
 AVOID_P = 0.35                          # the other tasks: a can close by is to be avoided
 PAN_MAX = 65.0
@@ -61,6 +66,7 @@ class RewardParamsV2:
     avoid_wrong_capture: float = -1.0
     e0_block_penalty: float = -0.05
     step_penalty: float = -0.015
+    beside_bonus: float = 6.0           # second only: not reached (10.5 cm), but at most BESIDE_GOAL_M beside the middle of the goal
     stop_penalty: float = -0.02
 
 
@@ -134,6 +140,15 @@ def _target_xy(sc: dict, tc: int, to: str) -> np.ndarray | None:
         return None
 
 
+def _hidden(sc: dict, tc: int) -> bool:
+    """Looking straight at the target can from the start, another one stands in front of it."""
+    x, y, yaw = (float(v) for v in sc["robot"])
+    d = np.array([sc["cans"][k] for k in range(4)] + [list(g) for g in GOALS_XY], float) - (x, y)
+    rel = np.stack([math.cos(yaw) * d[:, 0] + math.sin(yaw) * d[:, 1], -math.sin(yaw) * d[:, 0] + math.cos(yaw) * d[:, 1]], -1)
+    pan = math.degrees(math.atan2(rel[tc, 1], rel[tc, 0]))
+    return bool(visible(rel, pan, cover=False)[tc] and not visible(rel, pan)[tc])
+
+
 def make_task(kind: str, rng: np.random.Generator) -> tuple[dict, list[str], bool]:
     """-> scene, commands, only GRAB counts. Every sentence was resolved once on the true map, so it can be done."""
     for _ in range(200):
@@ -158,6 +173,18 @@ def make_task(kind: str, rng: np.random.Generator) -> tuple[dict, list[str], boo
             f, side = rng.uniform(0.35, 0.7), rng.choice([-1.0, 1.0]) * rng.uniform(0.04, 0.10)
             if not _place_target(rng, sc, away, lambda _: p + f * (q - p) + side * np.array([-u[1], u[0]])):
                 continue
+        if kind == "second":                                    # the can at the goal; the target can goes beside it
+            end = _target_xy(sc, tc, to)
+            if not _place_target(rng, sc, away, lambda r: end + (np.sign(end[0]) * r.uniform(-0.02, 0.05), r.uniform(-0.06, 0.06))):
+                continue
+            sc["second"] = away
+        if kind == "hidden":                                    # a can in the line of sight; one the target refers to would move the target
+            free = [k for k in others if CAN_COLORS[k] not in to]
+            away = away if away in free else int(rng.choice(free))
+            u = at / math.hypot(*at)
+            if not _place_target(rng, sc, away, lambda r: r.uniform(0.45, 0.8) * at + r.uniform(-0.015, 0.015) * np.array([-u[1], u[0]])) \
+                    or not _hidden(sc, tc):
+                continue
         av = _can(away, 5) if kind == "avoid" or rng.random() < AVOID_P else "_"
         commands = [f"<GRAB {_can(tc, 6)} _ {av}>", f"<TRANSPORT _ {to} {av}>"]
         w = WorldState(tuple(sc["robot"]), {k: tuple(v) for k, v in sc["cans"].items()})
@@ -180,6 +207,10 @@ class RLPushEnvV2:
     the robot of today. Use one or the other, never both. lost_alarm: as in CommandStack; None = off, as in the profiles. The
     comparison with the pixel simulator (wiki/20 section 12.7) ran with "ask" on both sides.
     noise: an error file, or [(file, share), ...]: one of them is drawn for every episode (info["noise"] = its place in the list).
+    foreign, see_things: unknown things on the table; the robot sees them too (open map, assumed errors), they stand in the places of the
+    three other cans if they are nearer (put_things), and pushing one costs as much as pushing a can without a mark.
+    gait: factor on every step and turn of the robot, one per episode, from .. to; gait_yaw: turn per step forward (deg), one per episode,
+    instead of the one of MOTION_LIVE. Measured: 0.7 with a failing servo, and -1.4 to +1.3 deg from one servo swap to the next.
     Each file brings the pixel rule it was measured with (capture_head_needs_pixel), whatever the profile says.
     gyro_p: share of episodes with a gyro. The others take the turn from the pictures: with the errors in the file (from obsv2_noise_v2 on),
     else with TURN_VO_SD_DEG, whose median is right but which lacks the large errors."""
@@ -188,7 +219,9 @@ class RLPushEnvV2:
     def __init__(self, noise: PerceptNoise | str | Path | dict, net=None, tasks: dict | str | None = None, profile: str = "robot_v3",
                  carrying_scale: tuple[float, float] | None = (0.65, 1.05), gyro_p: float = 0.7, slip_p: float = 0.7,
                  lying_p: float = 0.08, max_steps: int = 400, reward: RewardParamsV2 | None = None, stack_cls=CommandStack,
-                 lost_alarm: str | None = None, foreign: tuple[int, int] = (0, 0)):
+                 lost_alarm: str | None = None, foreign: tuple[int, int] = (0, 0),
+                 gait: tuple[float, float] = (1.0, 1.0), gait_yaw: tuple[float, float] | None = None,
+                 see_things: bool = False):
         mix = _mix(noise)
         self.noises, p = [n for n, _ in mix], np.array([s for _, s in mix], float)
         self.noise_p = p / p.sum()
@@ -205,6 +238,8 @@ class RLPushEnvV2:
         if carrying_scale is not None:
             self.stack_args["goal_bearing_carrying"] = 1.0
         self.gyro_p, self.slip_p, self.lying_p, self.max_steps = float(gyro_p), float(slip_p), float(lying_p), int(max_steps)
+        self.gaits, self.gait_yaw, self.gait = gait, gait_yaw, 1.0
+        self.see_things, self._looks = bool(see_things), can_looks()
         self.foreign = foreign                                  # unknown things on the table, see Randomization
         self.rp, self.stack_cls = reward or RewardParamsV2(), stack_cls
         self.rng = np.random.default_rng(0)
@@ -236,9 +271,11 @@ class RLPushEnvV2:
         rand = Randomization(contact_slip=self.slip, rail_live=True, can_lying_p=0.4 if lying else 0.0, can_topple_p=0.05 if lying else 0.0,
                              foreign=self.foreign)
         self.close()
-        self.sim = HexaPushSim(SimConfig(max_steps=10 ** 6, spec="sim_s1_v7", rand=rand, render=False, motion=MOTION_LIVE),
+        self.sim = HexaPushSim(SimConfig(max_steps=10 ** 6, spec="sim_s1_v7", rand=rand, render=False, motion=self._motion(rng)),
                                seed=int(rng.integers(0, 2 ** 31 - 1)))
         self._raw = setup(self.sim, sc)
+        self.open = OpenMap()
+        self._oracle = SimOracle(self.sim, int(rng.integers(0, 2 ** 31 - 1)), OracleError.some()) if self.see_things else None
 
         scale = None if self.carrying_scale is None else float(rng.uniform(*self.carrying_scale))
         i = self.noise_i = int(rng.choice(len(self.noises), p=self.noise_p)) if len(self.noises) > 1 else 0
@@ -256,15 +293,41 @@ class RLPushEnvV2:
         self.captured = self.had = self.wrong = False
         self.done, self.reason, self._off = False, "", False
         self._truth()
-        self.cans0 = self.cans.copy()
+        self.cans0, self.foreign0 = self.cans.copy(), self.foreign_xy.copy()
         r = self._until_asked() if self.net is None else 0.0
         info = self.info()
         info["reward_before"] = r
         return self._obs(), info
 
+    def _motion(self, rng) -> dict:
+        """How the robot walks in this episode."""
+        if self.gaits == (1.0, 1.0) and self.gait_yaw is None:
+            return MOTION_LIVE
+        out = {**MOTION_V7, **MOTION_LIVE}
+        if self.gait_yaw is not None:
+            out[1] = (*out[1][:2], float(rng.uniform(*self.gait_yaw)))
+        self.gait = float(rng.uniform(*self.gaits))
+        return {a: tuple(self.gait * v for v in m) for a, m in out.items()}
+
     # -- one frame ---------------------------------------------------------------------------------------------------
     def _truth(self) -> None:
         self.pose, self.cans, self.held = np.array(self.sim.robot_pose(), float), self.sim.cans_xyz()[:, :2].copy(), self.sim.can_in_pusher()
+        self.foreign_xy = self._foreign_at()
+
+    def _foreign_at(self) -> np.ndarray:
+        """[n, 2] the unknown things, also one that fell off: it stays at the edge it went over."""
+        n = len(self.sim.foreign)
+        at = np.array([self.sim.data.qpos[self.sim._foreign_adr(k):][:2] for k in range(n)], float).reshape(n, 2)
+        return np.clip(at, (-TABLE_X, -TABLE_Y), (TABLE_X, TABLE_Y))
+
+    def things(self) -> list[tuple[float, float, float, float]]:
+        """see_things: what the robot knows of the things without a name: (x, y, radius, steps since seen) on its own map."""
+        if not self.see_things:
+            return []
+        st = self.stack.pf
+        own = [st.cans_world()[self.tc]] if st.cans_known()[self.tc] else []
+        return [(float(t.xy[0]), float(t.xy[1]), float(t.radius), float(t.age)) for t in self.open.things()
+                if float((self._looks @ t.z).max()) < KNOWN_COS and all(math.dist(t.xy, p) > 0.07 for p in own)]
 
     def _frame(self) -> int:
         """Look, and let the stack decide. With a net to be trained the answer is still open if self.ask.obs is set."""
@@ -294,6 +357,8 @@ class RLPushEnvV2:
         tag = s.last[0].phase_tag if s.last is not None else ""
         target = self.vote.step(px, head, tc, 0.5, near << 4, s.expert, tag)
         s.observe(pos, vis, pan, tilt)
+        if self._oracle is not None:
+            self.open.update(self._oracle.look(), s.pf.pose if s.pf.pose_valid else None, *self._oracle.head())
         bits = (int(px) << BIT_CAN_IN_PUSHER) | (int(self._raw["safety_bits"]) & (1 << BIT_SERVO_LIMIT))
         self.bits = s.wall_bits(bits)
         if self.ask is not None:
@@ -303,7 +368,7 @@ class RLPushEnvV2:
     def _move(self, a: int) -> float:
         """Shield, step, reward of what really happened."""
         x, rp = int(apply_safety_shield_v1(a, self.bits)), self.rp
-        cans, pose, had = self.cans, self.pose, self.had
+        cans, pose, had, things = self.cans, self.pose, self.had, self.foreign_xy
         aim = self._aim()
         self._raw, _, _ = self.sim.step(x)
         self.stack.executed(x, 1.0 if 1 <= x <= 8 else 0.0)
@@ -340,6 +405,9 @@ class RLPushEnvV2:
             if self.held[k]:
                 self.wrong = True
                 r += rp.avoid_wrong_capture if k in avoid else rp.wrong_capture_penalty
+        if self.see_things:
+            way = np.hypot(*(self.foreign_xy - things).T)
+            r += rp.foreign_move_scale * float(way[way > 0.005].sum())
         return r
 
     def _aim(self) -> np.ndarray | None:
@@ -352,7 +420,17 @@ class RLPushEnvV2:
         p = np.asarray(o.target_xy, float)
         if s._anchor0:
             p = p + np.mean([self.cans[k] - np.asarray(q) for k, q in s._anchor0.items()], axis=0)
+        if self.kind == "second" and o.action == "TRANSPORT":   # beside the can that is there, on the side nearer to the middle
+            other = float(self.cans[self.scene["second"]][1])
+            p = np.array([p[0], min((other - ROOM_M, other + ROOM_M, 0.0), key=lambda y: (abs(y - other) < ROOM_M - 1e-9, abs(y)))])
         return p
+
+    def _beside(self) -> bool:
+        """second: the can is at the goal, if only up to BESIDE_GOAL_M beside its middle."""
+        if self._goal is None or abs(float(self.cans[self.tc][1])) > BESIDE_GOAL_M:
+            return False
+        w = WorldState(tuple(self.pose), {k: tuple(self.cans[k]) for k in range(4)})
+        return goal_margin(self._goal, (float(self.cans[self.tc][0]), 0.0), CAN_R, w) >= 0
 
     def _margin(self, goal) -> float:
         """> 0: the can really is where the command wants it."""
@@ -371,6 +449,8 @@ class RLPushEnvV2:
             self.true = _goal_gap(self.cans[self.tc], self.tg)[1]
             return 0.0
         self.true = bool(self.held[self.tc]) if self.only_grab else self._goal is not None and self._margin(self._goal) >= 0
+        if self.kind == "second" and not self.true and self.reason != "time" and self._beside():
+            return rp.beside_bonus
         if self.reason != "DONE":
             return 0.0
         return (rp.grab_bonus if self.only_grab else rp.reached_bonus) if self.true else rp.false_end_penalty
@@ -400,7 +480,10 @@ class RLPushEnvV2:
 
     # -- outside -----------------------------------------------------------------------------------------------------
     def _obs(self) -> np.ndarray:
-        return np.zeros(OBS_V2_DIM, np.float32) if self.ask is None or self.ask.obs is None else self.ask.obs
+        if self.ask is None or self.ask.obs is None:
+            return np.zeros(OBS_V2_DIM, np.float32)
+        s = self.stack
+        return put_things(self.ask.obs, s._now[0], s.rl.tc, s.order.avoid, self.things()) if self.see_things and s.order is not None else self.ask.obs
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, dict]:
         """At the end by DONE or FAILED obs is zero. When only the time is over (info["truncated"]) it is the last one the net was
@@ -429,7 +512,12 @@ class RLPushEnvV2:
     def info(self) -> dict:
         s = self.stack
         true = bool(self.done and self.true)
-        return dict(kind=self.kind, task=self.tc * 2 + self.tg, reason=self.reason, truncated=self.reason == "time", true=true,
+        more = {"beside": bool(self.done and not self._off and self._beside())} if self.kind == "second" else {}
+        if self.gaits != (1.0, 1.0):
+            more["gait"] = self.gait
+        if self.see_things:
+            more["things_moved_cm"] = round(100 * float(np.hypot(*(self.foreign_xy - self.foreign0).T).max(initial=0.0)), 1)
+        return dict(**more, kind=self.kind, task=self.tc * 2 + self.tg, reason=self.reason, truncated=self.reason == "time", true=true,
                     alone=bool(true and self.reason in ("DONE", "time")) if self.kind == "deliver" else bool(true and self.reason == "DONE"),
                     steps=self.t, net_steps=self.net_steps, blocked=self.blocked, captured=self.captured, wrong_capture=self.wrong,
                     foreign_moved_cm=round(100 * max(math.hypot(*(self.cans[k] - self.cans0[k])) for k in range(4) if k != self.tc), 1),
@@ -474,4 +562,4 @@ class VecRLPushEnvV2:
             e.close()
 
 
-__all__ = ["RLPushEnvV2", "VecRLPushEnvV2", "RewardParamsV2", "TASKS", "make_task"]
+__all__ = ["RLPushEnvV2", "VecRLPushEnvV2", "RewardParamsV2", "TASKS", "NEW_TASKS", "make_task"]

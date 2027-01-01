@@ -14,6 +14,7 @@ the cans stay where they were on the map (REPLAN_M), it is the same plan. Needs 
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -121,23 +122,36 @@ def _gap(x, y, held: bool):
 
 
 class AvoidTeacher:
-    def __init__(self, path_m: float = PATH_M, body_m: float = BODY_M, wide_m: float = WIDE_M, replan_m: float = REPLAN_M):
+    def __init__(self, path_m: float = PATH_M, body_m: float = BODY_M, wide_m: float = WIDE_M, replan_m: float = REPLAN_M,
+                 foreign: float = FOREIGN, every: bool = False):
+        """foreign: share of HIT and NEAR for cans without a mark. every: asked() also when such a can is close (step 6.2)."""
+        self.foreign, self.every = float(foreign), bool(every)
         self.path_m, self.body_m, self.wide_m, self.replan_m = float(path_m), float(body_m), float(wide_m), float(replan_m)
         self.reset()
 
     def reset(self) -> None:
-        self._plan = None               # (order, held, known, cans, field, margins)
+        self._plan = None               # (order, held, known, cans, field, margins, things)
+        self.things = np.zeros((0, 3))
         self.plans = 0
 
-    def asked(self, stack) -> bool:
-        """Does a marked can the robot knows of lie so close that the teacher and not the old net should answer?"""
+    def asked(self, stack, things=()) -> bool:
+        """Does a marked can the robot knows of lie so close that the teacher and not the old net should answer? things: (x, y, radius, ..)
+        without a name, on the robot's map; only with every."""
+        if self.every and stack.order is not None:
+            o = stack.order
+            st, more = stack._now[0], np.array([t[:2] for t in things], float).reshape(-1, 2)
+            now = SimpleNamespace(pose_xy_yaw=st.pose_xy_yaw, pose_valid=st.pose_valid, cans_world_xy=np.vstack([st.cans_world_xy, more]),
+                                  can_known=np.append(st.can_known, np.ones(len(more), bool)))
+            stack = SimpleNamespace(order=SimpleNamespace(action=o.action, avoid=tuple(k for k in range(4 + len(more)) if k != stack.rl.tc)),
+                                    rl=stack.rl, _now=(now, stack._now[1]), _target_now=lambda _, real=stack: real._target_now(st))
         return marked_close(stack, self.path_m, self.body_m)
 
-    def costs(self, stack, mask=None) -> np.ndarray:
+    def costs(self, stack, mask=None, things=()) -> np.ndarray:
         out = np.full(RL_ACT_DIM, np.inf, np.float32)
         if stack.order is None or stack.order.action not in ("GRAB", "TRANSPORT"):
             return out
         k = Look(stack)
+        self.things = np.array([t[:3] for t in things], float).reshape(-1, 3)
         acts = [a for a in (HELD if k.held else FREE) if mask is None or mask[a]]
         if not k.answer or not acts:
             return out
@@ -176,22 +190,34 @@ class AvoidTeacher:
             a, b = (k.cans, old[3]) if k.held else (k.cans - k.cans[k.tc], old[3] - old[3][k.tc])
             moved = max((math.hypot(*(a[j] - b[j])) for j in range(4) if j != k.tc and k.known[j] and old[2][j]), default=0.0)
             shift = 0.0 if k.held else math.hypot(*(k.cans[k.tc] - old[3][k.tc]))
-            if (old[2] == k.known).all() and moved <= self.replan_m and shift <= 2 * self.replan_m:
+            if (old[2] == k.known).all() and moved <= self.replan_m and shift <= 2 * self.replan_m and self._same_things(k, old):
                 return old[4], old[5], old[3]
             start = old[4]
         cost, goal, margins = self._terrain(k, stack)
         field = _field(cost, goal, HELD if k.held else FREE, start)
-        self._plan = (k.order, k.held, k.known.copy(), k.cans.copy(), field, margins)
+        self._plan = (k.order, k.held, k.known.copy(), k.cans.copy(), field, margins, self._rel(k, self.things, k.cans[k.tc]))
         self.plans += 1
         return field, margins, self._plan[3]
+
+    @staticmethod
+    def _rel(k: Look, things: np.ndarray, tc) -> np.ndarray:
+        """Like the cans: before the grab it counts where a thing stands to the target can."""
+        return things if k.held else things - (*tc, 0.0)
+
+    def _same_things(self, k: Look, old) -> bool:
+        a, b = self._rel(k, self.things, k.cans[k.tc]), old[6]
+        return len(a) == len(b) and (not len(a) or float(np.abs(a - b).max()) <= self.replan_m)
 
     def _terrain(self, k: Look, stack):
         cost = np.zeros(_X.shape, np.float32)
         for j in range(4):
             if j != k.tc and k.known[j]:
                 d = _gap(*_seen(k.cans[j]), k.held)
-                cost += (1.0 if j in k.order.avoid else FOREIGN) \
+                cost += (1.0 if j in k.order.avoid else self.foreign) \
                     * (np.where(d < 0.005, HIT, 0) + NEAR * np.clip((self.wide_m - d) / (self.wide_m - 0.005), 0, 1))
+        for x, y, radius in self.things:
+            d = _gap(*_seen((x, y)), k.held) - (radius - CAN_R)
+            cost += self.foreign * (np.where(d < 0.005, HIT, 0) + NEAR * np.clip((self.wide_m - d) / (self.wide_m - 0.005), 0, 1))
         if not k.held:
             x, y = _seen(k.cans[k.tc])
             cost += np.where((_gap(x, y, False) < 0.004) & ~((np.abs(y) < 0.022) & (x > 0.10)), 40, 0)
