@@ -457,7 +457,7 @@ def test_finding_without_looking_is_objected_to():
 def test_bringing_and_finding_in_one_order():
     form = [sure("green", "none", "goal_B"), find()]
     r = run_case(BY["c17"], answers(said(form, *bring("green", goal("B")), look()), said([])))
-    assert r["ok"] and r["last_word"].startswith("It is at goal A. I have seen the red can")
+    assert r["ok"] and r["last_word"].startswith("I have brought the green can to goal B. I have seen the red can")
     assert not run_case(BY["c17"], answers(said(form, *bring("green", goal("B"))), said([])))["ok"]
 
 
@@ -482,6 +482,38 @@ def test_what_do_you_see_names_no_can_and_an_old_place_is_not_told():
     assert r["ok"] and "I have seen" not in r["last_word"]
     r = run_case(BY["f05"], answers(said([blue, find("blue")], *bring("blue", goal("A")), look("blue")), said([])))
     assert r["ok"] and "I have seen the blue can at goal A" in r["last_word"]
+
+
+def test_what_the_llm_cannot_know_is_not_told():
+    """Live 2027-01-01: "no can was touched", "all other cans are in their original positions"."""
+    from bench.llm_dry import delivered
+    told = [json.dumps(dict(asked=[sure("red", "blue")], commands=list(bring("red", goal("A"), "<can blue _ _ _>")), say="")),
+            json.dumps(dict(asked=[], commands=[], say="The red can is at goal A, and no can was touched."))]
+    r = run_case(CASES[0], lambda talk: told.pop(0))
+    assert r["last_word"].startswith("I have brought the red can to goal A. I tried to avoid the blue can, but") and "no can" not in r["last_word"]
+    for to, words in ((goal("B"), "to goal B"), ("<left_of near _ <can green _ _ _ _> _>", "next to the green can"),
+                      ("<in _ _ <corner _ _ _ _ <left_of _ _ <goal _ B _ _>>> _>", "into the corner left of goal B"),
+                      ("<between _ _ <can green _ _ _ _> <can blue _ _ _>>", "to its place")):
+        assert delivered(dict(sent=list(bring("red", to)), brought=["red"])) == f"I have brought the red can {words}."
+    again = [*bring("red", goal("A")), *bring("blue", goal("A")), *bring("red", goal("B"))]
+    assert delivered(dict(sent=again, brought=["blue", "red"])) == "I have brought the blue can to goal A. I have brought the red can to goal B."
+    assert delivered(dict(sent=["<RELEASE _ _ _>"], brought=[])) == "" and delivered(dict(sent=["<TRANSPORT _ <in_front_of near _ <goal _ A _ _ _> _> _>"], brought=["red"])).endswith("to goal A.")
+    assert "red can to its place" in delivered(dict(sent=[], brought=["red"]))
+
+
+def test_what_do_you_see_also_tells_what_is_only_on_the_map():
+    """Live 2027-01-01: yellow was on the map from the turn before, and the answer named three cans."""
+    from bench.llm_dry import CANS
+
+    class Blink(DryRobot):
+        def command(self, texts):
+            super().command(texts)
+            self.log = [t for t in self.log if "<can yellow " not in t]
+    c = BY["f03"]
+    plain = run_case(c, answers(said([find("all")], look("_")), said([])))["last_word"]
+    r = run_case(c, answers(said([find("all")], look("_")), said([])), robot=Blink(CANS, fresh=True))
+    assert plain.count("I have seen") == 4 and "On my map" not in plain
+    assert r["last_word"].count("I have seen") == 3 and "On my map the yellow can is " in r["last_word"]
 
 
 def test_the_same_search_is_not_driven_twice():
@@ -541,10 +573,11 @@ def test_nothing_to_avoid_is_no_wish_to_spare_a_can():
 ])
 def test_the_program_tells_what_did_not_work_out(change, told):
     from bench.llm_dry import last_word, not_done
+    done = "I have brought the red can to goal A."
     r = dict(end="finished", sent=list(bring("red", goal("A"))), asked=[sure("red", "none")], brought=["red"], trouble={}, last_failed=None, held=None,
              found=[], note="", now=False)
     r.update(change)
-    assert not_done(r) == told and last_word(r, "Everything is done.") == (told or "Everything is done.")
+    assert not_done(r) == told and last_word(r, "Everything is done.") == (told or (done if r["brought"] else "Everything is done."))
 
 
 def test_asking_for_a_can_that_is_in_the_gripper():

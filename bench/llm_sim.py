@@ -97,7 +97,7 @@ class SimRobot:
         env, s, since, order, carried = self.env, self.env.stack, 0, None, 0
         try:
             while True:
-                if (since + 1 >= STEPS or self.carry and carried >= self.carry) and not s.asks:
+                if (since + 1 >= STEPS and not s.getting_on() or self.carry and carried >= self.carry) and not s.asks:
                     s.give_up()
                 a = env._frame()
                 if s.order is not order:

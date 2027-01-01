@@ -314,6 +314,42 @@ def test_a_run_that_ends_by_itself_ends_the_talk():
     assert out["say"] == "I stopped before the order was finished (the run has ended)."        # not what was said before the start
 
 
+def test_an_order_after_the_end_of_the_run_is_answered_at_once():
+    """Live 2027-01-01: the order came after the waiting time, and the LLM thought for a minute about it."""
+    from bench.llm_live import drive
+    port, runs, talks = free_port(), [], []
+
+    def launch(args):
+        runs.append(Run(port, args[1:-2:2], [dict(index=3, failed=None, episode="ep7")]))
+        return runs[-1]
+
+    def orders():
+        yield "Bring the red can to goal A."
+        runs[0].poll = lambda: 0
+        yield "Now bring it to goal B."
+    left = [json.dumps({"commands": [GRAB, T, RELEASE], "say": "ok"}), json.dumps({"commands": [], "say": "ok"})]
+    a, b = drive(orders(), lambda talk: (talks.append(talk), left.pop(0))[1], launch, port)
+    assert a["end"] == "finished" and len(talks) == 2 and b["end"] == "the run has ended" and b["sent"] == [] and "not started" in b["say"]
+    assert a["episode"] == b["episode"] == "ep7"
+
+
+def test_the_episode_is_named_although_the_first_order_was_stopped():
+    out, _, _ = live([dict(index=0, failed=None, stopped=True, episode="ep8")], [GRAB, T, RELEASE])
+    assert out["end"] == "somebody stopped the robot" and out["episode"] == "ep8"
+
+
+def test_the_time_to_wait_may_be_given_and_commands_may_not():
+    from bench.llm_live import live_call
+    bad = []
+    assert live_call(["x", "--steps", "5"], bad.append)[-2:] == ["--command-wait", "900"]
+    for own in (["--command-wait", "60"], ["--command-wait=60"]):
+        assert live_call(["x", *own], bad.append) == ["x", *own]
+    assert not bad
+    for own in ("--command", "--commands", "--command-port", "--command=<STOP _ _ _>"):
+        live_call(["x", own, "y"], bad.append)
+    assert len(bad) == 4
+
+
 def test_the_last_word_says_what_was_not_watched():
     from bench.llm_live import drive
     order, form = "Bring red to goal A and avoid blue and yellow.", dict(do="bring", can="red", place="goal_A", place_cans=[], not_touch="blue")
@@ -321,7 +357,7 @@ def test_the_last_word_says_what_was_not_watched():
     notes, port = [], free_port()
     out = drive(order, lambda talk: left.pop(0), lambda args: Run(port, args[1:-2:2], [dict(index=3, failed=None)]), port, lambda **k: notes.append(k))[0]
     told, start = (next(n for n, k in enumerate(notes) if key in k) for key in ("tell", "start"))
-    assert told < start and "yellow" in notes[told]["tell"] and out["say"] == f"I avoided all. {notes[told]['tell']} I tried to avoid the blue can, but I cannot tell whether I touched it."
+    assert told < start and "yellow" in notes[told]["tell"] and out["say"] == f"I have brought the red can to goal A. {notes[told]['tell']} I tried to avoid the blue can, but I cannot tell whether I touched it."
     assert all("<can blue _ _ _>>" in c for c in notes[start]["start"][:2])
 
 

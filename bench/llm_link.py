@@ -101,7 +101,11 @@ class LiveRobot(LinkRobot):
 
     def __init__(self, url: str, launch, timeout: float = 900.0, boot: float = 240.0):
         self.url, self.launch, self.timeout, self.boot = url, launch, timeout, boot
-        self.seen, self.start, self.fresh, self.last, self.run = 0, 0, True, None, None
+        self.seen, self.start, self.fresh, self.last, self.run, self.episode = 0, 0, True, None, None, None
+
+    def over(self) -> bool:
+        """It was started and has ended."""
+        return self.run is not None and self.run.poll() is not None
 
     def status(self) -> dict:
         return dict(reports=[], failed=None, held=None, cans=[], done=0) if self.last is None else super().status()
@@ -136,6 +140,7 @@ class LiveRobot(LinkRobot):
                 continue
             if not met:
                 met, t0 = True, time.monotonic()
+            self.episode = s.get("episode") or self.episode
             if s.get("state") == "waiting":
                 if s.get("stopped"):
                     raise RobotGone(GONE[1])

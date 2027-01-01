@@ -371,7 +371,7 @@ def main() -> None:
     if args.command_port:
         from robot.planner.command_link import ORIGIN, CommandLink
         link = CommandLink(args.command_port, args.command_wait)
-        print(f"[live_fsm] Folgebefehle: http://127.0.0.1:{link.port} (/status, /command, /end)", flush=True)
+        print(f"[live_fsm] Folgebefehle: http://127.0.0.1:{link.port} (/status, /command, /resume, /end)", flush=True)
 
     def stop_key() -> None:
         if not args.no_gui:
@@ -482,7 +482,8 @@ def main() -> None:
             if link is not None and link.stop_asked():
                 stack.stop()
             if link is not None and step + 1 == total_steps and not stack.finished:
-                stack.give_up()             # out of steps: ask outside instead of just ending
+                if not stack.getting_on():
+                    stack.give_up()         # out of steps: ask outside instead of just ending
                 total_steps += 5
             prop = stack.decide(pan_deg, cs_live, safety_bits=sb)
             cmd_index.append(stack.i)

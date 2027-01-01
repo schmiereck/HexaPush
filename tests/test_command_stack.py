@@ -275,6 +275,20 @@ def test_believed_walking_past_the_target_is_no_progress():
     assert s.order.action == "TRANSPORT" and 25 < s.no_progress_steps < 40
 
 
+@pytest.mark.parametrize("still, steps", [(0, 200), (12, 200), (0, 260)])
+def test_a_transport_that_comes_nearer_is_not_broken_off_at_once(still, steps):
+    """Live 1798765201: 200 steps were over while the robot walked freely to the goal."""
+    s, cs = CommandStack(SteerNet(), goal_commands(1), Map((0.45, 0.0, 0.0), {0: (0.585, 0.0)}), "planner"), CaptureState(pixel_target_in_pusher=True)
+    while s.order is None or s.order.action != "TRANSPORT":
+        s.step(np.zeros((6, 2)), np.zeros(6), 0.0, cs)
+    s.step(np.zeros((6, 2)), np.zeros(6), 0.0, cs)
+    s.steps, s.no_progress_steps, n = steps, still, 0
+    while not s.asks and n < 50:
+        s.step(np.zeros((6, 2)), np.zeros(6), 0.0, cs)      # stands still: from here on it comes no nearer
+        n += 1
+    assert s.failed == "unreachable" and (8 <= n <= 12 if (still, steps) == (0, 200) else n <= 2)
+
+
 def test_no_progress_steps_stay_low_on_the_way_and_start_anew_with_each_command():
     top = {}
 

@@ -58,6 +58,7 @@ from .rl_push import OBS_V2_DIM, RL_ACT_DIM, RLPushStack, build_obs_v2, legal_ac
 
 STEP_LIMIT = {"GRAB": 160, "TRANSPORT": 200, "RELEASE": 12, "GO": 120, "FACE": 40, "LOOK": 12, "STOP": 1, "ORIENT": 40, "SEARCH": 45}
 NEARER_M = 0.05                 # what counts as nearer for no_progress_steps
+GOING_STEPS, GOING_MORE = 10, 60        # TRANSPORT came nearer within the last 10 steps: up to 60 steps beyond its limit (live 1798765201, t 462)
 LOST_DIST_M = 0.12              # can seen this far beside the pusher centre ...
 LOST_STEPS = 3                  # ... in this many sightings
 SEE_TIMES = 2                   # SEARCH: a can counts as seen after this many pictures, one alone may be something yellow behind the table
@@ -363,6 +364,11 @@ class CommandStack:
         self.self_orients += 1
         self._own = len(own)
 
+    def getting_on(self) -> bool:
+        """A TRANSPORT that is coming nearer to its target right now: not the moment to break it off."""
+        return (self.order is not None and self.order.action == "TRANSPORT" and self.no_progress_steps < GOING_STEPS
+                and self.steps < STEP_LIMIT["TRANSPORT"] + GOING_MORE)
+
     def give_up(self) -> None:
         """The run is out of steps: end the current command, so that the outside is asked."""
         if not self.asks:
@@ -514,7 +520,7 @@ class CommandStack:
         if o.action in ("GRAB", "TRANSPORT") and self._blind[1] - self._blind[0] >= BLIND_TURN_DEG:
             self._blind = [self.wound, self.wound]
             return "not_found" if o.action == "GRAB" else "lost"
-        return "unreachable" if self.steps >= STEP_LIMIT[o.action] else ""
+        return "unreachable" if self.steps >= STEP_LIMIT[o.action] and not self.getting_on() else ""
 
     def _beside(self, st: E3aState) -> bool:
         y = body_thing("gripper", st.pose_xy_yaw).xy[1]

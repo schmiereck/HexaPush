@@ -330,6 +330,26 @@ def not_done(r: dict) -> str:
     return " ".join(out)
 
 
+def delivered(r: dict) -> str:
+    """What was brought where, from the commands the robot has reported as done; "" = nothing was brought. An LLM adds what it cannot
+    know: "no can was touched", "all other cans are in their original positions" (wiki/20 13.57, 13.58)."""
+    to, held = {}, next(iter(r["brought"]), None) if len(r["brought"]) == 1 else None      # TRANSPORT _: the can that is in the gripper
+    for t in r["sent"]:
+        held = _about(parse(t)) if t.startswith(("<GRAB ", "<TRANSPORT <can ")) else held
+        if t.startswith("<TRANSPORT ") and held in r["brought"]:
+            to.pop(held, None)
+            to[held] = parse(t)
+    out = [f"I have brought the {c} can to its place." for c in r["brought"] if c not in to]
+    for can, v in to.items():
+        rel, cls, near = v["target.relation"], v["target.anchor.class"], v["target.distance"] == "near"
+        at = (f"to goal {v['target.anchor.mark']}" if (rel, cls) == ("in_front_of", "goal") and near
+              else f"next to the {v['target.anchor.color']} can" if cls == "can" and v["target.anchor.color"] in CAN_COLORS and near and rel != "between"
+              else f"into the corner {v['target.anchor.place.relation'].replace('_', ' ')} goal {v['target.anchor.place.anchor.mark']}" if (rel, cls) == ("in", "corner")
+              else "to its place")
+        out.append(f"I have brought the {can} can {at}.")
+    return " ".join(out)
+
+
 def last_word(r: dict, say: str) -> str:
     """What the human hears in the end. r: result of converse(). Where the robot was asked for cans, its own answer counts, and what
     did not work out is told by this program."""
@@ -340,7 +360,7 @@ def last_word(r: dict, say: str) -> str:
     told += ["That is only what is in the picture right now."] if told and r["now"] else []
     if told and all(w["do"] == "find" for w in r["asked"]):
         return " ".join(told)
-    return " ".join(x for x in (say, *told, r["note"] if r["sent"] else "", cannot_tell(r["sent"])) if x)
+    return " ".join(x for x in (delivered(r) or say, *told, r["note"] if r["sent"] else "", cannot_tell(r["sent"])) if x)
 
 
 # What to do after FAILED, for every order alike. lost: the can is no longer in the gripper, so TRANSPORT alone cannot go on.
@@ -923,6 +943,14 @@ def _is_look(text: str) -> bool:
     return _is_search(text) or text.startswith(("<IS ", "<SEEN "))
 
 
+def _on_map(r, color: str) -> list[str]:
+    """Where this can is on the map of the robot; empty if it does not know."""
+    try:
+        return [t for t in r.ask(f"<IS <can {color} _ _ _ _> ?>") if not t.startswith("<FAILED ")]
+    except RobotGone:                                       # the next command will notice it
+        return []
+
+
 def converse(r, text: str, ask, tell=lambda note: None, past=(), left_over: bool = False) -> dict:
     """One order of the human, until the LLM says it is finished. past: past_line() of the orders before it in the same session,
     left_over: a can is still in the gripper from an order that failed.
@@ -1014,10 +1042,14 @@ def converse(r, text: str, ask, tell=lambda note: None, past=(), left_over: bool
             looked |= {_about(parse(t))} if t.startswith("<SEARCH ") else set()
         looked |= {_about(parse(q)) for q in questions if not failed}
         found += [t for t in status["reports"] if "<SEEN <can " in t] if drive else []
+        if any(t.startswith("<SEARCH ") and _about(parse(t)) == "all" for t in drive[:done]):          # not in two pictures of this turn, but on the map
+            for c in CAN_COLORS:
+                if c != status["held"] and not any(f"<SEEN <can {c} " in t for t in status["reports"]):
+                    found += _on_map(r, c)
         if failed in ("not_found", "pose_unknown") and drive[done].startswith("<SEARCH "):
             found.append(report("FAILED", failed, fill("predicate", predicate="IS", object__class="can", object__color=parse(drive[done])["object.color"])))
             if failed == "not_found" and (color := _about(parse(drive[done]))) in CAN_COLORS:       # not seen, but the map may know it
-                found += [t for t in r.ask(f"<IS <can {color} _ _ _ _> ?>") if not t.startswith("<FAILED ")]
+                found += _on_map(r, color)
         for c in brought:                                   # what was seen before it was brought is no longer true
             at = max((n for n, t in enumerate(drive[:done]) if t.startswith(f"<GRAB <can {c} ")), default=-1)
             if at >= 0 and not any(t.startswith("<SEARCH ") and _about(parse(t)) in (c, "all") for t in drive[at:done]):

@@ -38,17 +38,32 @@ def drive(orders, ask, launch, port: int, note=lambda **k: None) -> list[dict]:
     try:
         for order in [orders] if isinstance(orders, str) else orders:
             note(order=order)
+            if robot.over():                                # while nobody gave an order: the LLM need not think about this one
+                results.append(dict(end=GONE[0], say=f"I have not started this order: {GONE[0]}.", sent=[], found=[], turns=0, started=True, episode=robot.episode))
+                note(result=results[-1])
+                break
             r = session.order(order)
             results.append(dict(end=r["end"], say=r["say"], sent=r["sent"], found=r["found"], turns=r["turns"], started=robot.run is not None,
-                                episode=(robot.last or {}).get("episode")))
+                                episode=robot.episode))
             note(result=results[-1])
-            if robot.run is not None and robot.run.poll() is not None or r["end"] in GONE:
+            if robot.over() or r["end"] in GONE:
                 break
     finally:
         robot.end()
     if robot.run is not None and hasattr(robot.run, "wait"):
         robot.run.wait()                                # it still writes its episode
     return results
+
+
+WAIT_SEC = 900                  # a human gives the next order; the 300 s of live_fsm were too short (wiki/20 13.57)
+
+
+def live_call(call: list[str], error) -> list[str]:
+    """The call of live_fsm as it was typed, with the time to wait for an order. error(text) is called if it brings commands of its own."""
+    named = [x.split("=")[0] for x in call if x.startswith("--command")]
+    if any(x != "--command-wait" for x in named):
+        error("the commands come from the LLM: leave --command, --commands and --command-port out")
+    return call if named else [*call, "--command-wait", str(WAIT_SEC)]
 
 
 def typed():
@@ -69,8 +84,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=5570)
     ap.add_argument("--out", required=True, help="the whole talk, one JSON per line, added to the file")
     a = ap.parse_args(own)
-    if any(x.startswith("--command") for x in call):
-        ap.error("the commands come from the LLM: leave --command, --commands and --command-port out")
+    call = live_call(call, ap.error)
     with open(a.out, "a", encoding="utf-8") as f:
         def note(**what) -> None:
             print(json.dumps(dict(t=round(time.time(), 1), **what), ensure_ascii=False), file=f, flush=True)
