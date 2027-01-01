@@ -321,6 +321,17 @@ def setup(sim, sc):
 _W = {}
 
 
+def cut(reader, obs) -> np.ndarray:
+    """[3, 48, 48]: the middle of the picture as this encoder was trained on it. Nets with evenly spread cells (u48) cut it from the
+    camera picture obs["rgb"], the others take the crop that is there."""
+    if not getattr(reader, "even", False):
+        return obs["fovea_rgb"]
+    if obs.get("rgb") is None:
+        raise ValueError("this encoder needs the camera picture (rgb), not the crop")
+    from netresearch.hexa_res import fovea
+    return fovea(np.asarray(obs["rgb"]), 48, even=True)
+
+
 def _init(encoder, seed, threads, netresearch, e3a_weights=None, e3a_yaw_var_scale=None, spec="sim_s1_v5",
           rl_weights=None, cip_encoder=None, capture_pixel_gate=0.1, capture_head_votes=2, bearing=None, profile=None):
     import inspect
@@ -753,7 +764,7 @@ class _Stack:
             self.stack.pf.gyro(*self._gyro())
             rd = _W.get("reader")
             if getattr(rd, "Bh", None) is not None:
-                b, _ = rd.bearing(obs["fovea_rgb"][None], obs["periph_rgb"][None],
+                b, _ = rd.bearing(cut(rd, obs)[None], obs["periph_rgb"][None],
                                   np.array([[obs["head_pan_deg"], obs["head_tilt_deg"]]], np.float32))
                 err = _W["bearing_error"] if self.sim.can_in_pusher().any() else 1.0
                 self.stack.pf.bearing(b[0, 4:6] * err, b[0, :4] if "_canb" in self.variant else None)
@@ -848,7 +859,7 @@ def run_episode(job):
             return percept(o)
         from robot.target_memory import with_range
         head = np.array([[o["head_pan_deg"], o["head_tilt_deg"]]], np.float32)
-        P, V, R = reader.rng(o["fovea_rgb"][None], o["periph_rgb"][None], head)
+        P, V, R = reader.rng(cut(reader, o)[None], o["periph_rgb"][None], head)
         return with_range(P[0], R["dist_cls"][0]), V[0]
 
     row = {"family": family, "e": e, "task": sc["task"], "side": sc.get("side", "")}

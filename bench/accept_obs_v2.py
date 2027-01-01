@@ -168,12 +168,12 @@ def run_task(job: tuple, t: dict | None = None, world: list[int] | None = None) 
         grip = [0, 0, 0]                                                    # steps with the target can in the pusher, reported of them, reported without
         for n in range(1, STEPS + 1):
             head = np.array([[obs["head_pan_deg"], obs["head_tilt_deg"]]], np.float32)
+            obs["rgb"] = camera[0]
             if getattr(reader, "Rg", None) is None:
                 pos, vis = reader.percept(obs)
             else:
-                P, V, R = reader.rng(obs["fovea_rgb"][None], obs["periph_rgb"][None], head)
+                P, V, R = reader.rng(B.cut(reader, obs)[None], obs["periph_rgb"][None], head)
                 pos, vis = with_range(P[0], R["dist_cls"][0]), V[0]
-            obs["rgb"] = camera[0]
             if thr is not None:                                             # one threshold per colour, as policy_server and live_fsm
                 cip.cip_thr = float(thr[s.expert.tc])
             inside = bool(sim.can_in_pusher()[tc])

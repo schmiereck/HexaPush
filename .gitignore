@@ -28,3 +28,4 @@ data/raw/
 # Build/experiment exports stay local (FSM tables, C99, genomes, certificates)
 exports/*
 !exports/.gitkeep
+data/map_replay_cache/
