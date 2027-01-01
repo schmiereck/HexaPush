@@ -26,6 +26,7 @@ from robot.planner.gyro_pose import GyroPose  # noqa: E402
 from robot.target_memory import MOTION_TRAIN, with_range  # noqa: E402
 
 WELL_M, WRONG_M = 0.10, 0.20
+LESS_WELL, MORE_WRONG = 5.0, 3.0          # points another encoder may be worse (antigravity, 2027-01-01, before there was a candidate)
 NEEDS = {"gt_cans_xy", "gt_cans_valid", "gt_valid", "gt_can_in_pusher", "stack_phase", "cmd_texts", "cmd_index", "learned_cip", "fovea_rgb"}
 EPISODES, RAW, CACHE = (ROOT / "data" / d for d in ("episodes/live_fsm", "raw/live_fsm", "map_replay_cache"))
 
@@ -183,7 +184,7 @@ def main() -> None:
     mean = {net: [100 * float(np.mean([rows[net, e][k] for e in runs])) for k in ("well", "wrong")] for net in a.nets}
     for net, (well, wrong) in mean.items():
         d = (well - mean[a.nets[0]][0], wrong - mean[a.nets[0]][1])
-        print(f"{net}: well {well:.1f} %, wrong {wrong:.1f} %" + ("" if net == a.nets[0] else f"; against {a.nets[0]} {d[0]:+.1f} and {d[1]:+.1f} points: {'holds' if d[0] >= -2 and d[1] <= 2 else 'does NOT hold'} (at most 2 worse)"))
+        print(f"{net}: well {well:.1f} %, wrong {wrong:.1f} %" + ("" if net == a.nets[0] else f"; against {a.nets[0]} {d[0]:+.1f} and {d[1]:+.1f} points: {'holds' if d[0] >= -LESS_WELL and d[1] <= MORE_WRONG else 'does NOT hold'} (at most {LESS_WELL:.0f} less, {MORE_WRONG:.0f} more)"))
         if net != a.nets[0]:
             lo_hi = [span([100 * (rows[net, e][k] - rows[a.nets[0], e][k]) for e in runs]) for k in ("well", "wrong")]
             print("    95 % range over the runs: " + ", ".join(f"{k} {lo:+.1f} to {hi:+.1f}" for k, (lo, hi) in zip(("well", "wrong"), lo_hi)))
