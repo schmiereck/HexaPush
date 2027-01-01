@@ -65,6 +65,7 @@ class MapSnapshot:
     no_progress: int = 0
     gt_pose: tuple[float, float, float] | None = None
     gt_cans_xy: np.ndarray | None = None
+    extra_objects: tuple[tuple[float, float, float], ...] = ()      # x, y, radius (m) from the open map (robot/planner/open_map.py)
 
 
 def snapshot_from_stack(
@@ -350,6 +351,13 @@ def render_map(
     # Axis labels (placed inside the table corners so they never clip in compact heights)
     draw.text((tx0 + 6, ty0 + 3), "+y" if not flip_180 else "-y", fill=(135, 130, 120), font=f_small)
     draw.text((tx0 + 6, ty1 - 15), "-y" if not flip_180 else "+y", fill=(135, 130, 120), font=f_small)
+
+    # -- Things of the open map, faint and under everything the robot works with ------------------------------------------
+    for ex, ey, er in snap.extra_objects:
+        if not (math.isfinite(ex) and math.isfinite(ey) and math.isfinite(er)):
+            continue
+        ep, r_px = to_px(ex, ey), max(5.0, er * scale)
+        draw.ellipse((ep[0] - r_px, ep[1] - r_px, ep[0] + r_px, ep[1] + r_px), fill=(128, 90, 170, 50), outline=(128, 90, 170, 130), width=1)
 
     # -- Goals A (-0.75) and B (+0.75) --------------------------------------------------------------------------------
     for gx, label, col in ((-TABLE_X, "A", (42, 148, 175)), (TABLE_X, "B", (46, 158, 118))):

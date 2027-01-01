@@ -200,6 +200,9 @@ class Randomization:
                                          # kippt um. Von selbst kippt hier keine; live 3 bekannte Faelle, alle genau so, in
                                          # 1105 solchen Schritten (Untergrenze, 516 Laeufe bis 2026-12-27). 0 = aus
                                          # Eines von beiden > 0 gibt allen Dosen Rollwiderstand (CAN_ROLL_M)
+    foreign: tuple[int, int] = (0, 0)    # unknown things on the table (can without a sticker, block, cup), from .. to. Own random
+                                         # stream, the scene around them stays the same; (0, 0) = none. Unlike the distractors
+                                         # bench.sim_obstacle.setup() leaves them on the table (ProveNet wiki/20 14.2)
     friction: tuple[float, float] = (0.25, 0.7)
     can_mass: tuple[float, float] = (0.04, 0.20)
     slip: tuple[float, float] = (0.80, 1.10)          # Schlupffaktor je Episode
@@ -707,6 +710,42 @@ def build_scene(rng: np.random.Generator, cfg: SimConfig):
     return _walls_as_body(xml), {}, start
 
 
+FOREIGN_KINDS = ("can", "block", "cup")
+
+
+def _foreign(rng, n: tuple[int, int]) -> list[dict]:
+    """Randomization.foreign: what the unknown things are; radius: of the circle around them on the table (m)."""
+    out = []
+    for _ in range(int(rng.integers(n[0], n[1] + 1))):
+        kind = FOREIGN_KINDS[int(rng.integers(len(FOREIGN_KINDS)))]
+        half = None
+        if kind == "can":                                # as large as ours, tin, white or brown
+            r, h, colors = CAN_R * rng.uniform(0.85, 1.1), rng.uniform(0.07, 0.12), EXTRA_CAN_RGB_NO_GAME
+        elif kind == "cup":
+            r, h, colors = rng.uniform(0.035, 0.045), rng.uniform(0.08, 0.11), DEVICE_RGB
+        else:
+            half = rng.uniform(0.02, 0.045, 2)
+            r, h, colors = float(np.hypot(*half)), rng.uniform(0.04, 0.10), WOOD_RGB + DEVICE_RGB
+        rgb = tuple(np.clip(np.array(colors[int(rng.integers(len(colors)))]) + rng.normal(0, 0.03, 3), 0, 1))
+        out.append(dict(kind=kind, radius=float(r), height=float(h), half=half, rgb=rgb, mass=rng.uniform(0.04, 0.25)))
+    return out
+
+
+def _foreign_xml(k: int, f: dict) -> str:
+    r, h = f["radius"], f["height"]
+    rgba = " ".join(f"{c:.3f}" for c in f["rgb"]) + " 1"
+    look = 'contype="0" conaffinity="0" mass="0"'
+    solid = f'mass="{f["mass"]:.3f}" rgba="{rgba}" friction="0.5 0.005 0.0001"'
+    if f["kind"] == "block":
+        geoms = f'<geom type="box" size="{f["half"][0]:.4f} {f["half"][1]:.4f} {h / 2:.4f}" {solid}/>'
+    else:
+        geoms = f'<geom type="cylinder" size="{r:.4f} {h / 2:.4f}" {solid}/>'
+    if f["kind"] == "cup":                               # dark inside, and a handle
+        geoms += (f'<geom type="cylinder" size="{r - 0.004:.4f} 0.0005" pos="0 0 {h / 2:.4f}" rgba="0.1 0.08 0.06 1" {look}/>'
+                  f'<geom type="box" size="0.012 0.004 {h / 4:.4f}" pos="{r + 0.01:.4f} 0 0" rgba="{rgba}" {look}/>')
+    return f'  <body name="foreign_{k}" pos="{3 + 0.3 * k:.1f} 2.5 -0.7"><freejoint/>{geoms}</body>\n'
+
+
 def _walls_as_body(xml: str) -> str:
     """Banden und Tortafeln in einen statischen Koerper verschieben, damit nur der Tischkontakt des Rumpfs ausgeschlossen ist."""
     out, walls, i = [], [], None
@@ -737,6 +776,8 @@ class HexaPushSim:
         self.cam_rng = np.random.default_rng([seed, 7919])     # eigener Strom fuer camera_look (Dynamik bleibt gleich)
         self.v7_rng = np.random.default_rng([seed, 104729])    # eigener Strom fuer v7-Kinematik (gleiche Start-Szenen wie v6)
         self.lie_rng = np.random.default_rng([seed, 15485863])  # eigener Strom fuer can_lying_p, can_topple_p
+        self.foreign_rng = np.random.default_rng([seed, 32452843])      # own stream for foreign
+        self.foreign: list[dict] = []
         self._last_a = 0
         self.renderer = None
         self.model = None
@@ -744,6 +785,10 @@ class HexaPushSim:
     # ---------------------------------------------------------------- Aufbau
     def reset(self, task_id: int | None = None) -> dict:
         xml, assets, start = build_scene(self.rng, self.cfg)
+        self.foreign = _foreign(self.foreign_rng, self.cfg.rand.foreign) if self.cfg.rand.foreign[1] > 0 else []
+        if self.foreign:
+            at = xml.index('  <body name="base"')
+            xml = xml[:at] + "".join(_foreign_xml(k, f) for k, f in enumerate(self.foreign)) + xml[at:]
         self.model = mujoco.MjModel.from_xml_string(xml, assets)
         # Nahe Clipping-Ebene auf 5 mm (Standard 1 % der Modellausdehnung waere hier ~11 cm und schnitte
         # Dosen im Schieber und die Drahtbuegel weg)
@@ -768,6 +813,7 @@ class HexaPushSim:
                 m.geom_condim[k] = 6                      # only then MuJoCo looks at the rolling friction
                 m.geom_friction[k][2] = CAN_ROLL_M
             self.lay_cans()
+        self.place_foreign()
         mujoco.mj_forward(m, self.data)
         for _ in range(100):                         # Dosen setzen sich
             mujoco.mj_step(m, self.data)
@@ -836,6 +882,28 @@ class HexaPushSim:
             q[a + 2] = CAN_R + 0.001
             up, turn, roll = (_axis_quat(ax, d) for ax, d in (((0, 1, 0), 90.0), ((0, 0, 1), math.degrees(yaw)), ((0, 0, 1), math.degrees(spin))))
             q[a + 3:a + 7] = _quat_mul(_quat_mul(turn, up), roll)
+
+    def place_foreign(self) -> None:
+        """foreign: put the unknown things where the table is free now: not in the robot or a can it holds, not in front of a goal."""
+        q, v = self.data.qpos, self.foreign_rng
+        taken = [(*self.robot_pose()[:2], 0.20)] + [(*xy, 0.07) for xy in self.cans_xyz()[:, :2]] if self.foreign else []
+        for k, f in enumerate(self.foreign):
+            a = self._foreign_adr(k)
+            q[a:a + 3], yaw = (3 + 0.3 * k, 2.5, -0.7), v.uniform(-math.pi, math.pi)
+            try:
+                x, y = _free(v, taken, f["radius"])
+            except RuntimeError:                         # no room left: it stays away
+                continue
+            q[a:a + 7] = (x, y, f["height"] / 2, math.cos(yaw / 2), 0, 0, math.sin(yaw / 2))
+
+    def _foreign_adr(self, k: int) -> int:
+        return self.model.joint(self.model.body(f"foreign_{k}").jntadr[0]).qposadr[0]
+
+    def foreign_things(self) -> list[dict]:
+        """The unknown things on the table: kind, xy, radius, height, rgb."""
+        at = [self.data.qpos[self._foreign_adr(k):][:3] for k in range(len(self.foreign))]
+        return [dict(kind=f["kind"], xy=p[:2].copy(), radius=f["radius"], height=f["height"], rgb=f["rgb"])
+                for f, p in zip(self.foreign, at) if p[2] > -0.05]
 
     def _free_wires(self) -> None:
         """A can that lies across does not fit between the stiff wires here and would stay at their tips, 20 cm ahead. Live it

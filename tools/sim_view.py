@@ -60,6 +60,7 @@ def make_sim(
     scene_look: bool = True,
     real_look: bool = False,
     env_preset: str = "random",
+    foreign: int = 0,
 ) -> tuple[HexaPushSim, dict]:
     """Create a HexaPushSim instance with realistic defaults (opt-in `sim_s1_v7`)."""
     R = Randomization(
@@ -74,6 +75,7 @@ def make_sim(
         yellow_corner_p=0.8 if (scene_look or real_look) else 0.0,
         env_preset=env_preset,
         camera_look=real_look,
+        foreign=(foreign, foreign),
     )
     sim = HexaPushSim(SimConfig(rand=R, max_steps=10_000, spec=spec), seed=seed)
     obs = sim.reset(task)
@@ -131,7 +133,7 @@ def native(a: argparse.Namespace) -> None:
     """Open MuJoCo's native 3D viewer on the exact same scene/spec."""
     import mujoco.viewer
 
-    sim, _ = make_sim(a.seed, a.task, a.spec, a.can_look, a.scene_look, a.real_look, a.env_preset)
+    sim, _ = make_sim(a.seed, a.task, a.spec, a.can_look, a.scene_look, a.real_look, a.env_preset, a.foreign)
     mujoco.viewer.launch(sim.model, sim.data)
 
 
@@ -315,9 +317,16 @@ class SimViewApp:
             self.scene_look.get(),
             self.real_look.get(),
             self.env_preset.get(),
+            self.a.foreign,
         )
         self.ov_r = mujoco.Renderer(self.sim.model, OV_H, OV_W)
         self.planner = make_planner_stack(self.sim, self.expert_kind.get())
+        self.oracle = self.open_map = None
+        if self.a.foreign:                               # the second map, drawn faintly; the planner does not read it
+            from robot.planner.open_map import OpenMap
+            from sim.frame_oracle import OracleError, SimOracle
+
+            self.oracle, self.open_map = SimOracle(self.sim, self.seed.get(), OracleError.some()), OpenMap()
         self.last = "reset"
         self.last_delta = (0.0, 0.0, 0.0)
         self.last_planner_info = f"Experte={self.expert_kind.get()} bereit"
@@ -400,6 +409,8 @@ class SimViewApp:
                 pixel_any_in_pusher=bool(cip.any()),
             )
             prop = self.planner.step(pos, vis, float(self.obs["head_pan_deg"]), cs, float(self.obs["head_tilt_deg"]))
+            if self.open_map is not None:
+                self.open_map.update(self.oracle.look(), self.planner.pf.pose, *self.oracle.head())
             act = apply_safety_shield_v1(prop, int(self.obs["safety_bits"]))
             done, reason = self._run_step(act)
             self.planner.executed(act, 1.0)
@@ -492,6 +503,8 @@ class SimViewApp:
         gt_cans = self.sim.cans_xyz()[:, :2] if self.show_gt_map.get() else None
         pan = float(self.obs["head_pan_deg"]) if hasattr(self, "obs") and self.obs is not None else 0.0
         snap = snapshot_from_stack(self.planner, head_pan_deg=pan, gt_pose=gt_pose, gt_cans_xy=gt_cans)
+        if self.open_map is not None:
+            snap.extra_objects = self.open_map.circles()
         self.map_img = render_map(snap, width=OV_W, height=300)
         self.map_tk = self.ImageTk.PhotoImage(self.Image.fromarray(self.map_img))
         self.map_lbl.configure(image=self.map_tk)
@@ -547,6 +560,7 @@ def main() -> None:
     ap.add_argument("--can-look", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--scene-look", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--real-look", action="store_true", help="Musterwaende, Moebel, Fremddosen, Kamera-Unschaerfe/JPEG")
+    ap.add_argument("--foreign", type=int, default=0, choices=range(4), help="unbekannte Dinge auf dem Tisch (Dose ohne Sticker, Klotz, Tasse) und die offene Karte")
     ap.add_argument("--no-animate", action="store_true", help="Schritt direkt ohne 1-s-Zwischenbilder ausfuehren")
     ap.add_argument("--native", action="store_true", help="nur MuJoCos eigener 3D-Viewer")
     a = ap.parse_args()

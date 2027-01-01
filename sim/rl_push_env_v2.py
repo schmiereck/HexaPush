@@ -188,7 +188,7 @@ class RLPushEnvV2:
     def __init__(self, noise: PerceptNoise | str | Path | dict, net=None, tasks: dict | str | None = None, profile: str = "robot_v3",
                  carrying_scale: tuple[float, float] | None = (0.65, 1.05), gyro_p: float = 0.7, slip_p: float = 0.7,
                  lying_p: float = 0.08, max_steps: int = 400, reward: RewardParamsV2 | None = None, stack_cls=CommandStack,
-                 lost_alarm: str | None = None):
+                 lost_alarm: str | None = None, foreign: tuple[int, int] = (0, 0)):
         mix = _mix(noise)
         self.noises, p = [n for n, _ in mix], np.array([s for _, s in mix], float)
         self.noise_p = p / p.sum()
@@ -205,6 +205,7 @@ class RLPushEnvV2:
         if carrying_scale is not None:
             self.stack_args["goal_bearing_carrying"] = 1.0
         self.gyro_p, self.slip_p, self.lying_p, self.max_steps = float(gyro_p), float(slip_p), float(lying_p), int(max_steps)
+        self.foreign = foreign                                  # unknown things on the table, see Randomization
         self.rp, self.stack_cls = reward or RewardParamsV2(), stack_cls
         self.rng = np.random.default_rng(0)
         self.sim: HexaPushSim | None = None
@@ -232,7 +233,8 @@ class RLPushEnvV2:
         self.scene, self.tc, self.tg = sc, sc["task"] // 2, sc["task"] % 2
         self.slip = bool(rng.random() < self.slip_p) if slip is None else bool(slip)
         lying = rng.random() < self.lying_p
-        rand = Randomization(contact_slip=self.slip, rail_live=True, can_lying_p=0.4 if lying else 0.0, can_topple_p=0.05 if lying else 0.0)
+        rand = Randomization(contact_slip=self.slip, rail_live=True, can_lying_p=0.4 if lying else 0.0, can_topple_p=0.05 if lying else 0.0,
+                             foreign=self.foreign)
         self.close()
         self.sim = HexaPushSim(SimConfig(max_steps=10 ** 6, spec="sim_s1_v7", rand=rand, render=False, motion=MOTION_LIVE),
                                seed=int(rng.integers(0, 2 ** 31 - 1)))

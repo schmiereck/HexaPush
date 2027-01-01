@@ -310,6 +310,7 @@ def setup(sim, sc):
     d.qvel[:] = 0
     sim.set_robot_pose(*sc["robot"])
     sim.lay_cans()                                     # can_lying_p; the scene itself has all cans standing
+    sim.place_foreign()                                # foreign: unknown things between them; none in the scene itself
     for _ in range(50):
         mujoco.mj_step(m, d)
     obs, _, _ = sim.step(STOP)
