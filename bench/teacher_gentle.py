@@ -30,6 +30,23 @@ GOAL = "<TRANSPORT _ <in_front_of near _ <goal _ "
 _W: dict = {}
 
 
+def once_more(env, seed: int, rep: int) -> None:
+    """The next reset() gives the same scene, robot, slip, gyro and goal bearing scale, but every error on the way is drawn anew."""
+    start = env._until_asked
+
+    def until_asked():
+        env._until_asked = start                    # only the first call, from reset(): nothing has moved yet
+        new = np.random.default_rng([seed, rep])
+        env.rng, i = new, env.noise_i
+        env.percept = env.noises[i].episode(new, env.captures[i], env.percept.scale)
+        for name in ("rng", "cam_rng", "v7_rng", "lie_rng"):
+            setattr(env.sim, name, np.random.default_rng(int(new.integers(2 ** 31))))
+        if env._oracle is not None:
+            env._oracle.rng = np.random.default_rng(int(new.integers(2 ** 31)))
+        return start()
+    env._until_asked = until_asked
+
+
 def _start(net: str, noise: str) -> None:
     import sim.rl_push_env_v2 as V
     from robot.planner.rl_push import load_rl_checkpoint
@@ -53,14 +70,17 @@ def run(job) -> dict:
     from robot.language.geometry import body_thing
     from robot.planner.avoid_net import MAX_STEPS, STUCK_STEPS
     from sim.avoid_teacher import AvoidTeacher
-    kind, i, arm = job
+    kind, i, arm, rep = (*job, 0)[:4]                # rep: the same scene once more with new errors
     share, _, how = arm.partition("/")
     teacher = None if arm == "net" else AvoidTeacher(foreign=float(share), every=True, **(CLOSE if "close" in how else {}))
     command, used, over = None, 0, False            # short: of the running command
     env = _W["env"](_W["noise"], profile="robot_v5", tasks={{"plain": "avoid", "things": "goal"}.get(kind, kind): 1.0}, lying_p=0.0,
                     **(dict(foreign=(1, 3), see_things=True) if kind == "things" else {}))
     try:
-        obs, info = env.reset(SEED + 10_000 * KINDS.index(kind) + i)
+        seed = SEED + 10_000 * KINDS.index(kind) + i
+        if rep:
+            once_more(env, seed, rep)
+        obs, info = env.reset(seed)
         asked = 0
         while not env.done:
             a, mask = None, info["legal_mask"]
@@ -78,7 +98,7 @@ def run(job) -> dict:
                 if np.isfinite(c).any():
                     a, asked = int(np.argmin(c)), asked + 1
             obs, _, _, info = env.step(_W["net"].act_greedy(obs, mask) if a is None else a)
-        return dict(kind=kind, i=i, arm=arm, true=info["true"], reason=info["reason"], steps=info["steps"], asked=asked, net_steps=info["net_steps"],
+        return dict(kind=kind, i=i, arm=arm, **(dict(rep=rep) if rep else {}), true=info["true"], reason=info["reason"], steps=info["steps"], asked=asked, net_steps=info["net_steps"],
                     gyro=info["gyro"], pose_cm=info["pose_err_cm"], cans_cm=info["foreign_moved_cm"], things_cm=info.get("things_moved_cm", 0.0), beside=info.get("beside", info["true"]),
                     wrong=info["wrong_capture"], captured=info["captured"])
     finally:
