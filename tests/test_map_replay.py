@@ -80,3 +80,10 @@ def test_factor_of_the_run_belongs_to_its_own_bearing_head(monkeypatch, tmp_path
     for net in ("v18c@1+b1@0", "new@0+bnew@0", "new@0+bnew@0*1.1"):
         M.one((net, str(tmp_path / "live_fsm_live_task0_1798607450.npz")))
     assert got == ["v18c@1+b1@0", None, "new@0+bnew@0", 1.0, "new@0+bnew@0", 1.1]
+
+
+def test_span_over_the_runs():
+    from tools.map_replay import span
+    assert span([3.0] * 8) == (3.0, 3.0)
+    lo, hi = span([-10.0, 0.0, 10.0, 0.0])
+    assert -10 <= lo < 0 < hi <= 10

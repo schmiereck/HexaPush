@@ -133,6 +133,13 @@ def score(z, r: dict) -> dict:
                 live_cm=100 * float(np.median(np.linalg.norm(r["pose"][:, :2] - z["stack_pose_xy_yaw"][:n, :2], axis=-1))))
 
 
+def span(d, n: int = 20000) -> tuple[float, float]:
+    """95 % range of the mean of d (one number per run), runs drawn anew."""
+    d = np.asarray(d, float)
+    m = d[np.random.default_rng(0).integers(0, len(d), (n, len(d)))].mean(1)
+    return float(np.percentile(m, 2.5)), float(np.percentile(m, 97.5))
+
+
 def one(job) -> tuple:
     net, f = job
     eyes, _, factor = net.partition("*")
@@ -177,6 +184,9 @@ def main() -> None:
     for net, (well, wrong) in mean.items():
         d = (well - mean[a.nets[0]][0], wrong - mean[a.nets[0]][1])
         print(f"{net}: well {well:.1f} %, wrong {wrong:.1f} %" + ("" if net == a.nets[0] else f"; against {a.nets[0]} {d[0]:+.1f} and {d[1]:+.1f} points: {'holds' if d[0] >= -2 and d[1] <= 2 else 'does NOT hold'} (at most 2 worse)"))
+        if net != a.nets[0]:
+            lo_hi = [span([100 * (rows[net, e][k] - rows[a.nets[0], e][k]) for e in runs]) for k in ("well", "wrong")]
+            print("    95 % range over the runs: " + ", ".join(f"{k} {lo:+.1f} to {hi:+.1f}" for k, (lo, hi) in zip(("well", "wrong"), lo_hi)))
 
 
 if __name__ == "__main__":
