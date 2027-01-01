@@ -22,11 +22,15 @@ import bench.teacher_gentle as T
 
 KINDS, GAITS, SEED = ("goal", "second", "hidden"), {"normal": {}, "spread": dict(gait=(0.75, 1.10), gait_yaw=(-2.0, 2.0))}, 1_621_000_000
 _N: dict = {}
+_PLACES: dict = {}
 
 
 def _start(nets: dict, noise: str) -> None:
     from robot.planner.rl_push import load_rl_checkpoint
     from robot.profile import live_defaults
+    for k, p in nets.items():
+        p, _, n = p.partition("@")
+        nets[k], _PLACES[k] = p, int(n or 0)
     paths = {k: live_defaults("robot_v5")["rl_weights"] if p == "today" else p for k, p in nets.items()}
     T._start(next(iter(paths.values())), noise)
     _N.update({k: load_rl_checkpoint(p)[0] for k, p in paths.items()})
@@ -35,6 +39,7 @@ def _start(nets: dict, noise: str) -> None:
 def run(job) -> dict:
     kind, gait, i, name = job
     env = T._W["env"](T._W["noise"], net=_N[name], profile="robot_v5", tasks={kind: 1.0}, lying_p=0.0, gyro_p=float(i % 2 == 0), **GAITS[gait])
+    env.stack_args["search_places"] = _PLACES.get(name, 0)
     try:
         env.reset(SEED + 100_000 * KINDS.index(kind) + i)
         move, seen = env._move, [False]
@@ -46,7 +51,7 @@ def run(job) -> dict:
         env._until_asked()
         v = env.info()
         return dict(kind=kind, gait=gait, i=i, net=name, true=v["true"], beside=v.get("beside", v["true"]), reason=v["reason"], steps=v["steps"],
-                    gyro=v["gyro"], on_map=seen[0], moved_cm=v["foreign_moved_cm"], captured=v["captured"], pose_cm=v["pose_err_cm"])
+                    gyro=v["gyro"], on_map=seen[0], places=len(env.stack.place_log), moved_cm=v["foreign_moved_cm"], captured=v["captured"], pose_cm=v["pose_err_cm"])
     finally:
         env.close()
 
@@ -72,7 +77,7 @@ def report(file: str) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--nets", required=True, help="name=file,name=file; 'today' = the net of robot_v5")
+    ap.add_argument("--nets", required=True, help="name=file,name=file; 'today' = the net of robot_v5; @2 behind it: search_places=2")
     ap.add_argument("--first", type=int, default=0)
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--kinds", default=",".join(KINDS))
