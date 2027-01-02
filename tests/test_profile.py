@@ -58,6 +58,12 @@ def test_robot_v5_is_robot_v4_with_a_second_push_net():
     assert {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)} == {"name", "about", "live"}
 
 
+def test_robot_v6_is_robot_v5_with_another_push_net():
+    a, b = load("robot_v5"), load("robot_v6")
+    assert {k: v for k, v in b["live"].items() if a["live"].get(k) != v} == {"rl_weights": "rl/o2m_t2r2_s35.npz"} and a["live"].keys() == b["live"].keys()
+    assert {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)} == {"name", "about", "live"}
+
+
 def test_thresholds_per_colour():
     per_colour = {"ok": True, "thr": 0.893, "thr_color": [0.817, 0.747, 0.893, 0.883]}
     assert head_thresholds(per_colour) == pytest.approx([0.817, 0.747, 0.893, 0.883])
