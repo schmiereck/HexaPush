@@ -73,7 +73,7 @@ Example, where is the red can:
 Example, which cans are there:
 {"asked": [{"do": "find", "can": "all", "place": "none", "place_cans": [], "not_touch": "none"}], "commands": ["<SEARCH <can _ _ _ _ _> _ _>"], "say": ""}
 If the robot reports FAILED:
-not_found      the can or place is not known: ORIENT, then again
+not_found      the can is not seen from here, it may stand behind another one: GO beside another can the robot knows, then again. Knows it none: ORIENT, then again
 lost           the can slipped out of the gripper: GRAB it again, then go on
 pose_unknown   the robot does not know where it is: ORIENT, then go on; the can stays in the gripper
 unreachable    did not get there: send the command again
@@ -205,15 +205,16 @@ def invented_goal(text: str, past, wanted: list[dict]) -> bool:
     return any(w.get("place") in ("goal_A", "goal_B") for w in wanted) and not (_SAID.search(said) or _SAID_ANY.search(said))
 
 
-def tidy(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str] = frozenset()) -> list[str]:
+def tidy(wanted: list[dict], cmds: list[str], held: str | None, brought: set[str] = frozenset(), look: bool = False) -> list[str]:
     """Without what a small LLM likes to send too much (wiki/20 13.38), only if cans are to be brought and nothing else: a GO right
     before a GRAB (GRAB walks by itself), and with a can in the gripper everything before its TRANSPORT (an ORIENT in front stays), but
-    only if that is about this can or about cans the robot has already brought. A can still to be fetched is never skipped."""
+    only if that is about this can or about cans the robot has already brought. A can still to be fetched is never skipped.
+    look: the last GRAB ended with not_found, now the first GO is wanted: to look from there."""
     if not wanted or any(w["do"] != "bring" for w in wanted):
         return cmds
     out: list[str] = []
-    for t in reversed(cmds):
-        if not (t.startswith("<GO ") and out and out[0].startswith("<GRAB ")):
+    for n, t in reversed(list(enumerate(cmds))):
+        if look and n == 0 or not (t.startswith("<GO ") and out and out[0].startswith("<GRAB ")):
             out.insert(0, t)
     now, before = held, set()                                # can in the gripper while the list runs, cans named so far
     for n, t in enumerate(out):
@@ -383,7 +384,10 @@ def last_word(r: dict, say: str) -> str:
 
 
 # What to do after FAILED, for every order alike. lost: the can is no longer in the gripper, so TRANSPORT alone cannot go on.
-NEXT = {"not_found": "Not finished: ORIENT, then send this command and the rest again.",
+# not_found: the human's "look behind the cupboard". Where to look is said here, going there and looking is done by the robot (wiki/20 14.9);
+# with pictures 62 % of hidden cans came to the goal this way, 20 % with turning on the spot (80 scenes, wiki/20 14.11).
+NEXT = {"not_found": "Not finished: the can may stand behind another one. GO beside another can the robot knows, next time beside a different one, then send this command and the rest again.",
+        "nothing_known": "Not finished: ORIENT, then send this command and the rest again.",
         "lost": "Not finished: the can slipped out. GRAB it again, then TRANSPORT and RELEASE.",
         "pose_unknown": "Not finished: ORIENT, then send this command and the rest again.",
         "unreachable": "Not finished: send this command and the rest again.",
@@ -405,6 +409,10 @@ def in_short(sent: list[str], status: dict, left_over: bool = False) -> str:
             why = "lost"                                    # it slipped out unnoticed, e.g. while turning for ORIENT
         if why in ("not_found", "pose_unknown") and status["held"]:
             why = "lost_with_can"
+        if why == "not_found":
+            me = re.match(r"<GRAB <can [a-z]+ ", sent[done])
+            if not me or isinstance(status["cans"], str) or all(t.startswith("<IS " + me[0][6:]) for t in status["cans"]):
+                why = "nothing_known"                       # no other can to look from
         out += [NEXT[why]] if why in NEXT else []
     elif sent:
         out.append(f"All {len(sent)} commands are done." + (" But the can is not set down yet, so you are not finished." if status["held"]
@@ -1023,7 +1031,8 @@ def converse(r, text: str, ask, tell=lambda note: None, past=(), left_over: bool
                 raise ValueError
             before = r.status()["held"]
             asked = a.get("asked") or asked                 # not there: commands from a script; empty in the end: the order still holds
-            short = tidy(asked, no_search(cmds, before), before, brought)
+            look = bool(fails) and fails[-1][1] == "not_found" and fails[-1][0].startswith("<GRAB ")
+            short = tidy(asked, no_search(cmds, before), before, brought, look)
             if short != cmds:                               # the talk has to say what really was carried out
                 a["commands"] = cmds = short
                 talk[-1]["content"], tidied = json.dumps(a, ensure_ascii=False), tidied + 1

@@ -105,9 +105,10 @@ def test_done_counts_only_the_last_command_list_and_hides_what_the_robot_repaire
     link.close()
 
 
-def ask_after(ask, sent, failed, done, held=None):
+def ask_after(ask, sent, failed, done, held=None, cans=()):
     """What the reference sends after this answer of the robot."""
-    text = in_short(sent, dict(reports=[], failed=failed, held=held, cans=[], done=done))
+    status = dict(reports=[], failed=failed, held=held, cans=list(cans), done=done)
+    text = f"Robot: {json.dumps(status)}\n{in_short(sent, status)}"
     return json.loads(ask([{"role": "system", "content": ""}] + [{"role": "user", "content": text}] * 3))["commands"]
 
 
@@ -116,7 +117,10 @@ def test_reference_follows_the_advice():
     first = json.loads(ask([{}, {"content": "Human: ..."}]))["commands"]
     assert first == [GRAB, T, RELEASE]
     assert ask_after(ask, first, "lost", 1) == first                         # grab again, then the rest
-    assert ask_after(ask, first, "not_found", 0) == [ORIENT] + first
+    assert ask_after(ask, first, "not_found", 0) == [ORIENT] + first          # it knows of no can
+    known = ["<IS <can green _ _ _ _> <in _ _ <field _ _ middle _ _> _>>", "<IS <can blue _ _ _ _> <in _ _ <field _ _ middle _ _> _>>"]
+    for c in ("green", "blue"):                                              # look from beside one can, then from beside the other
+        assert ask_after(ask, first, "not_found", 0, cans=known) == [f"<GO _ <beside near _ <can {c} _ _ _ _> _> _>", *first]
     assert ask_after(ask, first, "unreachable", 1, held="red") == [T, RELEASE]
     assert ask_after(ask, [ORIENT, T, RELEASE], "precondition", 1) == first  # slipped out while turning, GRAB was not in the last list
     assert ask_after(ask, first, "ambiguous", 1) == []
@@ -196,6 +200,8 @@ def stands(failed, done, held=None):
     (stands("precondition", 1), [GRAB, T, RELEASE], True),
     (stands("not_found", 0), [ORIENT, GRAB, T, RELEASE], True),
     (stands("not_found", 0), [GRAB, T, RELEASE], False),
+    (stands("not_found", 0), ["<GO _ <beside near _ <can blue _ _ _ _> _> _>", GRAB, T, RELEASE], True),
+    (stands("not_found", 0), ["<GO _ <beside near _ <can blue _ _ _ _> _> _>", T, RELEASE], False),
     (stands("unreachable", 1, "red"), [T, RELEASE], True),
     (stands("unreachable", 1, "red"), [RELEASE], False),
     (stands("unreachable", 0), [GRAB, T, RELEASE], True),

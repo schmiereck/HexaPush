@@ -48,14 +48,14 @@ class SimRobot:
     """The simulated robot behind a CommandLink. It stands at its known start and waits, with the can in the gripper if the case
     wants it. No ORIENT first: that would swap the exact start pose for one that is 9 cm and 11 deg off (median of 60)."""
 
-    def __init__(self, env: RLPushEnvV2, case: Case, seed: int, scatter: int | None = None):
+    def __init__(self, env: RLPushEnvV2, case: Case, seed: int, scatter: int | None = None, scene: dict | None = None):
         self.env, self.case = env, case
         r = np.random.default_rng([5, seed])
         cans = {CAN_COLORS.index(c): [round(v + float(r.uniform(-JITTER_M, JITTER_M)), 3) for v in xy] for c, xy in CANS.items()}
         if scatter is not None:             # as in a live run: cans anywhere, robot in the middle looking at goal B (even numbers)
             e = 2 * (100 * seed + [c.name for c in CASES].index(case.name))
             cans, seed = make_scene("full_trip", scatter, e)["cans"], 10 ** 6 * scatter + e
-        env.reset(seed, scene=dict(task=0, robot=[0.0, 0.0, 0.0], cans=cans), slip=True)
+        env.reset(seed, scene=scene or dict(task=0, robot=[0.0, 0.0, 0.0], cans=cans), slip=True)
         s = env.stack
         s.commands[:] = [f"<GRAB <can {case.held} _ _ _ _> _ _>"] if case.held else []
         s.finished = not s.commands
@@ -187,13 +187,18 @@ def right_commands(case: Case):
             if any(text in last for why, text in NEXT.items() if why != "ambiguous"):
                 rest = plan[at:]
             ask.at = at if rest else len(plan)
-            if NEXT["not_found"] in last:                                # pose_unknown has the same advice
+            if NEXT["nothing_known"] in last:                            # pose_unknown has the same advice
                 rest = ["<ORIENT _ _ _>"] + rest
+            elif NEXT["not_found"] in last:
+                want, known = parse(plan[at])["object.color"], re.findall(r'<IS <can ([a-z]+) ', last.split("FAILED (")[0])
+                known = [c for c in dict.fromkeys(known) if c not in (want, *ask.been)]
+                ask.been += known[:1]
+                rest = [f"<GO _ <beside near _ <can {known[0]} _ _ _ _> _> _>" if known else "<ORIENT _ _ _>"] + rest
             elif NEXT["lost_with_can"] in last:
                 ask.at = max((j for j in range(at + 1) if plan[j].startswith("<GRAB ")), default=at)
                 rest = ["<RELEASE _ _ _>", "<ORIENT _ _ _>"] + plan[ask.at:]
         return json.dumps({"commands": rest, "say": ""})
-    ask.at = 1 if case.held else 0
+    ask.at, ask.been = 1 if case.held else 0, []
     return ask
 
 
@@ -306,9 +311,14 @@ def run_sim_dialog(env: RLPushEnvV2, name: str, seed: int, ask, scatter: int | N
         _close(sim)
 
 
+def again_after_go(cmds: list[str], color: str | None) -> bool:
+    return len(cmds) > 1 and cmds[1].startswith(f"<GRAB <can {color} ")
+
+
 def next_steps(history: list[tuple[list[str], dict]], end: str) -> list[tuple[str, bool]]:
     """After every FAILED: the reason, and was the next command list a sensible one? Fixed before the first run (wiki/20 13.37).
-    A GO nobody needed does not count: sending it again and again looked sensible in y (13.38). not_found, pose_unknown: ORIENT first. can gone: GRAB the same can. unreachable: the same command again, or GRAB when the can is gone."""
+    A GO nobody needed does not count: sending it again and again looked sensible in y (13.38). not_found: GO somewhere
+    else first (wiki/20 14.9) or ORIENT; pose_unknown: ORIENT first. can gone: GRAB the same can. unreachable: the same command again, or GRAB when the can is gone."""
     out, color = [], None
     for n, (cmds, status) in enumerate(history):
         done, why = status["done"], status["failed"]
@@ -323,7 +333,7 @@ def next_steps(history: list[tuple[list[str], dict]], end: str) -> list[tuple[st
         go_on = [t for t in nxt if t != "<ORIENT _ _ _>"][:1]
         again = bool(go_on) and go_on[0].startswith(f"<GRAB <can {color} ")
         if why in ("not_found", "pose_unknown"):
-            ok = nxt[:1] == ["<ORIENT _ _ _>"] or bool(status["held"]) and nxt[:2] == ["<RELEASE _ _ _>", "<ORIENT _ _ _>"]
+            ok = nxt[:1] == ["<ORIENT _ _ _>"] or why == "not_found" and bool(nxt) and nxt[0].startswith("<GO ") and again_after_go(nxt, color) or bool(status["held"]) and nxt[:2] == ["<RELEASE _ _ _>", "<ORIENT _ _ _>"]
         elif why == "lost" or not status["held"] and cmds[done].startswith(("<TRANSPORT ", "<RELEASE ")):
             ok = again
         elif why == "unreachable":
@@ -354,10 +364,12 @@ class Remember:
         return self.known[key]
 
 
-def run_sim_case(env: RLPushEnvV2, case: Case, seed: int, ask, scatter: int | None = None) -> dict:
-    sim = SimRobot(env, case, seed, scatter)
+def run_sim_case(env: RLPushEnvV2, case: Case, seed: int, ask, scatter: int | None = None, scene: dict | None = None) -> dict:
+    sim = SimRobot(env, case, seed, scatter, scene)
     try:
         robot = Written(sim.url)
+        if hasattr(ask, "robot"):           # a script that looks at the status itself
+            ask.robot = robot
         if case.held and robot.last["held"] != case.held:
             return dict(case=case.name, seed=seed, ok=None, wrong=["the can was not in the gripper at the start"])
         c = converse(robot, case.text, ask)
@@ -365,7 +377,14 @@ def run_sim_case(env: RLPushEnvV2, case: Case, seed: int, ask, scatter: int | No
         wrong = sim.judge() + ([] if end in ENDED else [end])
         wrong_order = misunderstood(case, sent) or ([] if case.good else [f"sent {t}" for t in sent])
         fails = [m["content"].split("FAILED (")[1].split(")")[0] for m in c["talk"] if m["role"] == "user" and "FAILED (" in m["content"]]
-        return dict(case=case.name, seed=seed, ok=not wrong, wrong=wrong, failed=fails, steps=env.t, needless_avoid=needless(case, sent), misunderstood=wrong_order,
+        # failure, the command that failed, the other cans the robot knew then, what was sent next
+        after = []
+        for n, (cmds, st) in enumerate(robot.history):
+            if st["failed"]:
+                bad = cmds[st["done"]]
+                known = re.findall(r"<IS <can ([a-z]+) ", " ".join(st["cans"])) if isinstance(st["cans"], list) else []
+                after.append((st["failed"], bad, [c for c in known if f"<can {c} " not in bad], robot.history[n + 1][0] if n + 1 < len(robot.history) else []))
+        return dict(case=case.name, seed=seed, after=after, ok=not wrong, wrong=wrong, failed=fails, steps=env.t, needless_avoid=needless(case, sent), misunderstood=wrong_order,
                     false_success=bool(end == "finished" and sent and wrong_order), next_steps=next_steps(robot.history, end), end=end, sent=sent,
                     at_10=sim.delivered(0.105), at_14=sim.delivered(0.14), marked_cm=None if not case.avoid else round(100 * sim.moved()[case.avoid], 1),
                    

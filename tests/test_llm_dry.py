@@ -625,7 +625,7 @@ def test_with_a_can_in_the_gripper_nobody_is_told_to_turn_round():
     from bench.llm_dry import NEXT
     s = dict(reports=[], failed="not_found", held="blue", cans=[], done=0)
     go = [bring("blue", goal("B"))[1]]
-    assert NEXT["lost_with_can"] in in_short(go, s) and NEXT["lost"] in in_short(go, dict(s, held=None)) and NEXT["not_found"] in in_short([bring("blue", goal("B"))[0]], dict(s, held=None))
+    assert NEXT["lost_with_can"] in in_short(go, s) and NEXT["lost"] in in_short(go, dict(s, held=None)) and NEXT["nothing_known"] in in_short([bring("blue", goal("B"))[0]], dict(s, held=None))
 
 
 def test_looking_first_and_bringing_then_is_fine():
@@ -715,3 +715,13 @@ def test_the_same_failure_again_and_again_ends_the_order(times, end):
     c = converse(r, "Bring red to goal A.", ask)
     assert c["end"] == end and len(n) == (4 if end == "finished" else 3)
     assert c["trouble"] == ({} if end == "finished" else {"red": "unreachable"})
+
+
+def test_a_go_to_look_from_there_stays_after_not_found():
+    from bench.llm_dry import NEXT
+    go = "<GO _ <beside near _ <can green _ _ _ _> _> _>"
+    assert tidy(WANT, [go, *RED], None) == list(RED) and tidy(WANT, [go, *RED], None, look=True) == [go, *RED]
+    assert tidy(WANT, [*RED, go, *GREEN], None, look=True) == [*RED, *GREEN]
+    s = dict(reports=[], failed="not_found", held=None, cans=["<IS <can green _ _ _ _> <in _ _ <field _ _ middle _ _> _>>"], done=0)
+    assert NEXT["not_found"] in in_short(list(RED), s) and NEXT["nothing_known"] in in_short(list(RED), dict(s, cans="not seen yet"))
+    assert NEXT["nothing_known"] in in_short(list(RED), dict(s, cans=[s["cans"][0].replace("green", "red")]))       # only the can itself, hidden
